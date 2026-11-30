@@ -259,6 +259,8 @@ suite("Command and path approval in the extension host", function () {
 				(system, messages, index) => {
 					assert.match(system, /^Default Shell: .*\\WindowsPowerShell\\v1\.0\\powershell\.exe$/im)
 					assert.ok(system.includes("use Windows PowerShell 5.1"))
+					assert.ok(system.includes("Use the native Windows toolchain for checks it can cover"))
+					assert.doesNotMatch(system, /\bwsl\.exe\b/i)
 					if (index > 0) {
 						assert.ok(
 							JSON.stringify(messages).includes(markers[index - 1]!),

@@ -565,7 +565,7 @@
 			"goToSettingsButton": "Go to Settings"
 		},
 		"release": {
-			"description": "The agent can continue as soon as a finished command result is ready, even while chat updates the command status."
+			"description": "Alpha runs applicable checks directly on Windows. If a required Linux check cannot run, Alpha reports that check and continues with the available Windows checks."
 		}
 	},
 	"crossTasks": {

@@ -69,12 +69,14 @@ describe("getSystemInfoSection", () => {
 		expect(mockOsName).not.toHaveBeenCalled()
 	})
 
-	it("guides Linux verification through an installed WSL distribution on Windows", () => {
+	it("guides native Windows verification without prescribing a WSL probe", () => {
 		vi.mocked(os.platform).mockReturnValue("win32")
 		const result = getSystemInfoSection(mockCwd, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 
-		expect(result).toContain("run wsl.exe --list --verbose and confirm the required distribution is listed")
-		expect(result).toContain("report that you could not verify on Linux")
+		expect(result).toContain("Use the native Windows toolchain for checks it can cover")
+		expect(result).toContain("Use an already available Linux environment only for checks that require Linux")
+		expect(result).toContain("report that check as unverified and continue with the available Windows checks")
+		expect(result).not.toMatch(/\bwsl\.exe\b/i)
 	})
 
 	it("reports the actual command shell when it differs from the VS Code profile", () => {

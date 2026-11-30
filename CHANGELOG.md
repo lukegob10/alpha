@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.45
+
+### Patch Changes
+
+- Run applicable verification directly on Windows. If a required Linux check cannot run, Alpha reports that check and continues with the available Windows checks.
+
 ## 3.2.44
 
 ### Patch Changes

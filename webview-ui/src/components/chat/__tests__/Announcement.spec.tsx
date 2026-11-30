@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"The agent can continue as soon as a finished command result is ready, even while chat updates the command status."
+		"Alpha runs applicable checks directly on Windows. If a required Linux check cannot run, Alpha reports that check and continues with the available Windows checks."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

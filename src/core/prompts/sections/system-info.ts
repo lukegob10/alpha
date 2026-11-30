@@ -32,9 +32,9 @@ export function getSystemInfoSection(
 		const release = os.release()
 		osInfo = `${platform} ${release}`
 	}
-	const wslGuidance =
+	const verificationGuidance =
 		platform === "win32"
-			? "\nBefore using WSL for Linux verification, run wsl.exe --list --verbose and confirm the required distribution is listed. If WSL or the required distribution is unavailable, report that you could not verify on Linux."
+			? "\nUse the native Windows toolchain for checks it can cover. Use an already available Linux environment only for checks that require Linux. If a required Linux check cannot run, report that check as unverified and continue with the available Windows checks."
 			: ""
 
 	let details = `====
@@ -42,7 +42,7 @@ export function getSystemInfoSection(
 SYSTEM INFORMATION
 
 Operating System: ${osInfo}
-Default Shell: ${commandShell}${getCommandSyntax(commandShell)}${wslGuidance}
+Default Shell: ${commandShell}${getCommandSyntax(commandShell)}${verificationGuidance}
 Home Directory: ${os.homedir().toPosix()}
 Current Workspace Directory: ${cwd.toPosix()}
 
