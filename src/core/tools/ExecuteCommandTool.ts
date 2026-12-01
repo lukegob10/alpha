@@ -2050,10 +2050,23 @@ export async function executeCommandInTerminal(
 		throw launchError
 	}
 	task.terminalProcess = process
+	const settleUnreportedProcessOutcome = async (error: CommandExecutionLifecycleError): Promise<void> => {
+		// Before settlement, a process waiting for the shell can still submit the command.
+		if (process.isSettled === true && process.hasSubmittedCommand === false) {
+			commandTerminalOutcomeFenced = true
+			onExecutionState?.("no")
+			await releaseMutationReservationBeforeLaunch(error)
+		} else if (mutationReservationAcquired) {
+			const receiptError = new CommandMutationReceiptError("process-outcome-unknown", true, error)
+			const { recoveryError } = await handleCommandMutationFailure(receiptError)
+			if (recoveryError) throw recoveryError
+		}
+	}
 	const onTerminalProcessError = (error: Error) => {
 		if (commandTerminalOutcomeFenced) return
 		commandTerminalOutcomeFenced = true
-		terminalProcessFailure = new CommandExecutionLifecycleError("await-command-process", error)
+		const processError = new CommandExecutionLifecycleError("await-command-process", error)
+		terminalProcessFailure = processError
 		if (!onCompletedInvoked) {
 			// Process disposal owns this failure. Settle the output join now so the
 			// drain deadline cannot finalize the same command a second time.
@@ -2063,17 +2076,8 @@ export async function executeCommandInTerminal(
 		}
 		terminalProcessFailureHandling = (async () => {
 			// A yielded command no longer has a foreground promise to report failure.
-			// Preserve its unknown physical mutation scope instead of leaving a live
-			// reservation and running command evidence behind after the terminal closes.
-			if (!exitDetails && mutationReservationAcquired) {
-				const receiptError = new CommandMutationReceiptError(
-					"process-outcome-unknown",
-					true,
-					terminalProcessFailure,
-				)
-				const { recoveryError } = await handleCommandMutationFailure(receiptError)
-				if (recoveryError) throw recoveryError
-			} else {
+			if (!exitDetails) await settleUnreportedProcessOutcome(processError)
+			if (!commandMutationFailureHandling) {
 				await project("failure", () => {
 					if (toolCallId) task.failCommandExecution?.(toolCallId, "failed", physicalExecutionId)
 					task.didToolFailInCurrentTurn = true
@@ -2143,15 +2147,13 @@ export async function executeCommandInTerminal(
 						{ cause: error },
 					),
 				)
-				if (mutationReservationAcquired) {
-					const receiptError = new CommandMutationReceiptError("process-outcome-unknown", true, cleanupError)
-					const { recoveryError } = await handleCommandMutationFailure(receiptError)
-					if (recoveryError) {
-						throw new AggregateError(
-							[cleanupError, recoveryError],
-							"Timed-out command cleanup failed and unresolved mutation debt could not be persisted",
-						)
-					}
+				try {
+					await settleUnreportedProcessOutcome(cleanupError)
+				} catch (receiptError) {
+					throw new AggregateError(
+						[cleanupError, receiptError],
+						"Timed-out command cleanup and mutation receipt settlement failed",
+					)
 				}
 				throw cleanupError
 			} finally {
@@ -2165,26 +2167,18 @@ export async function executeCommandInTerminal(
 				"await-command-process",
 				new Error(`Command execution timed out after ${commandExecutionTimeout}ms`),
 			)
-			if (exitDetails) {
-				// Abort reported the physical exit. Its ordinary callback is fenced,
-				// so this owner must settle the exact/no-op receipt itself.
-				try {
+			try {
+				if (exitDetails) {
+					// The exit callback is fenced and the timeout owns the receipt.
 					await ensureMutationReceipt()
-				} catch (receiptError) {
-					throw new AggregateError(
-						[timeoutError, receiptError],
-						"Timed-out command mutation receipt could not be finalized",
-					)
+				} else {
+					await settleUnreportedProcessOutcome(timeoutError)
 				}
-			} else {
-				const receiptError = new CommandMutationReceiptError("process-outcome-unknown", true, timeoutError)
-				const { recoveryError } = await handleCommandMutationFailure(receiptError)
-				if (recoveryError) {
-					throw new AggregateError(
-						[timeoutError, receiptError, recoveryError],
-						"Timed-out command ended without an observable outcome and unresolved debt could not be persisted",
-					)
-				}
+			} catch (receiptError) {
+				throw new AggregateError(
+					[timeoutError, receiptError],
+					"Timed-out command mutation receipt could not be finalized",
+				)
 			}
 		})()
 		// A yielded command has no foreground caller left to observe rejection.
@@ -2294,17 +2288,15 @@ export async function executeCommandInTerminal(
 
 		const processError = new CommandExecutionLifecycleError("await-command-process", error)
 		const failures: unknown[] = [processError]
-		if (terminalProcessFailureHandling) {
-			const [failureHandling] = await Promise.allSettled([terminalProcessFailureHandling])
+		const processOutcome =
+			terminalProcessFailureHandling ?? (exitDetails ? undefined : settleUnreportedProcessOutcome(processError))
+		if (processOutcome) {
+			const [failureHandling] = await Promise.allSettled([processOutcome])
 			if (failureHandling.status === "rejected") failures.push(failureHandling.reason)
 		}
 		if (exitDetails) {
 			const receiptResult = await Promise.allSettled([commandMutationCompletion])
 			if (receiptResult[0].status === "rejected") failures.push(receiptResult[0].reason)
-		} else if (mutationReservationAcquired) {
-			const receiptError = new CommandMutationReceiptError("process-outcome-unknown", true, processError)
-			const { recoveryError } = await handleCommandMutationFailure(receiptError)
-			if (recoveryError) failures.push(recoveryError)
 		}
 		if (onCompletedInvoked && onCompletedPromise) {
 			const outputResult = await Promise.allSettled([onCompletedPromise])

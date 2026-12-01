@@ -736,6 +736,69 @@ describe("primary command timeout mutation receipts", () => {
 		expect(resultBeforeDelivery).toBe(onCommandResult.mock.calls[0][0])
 	})
 
+	it.each([
+		{ when: "before command submission", submitted: false, timedOut: false },
+		{ when: "after command submission", submitted: true, timedOut: false },
+		{ when: "during timeout cleanup before submission", submitted: false, timedOut: true },
+	])("settles workspace verification when the terminal closes $when", async ({ submitted, timedOut }) => {
+		const fixture = await createFixture()
+		if (timedOut) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+		let reportCreated!: (value: { process: AlphaTerminalProcess }) => void
+		const created = new Promise<{ process: AlphaTerminalProcess }>((resolve) => (reportCreated = resolve))
+		let reportSubmitted!: () => void
+		const commandSubmitted = new Promise<void>((resolve) => (reportSubmitted = resolve))
+		const executeCommand = vi.fn(() => {
+			reportSubmitted()
+			return { commandLine: { value: "echo ready", confidence: 2, isTrusted: true }, cwd: undefined }
+		})
+		const host = { shellIntegration: submitted ? { executeCommand } : undefined, show: vi.fn(), sendText: vi.fn() }
+		const terminal = new Terminal(2, host as unknown as ConstructorParameters<typeof Terminal>[1], fixture.cwd)
+		terminal.taskId = fixture.task.taskId
+		vi.mocked(TerminalRegistry.getOrCreateTerminal).mockResolvedValue(terminal)
+		const onExecutionState = vi.fn()
+		const execution = executeCommandInTerminal(fixture.task, {
+			executionId: "terminal-closed",
+			toolCallId: "terminal-closed-call",
+			command: "echo ready",
+			tty: true,
+			agentTimeout: 0,
+			commandExecutionTimeout: timedOut ? 100 : 0,
+			onExecutionState,
+			onProcessCreated: (process) => reportCreated({ process }),
+		})
+		const outcome = execution.catch((error: unknown) => error)
+		const endedEarly = execution.then(() => {
+			throw new Error("Command finished before the terminal closed")
+		})
+		const { process } = await Promise.race([created, endedEarly])
+		try {
+			if (submitted) await Promise.race([commandSubmitted, endedEarly])
+			expect(process.hasSubmittedCommand).toBe(submitted)
+			// Let the timeout claim the outcome, then close before its termination microtask runs.
+			if (timedOut) vi.advanceTimersByTime(100)
+		} finally {
+			terminal.notifyTerminalClosed()
+			await process.waitForOutputFinalization?.()
+		}
+
+		if (timedOut) expect(await outcome).toEqual([false, expect.stringContaining("exceeding a user-configured")])
+		else expect(await outcome).toMatchObject({ phase: "await-command-process" })
+		expect(executeCommand).toHaveBeenCalledTimes(submitted ? 1 : 0)
+		expect(host.sendText).not.toHaveBeenCalled()
+		expect(fixture.provider.reservePrimaryMutation).toHaveBeenCalledOnce()
+		expect(fixture.task.failCommandExecution).toHaveBeenCalledExactlyOnceWith(
+			"terminal-closed-call",
+			timedOut ? "timed_out" : "failed",
+			expect.stringMatching(/^terminal-closed:/),
+		)
+		expect(fixture.provider.releasePrimaryMutation).toHaveBeenCalledTimes(submitted ? 0 : 1)
+		expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledTimes(submitted ? 1 : 0)
+		expect(fixture.task.suspendAfterCurrentTurn).toHaveBeenCalledTimes(submitted ? 1 : 0)
+		expect(fixture.store.getVerificationObligations().flatMap((item) => item.mutationReservations)).toEqual([])
+		expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(!submitted)
+		expect(onExecutionState).toHaveBeenLastCalledWith(submitted ? "yes" : "no")
+	})
+
 	it("finishes command output bookkeeping without waiting for the held user question", async () => {
 		const fixture = await createFixture()
 		let resolveQuestion!: (answer: Awaited<ReturnType<Task["ask"]>>) => void
