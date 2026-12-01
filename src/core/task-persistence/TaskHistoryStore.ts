@@ -18,7 +18,7 @@ import {
 	resolveExistingTaskDirectoryInStorage,
 	resolveExistingTaskDirectoryPathReadOnly,
 } from "../../utils/storage"
-import { withFileLock } from "./atomicWrite"
+import { atomicReplaceRetryDelay, withFileLock } from "./atomicWrite"
 
 /**
  * Index file format for fast startup reads.
@@ -336,10 +336,10 @@ export class TaskHistoryStore {
 					}
 					return updated
 				},
-				commitTempFile: (temporaryPath, destinationPath) => {
-					if (!guard()) throw new Error("Task model route recovery no longer owns the task")
-					this.commitTaskFile(temporaryPath, destinationPath, expectedContent)
-				},
+				commitTempFile: (temporaryPath, destinationPath) =>
+					this.commitTaskFile(temporaryPath, destinationPath, expectedContent, () => {
+						if (!guard()) throw new Error("Task model route recovery no longer owns the task")
+					}),
 			})
 			if (!updated) return false
 			this.cache.set(taskId, updated)
@@ -376,9 +376,8 @@ export class TaskHistoryStore {
 					renamed = { ...current.item, displayName: parsed.data }
 					return renamed
 				},
-				commitTempFile: (temporaryPath, destinationPath) => {
-					this.commitTaskFile(temporaryPath, destinationPath, expectedContent)
-				},
+				commitTempFile: (temporaryPath, destinationPath) =>
+					this.commitTaskFile(temporaryPath, destinationPath, expectedContent),
 			})
 			if (!renamed) throw new TaskRenameError("saveFailed")
 			this.cache.set(taskId, renamed)
@@ -429,9 +428,8 @@ export class TaskHistoryStore {
 					updated = { ...current.item, generatedTitle: parsed.data }
 					return updated
 				},
-				commitTempFile: (temporaryPath, destinationPath) => {
-					this.commitTaskFile(temporaryPath, destinationPath, expectedContent)
-				},
+				commitTempFile: (temporaryPath, destinationPath) =>
+					this.commitTaskFile(temporaryPath, destinationPath, expectedContent),
 			})
 			if (!updated) return undefined
 			this.cache.set(taskId, updated)
@@ -485,18 +483,8 @@ export class TaskHistoryStore {
 					await safeWriteJson(filePath, renamed, {
 						prettyPrint: true,
 						atomicReplace: true,
-						commitTempFile: (temporaryPath, destinationPath) => {
-							// The advisory write lease is held here. Fence a sibling save that won it first,
-							// then perform the small metadata-file replacement without an async gap.
-							const destinationStats = fsSync.lstatSync(destinationPath)
-							if (!destinationStats.isFile() || destinationStats.isSymbolicLink()) {
-								throw new Error("Task history is not a regular file during provider profile rename")
-							}
-							if (fsSync.readFileSync(destinationPath, "utf8") !== expectedContent) {
-								throw new Error("Task history changed during provider profile rename")
-							}
-							fsSync.renameSync(temporaryPath, destinationPath)
-						},
+						commitTempFile: (temporaryPath, destinationPath) =>
+							this.commitTaskFile(temporaryPath, destinationPath, expectedContent),
 					})
 					this.cache.set(taskId, renamed)
 					changed.push(renamed)
@@ -743,9 +731,8 @@ export class TaskHistoryStore {
 					await safeWriteJson(filePath, item, {
 						atomicReplace: true,
 						externalTransaction: true,
-						commitTempFile: (temporaryPath, destinationPath) => {
-							this.commitTaskFile(temporaryPath, destinationPath, undefined)
-						},
+						commitTempFile: (temporaryPath, destinationPath) =>
+							this.commitTaskFile(temporaryPath, destinationPath, undefined),
 					})
 					this.cache.set(item.id, item)
 				})
@@ -872,9 +859,8 @@ export class TaskHistoryStore {
 				merged = mutate(current?.item)
 				return merged
 			},
-			commitTempFile: (temporaryPath, destinationPath) => {
-				this.commitTaskFile(temporaryPath, destinationPath, expectedContent)
-			},
+			commitTempFile: (temporaryPath, destinationPath) =>
+				this.commitTaskFile(temporaryPath, destinationPath, expectedContent),
 		})
 		return merged
 	}
@@ -897,17 +883,34 @@ export class TaskHistoryStore {
 	}
 
 	/** Fence a replaced/deleted file or a compromised advisory lease before the atomic replacement. */
-	private commitTaskFile(temporaryPath: string, destinationPath: string, expectedContent: string | undefined): void {
-		let currentContent: string | undefined
-		try {
-			const stats = fsSync.lstatSync(destinationPath)
-			if (!stats.isFile() || stats.isSymbolicLink()) throw new Error("Task history is not a regular file")
-			currentContent = fsSync.readFileSync(destinationPath, "utf8")
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+	private async commitTaskFile(
+		temporaryPath: string,
+		destinationPath: string,
+		expectedContent: string | undefined,
+		assertOwner?: () => void,
+	): Promise<void> {
+		for (let attempt = 0; ; attempt++) {
+			assertOwner?.()
+			let currentContent: string | undefined
+			try {
+				const stats = fsSync.lstatSync(destinationPath)
+				if (!stats.isFile() || stats.isSymbolicLink()) throw new Error("Task history is not a regular file")
+				currentContent = fsSync.readFileSync(destinationPath, "utf8")
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+			}
+			if (currentContent !== expectedContent) throw new Error("Task history changed during metadata write")
+			try {
+				fsSync.renameSync(temporaryPath, destinationPath)
+				return
+			} catch (error) {
+				const delayMs = atomicReplaceRetryDelay(error, attempt)
+				if (process.platform !== "win32" || delayMs === undefined) throw error
+				// Keep the lease and staged bytes. Recheck ownership and content together
+				// with the next rename after the Windows sharing conflict clears.
+				await new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+			}
 		}
-		if (currentContent !== expectedContent) throw new Error("Task history changed during metadata write")
-		fsSync.renameSync(temporaryPath, destinationPath)
 	}
 
 	/**

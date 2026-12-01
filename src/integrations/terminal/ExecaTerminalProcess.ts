@@ -24,6 +24,11 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 	private abortPromise?: Promise<void>
 	private handleListenerRejection?: (error: unknown) => void
 	private readonly pendingLineObservers = new Set<Promise<void>>()
+	private commandSubmitted = false
+
+	public get hasSubmittedCommand(): boolean {
+		return this.commandSubmitted
+	}
 
 	constructor(terminal: AlphaTerminal) {
 		super({ captureRejections: true })
@@ -116,6 +121,8 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 						LC_ALL: "en_US.UTF-8",
 					},
 				})
+				// After handing control to the launcher, an exception alone cannot prove non-submission.
+				this.commandSubmitted = true
 				this.subprocess = directCommand
 					? spawn(directCommand.executable, [...directCommand.args])
 					: commandShell
@@ -245,9 +252,12 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 			this.emit("error", processFailure)
 		}
 		try {
-			reportFailure()
+			// A known physical exit settles workspace effects even if output failed. The
+			// collector fences later exit events once it receives an unobserved failure.
+			if (exitDetails.exitCode === undefined && !exitDetails.signalName) reportFailure()
 			try {
 				this.terminal.shellExecutionComplete(exitDetails)
+				reportFailure()
 				if (!processFailure) this.emitRemainingBufferIfListening()
 			} catch (error) {
 				await stopAfterOutputFailure(error)

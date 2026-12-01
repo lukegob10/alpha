@@ -1190,6 +1190,56 @@ describe("Stage Three durable completion integration", () => {
 		},
 	)
 
+	it.each(["settles", "keeps changing"] as const)(
+		"rechecks successive background exits during final reads when command evidence %s",
+		async (outcome) => {
+			const harness = await setup()
+			harness.task.apiConversationHistory.push({
+				role: "user",
+				content: "<user_message>Where is retryLimit defined?</user_message>",
+			})
+			const commands = Array.from({ length: outcome === "settles" ? 2 : 6 }, (_, index) => `inspect-${index}`)
+			for (const id of commands) {
+				harness.task.beginCommandExecution(id, id, "rg retryLimit")
+				harness.task.markCommandExecutionBackgrounded(id, id)
+			}
+			const terminals = commands.map((executionId) => ({
+				taskId: TASK_ID,
+				running: true,
+				process: { executionId, isSettled: false },
+			}))
+			vi.spyOn(TerminalRegistry, "getTerminals").mockImplementation(() => terminals as unknown as AlphaTerminal[])
+			let exits = 0
+			harness.provider.getParentCompletionDecision.mockImplementation(async () => {
+				const decision = await harness.store.getParentCompletionDecision(TASK_ID, TASK_ID)
+				if (harness.store.getAgent(TASK_ID, TASK_ID)?.status === "completed" && exits < commands.length) {
+					const id = commands[exits]
+					terminals[exits++].running = false
+					// Only the first exit has finished draining and published evidence.
+					// Later exit notifications invalidate the snapshot without replacing its publisher.
+					if (exits === 1) harness.task.completeCommandExecution(id, { exitCode: 0 }, id)
+					else harness.task.markCommandExecutionExitObserved(id, id)
+				}
+				return decision
+			})
+
+			await harness.run()
+
+			expect(harness.requests).toHaveLength(1)
+			expect(harness.provider.recordParentVerificationEvidence).toHaveBeenCalledOnce()
+			if (outcome === "settles") {
+				expect(exits).toBe(2)
+				expect(harness.completed).toHaveBeenCalledOnce()
+				expect(harness.presentCompletionResult).toHaveBeenCalledOnce()
+				expect(harness.ask).not.toHaveBeenCalledWith("resume_task")
+			} else {
+				expect(exits).toBeLessThan(commands.length)
+				expect(harness.task.getCompletionStageMetrics().lastReasonCode).toBe("stale_content")
+				harness.assertRecoverableStop()
+			}
+		},
+	)
+
 	it("completes after a background shell exit during the final read while output and receipts still settle", async () => {
 		const harness = await setup()
 		const callId = "owned-background"

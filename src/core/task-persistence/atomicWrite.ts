@@ -6,22 +6,22 @@ import * as lockfile from "proper-lockfile"
 // while allowing short-lived filesystem sharing violations to clear.
 const atomicReplaceRetryDelaysMs = [25, 50, 100, 200, 400] as const
 
+export function atomicReplaceRetryDelay(error: unknown, attempt: number): number | undefined {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code
+	return code === "EPERM" || code === "EACCES" || code === "EBUSY" ? atomicReplaceRetryDelaysMs[attempt] : undefined
+}
+
 async function renameWithRetry(source: string, destination: string): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
 		try {
 			await fs.rename(source, destination)
 			return
 		} catch (error) {
-			const code = (error as NodeJS.ErrnoException | undefined)?.code
-			if (
-				(code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
-				attempt >= atomicReplaceRetryDelaysMs.length
-			) {
-				throw error
-			}
+			const delayMs = atomicReplaceRetryDelay(error, attempt)
+			if (delayMs === undefined) throw error
 			// Retry only the atomic replacement: the same synced, closed temp file
 			// and the caller's transaction lock remain owned throughout the wait.
-			await new Promise<void>((resolve) => setTimeout(resolve, atomicReplaceRetryDelaysMs[attempt]))
+			await new Promise<void>((resolve) => setTimeout(resolve, delayMs))
 		}
 	}
 }

@@ -1160,7 +1160,7 @@ export class AlphaProvider
 	private webviewAcceptsTaskMessages = false
 	private webviewLaunchWaiters?: Set<() => void>
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "november-2026-v3.2.45-windows-verification"
+	public readonly latestAnnouncementId = "december-2026-v3.2.46-task-completion"
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 

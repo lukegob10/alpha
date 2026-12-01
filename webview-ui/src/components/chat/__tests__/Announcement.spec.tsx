@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Alpha runs applicable checks directly on Windows. If a required Linux check cannot run, Alpha reports that check and continues with the available Windows checks."
+		"Alpha keeps your final answer while background commands finish reporting, then shows it once when verification succeeds."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

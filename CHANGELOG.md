@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.2.46
+
+### Patch Changes
+
+- Keep the final answer while background command results settle. Show it once when verification succeeds and preserve
+  earlier chat messages when a later response is empty.
+- Save completed task status when a Windows file lock clears. If another writer changes the history in the meantime,
+  preserve that edit.
+
 ## 3.2.45
 
 ### Patch Changes

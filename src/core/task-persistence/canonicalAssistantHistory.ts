@@ -10,7 +10,7 @@ import {
 	type VscodeLmThinkingHistoryBlock,
 } from "@alpha-code/types"
 
-import type { AgentResponse } from "../agent/AgentResponse"
+import { canMergeAssistantText, type AgentResponse } from "../agent/AgentResponse"
 import { sanitizeToolUseId } from "../../utils/tool-id"
 
 /** Ordered assistant history items, retaining provider reasoning metadata until provider projection. */
@@ -30,20 +30,6 @@ export type CanonicalAssistantTextHistoryItem = Anthropic.TextBlockParam & Assis
 export type CanonicalAssistantToolUseHistoryItem = Anthropic.ToolUseBlockParam & {
 	rawArguments?: string
 	providerItem?: ProviderResponseItem
-}
-
-function canMergeText(
-	previous: CanonicalAssistantTextHistoryItem,
-	current: CanonicalAssistantTextHistoryItem,
-): boolean {
-	return (
-		// A matching phase describes meaning, not message identity. Only legacy
-		// fragments with no metadata may merge without a known source boundary.
-		(previous.id !== undefined || previous.outputIndex !== undefined || previous.phase === undefined) &&
-		previous.id === current.id &&
-		previous.phase === current.phase &&
-		previous.outputIndex === current.outputIndex
-	)
 }
 
 export interface CanonicalEncryptedReasoningHistoryItem {
@@ -72,7 +58,7 @@ export function buildCanonicalAssistantHistoryItems(response: AgentResponse): Ca
 			if (item.text || Object.keys(metadata).length > 0) {
 				const current = { type: "text" as const, text: item.text, ...metadata }
 				const previous = items.at(-1)
-				if (previous?.type === "text" && canMergeText(previous, current)) {
+				if (previous?.type === "text" && canMergeAssistantText(previous, current)) {
 					previous.text += item.text
 					if (current.memoryCitation) previous.memoryCitation = current.memoryCitation
 				} else items.push(current)
@@ -211,7 +197,7 @@ export function buildCanonicalAssistantHistoryContent(
 		}
 		if (item.type === "text") {
 			const previous = content.at(-1)
-			if (previous?.type === "text" && canMergeText(previous, item)) previous.text += item.text
+			if (previous?.type === "text" && canMergeAssistantText(previous, item)) previous.text += item.text
 			else content.push(item)
 			continue
 		}

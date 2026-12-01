@@ -332,6 +332,106 @@ describe("Task transcript turn attribution", () => {
 		expect(task.alphaMessages.filter(({ turn }) => turn?.terminalStatus)).toEqual([final])
 	})
 
+	it("keeps a superseded child report as text when guidance arrives during final-row publication", async () => {
+		const { task, persisted } = fixture()
+		Object.assign(task, { taskKind: "subagent" })
+		const answer = task.presentCompletionResult.bind(task)
+		vi.spyOn(task, "presentCompletionResult").mockImplementationOnce(async (...args) => {
+			await answer(...args)
+			task.messageQueueService.addMessage("Include the missing detail.")
+		})
+		vi.mocked(task.runAgentRequests).mockImplementationOnce(async () => {
+			await task.say("text", "Initial answer.", undefined, false)
+			return completedResponse("Initial answer.")
+		})
+		vi.mocked(task.runAgentRequests).mockImplementationOnce(async (input) => {
+			const receiptIds = task["getQueuedInputReceipts"](input)
+			task.messageQueueService.acknowledgeMessages(receiptIds)
+			await task.messageQueueService.flush()
+			await task.say("text", "Expanded answer.", undefined, false)
+			return completedResponse("Expanded answer.")
+		})
+
+		await task["initiateTaskLoop"]([{ type: "text", text: "Finish the work." }])
+
+		expect(task.isCompleted()).toBe(true)
+		expect(persisted.at(-1)?.find(({ text }) => text === "Initial answer.")).toMatchObject({ say: "text" })
+		expect(persisted.at(-1)?.filter(({ say }) => say === "completion_result")).toEqual([
+			expect.objectContaining({ text: "Expanded answer." }),
+		])
+	})
+
+	it("preserves earlier output and hook feedback when the final sample has no visible answer", async () => {
+		const { task, persisted, events } = fixture()
+		const firstText = "I found the requested result."
+		const warning = "Warning from the completion hook."
+		vi.mocked(task.runAgentRequests)
+			.mockImplementationOnce(async () => {
+				await task.say("text", firstText, undefined, false)
+				return {
+					status: "completed",
+					response: createAgentResponse([{ type: "text", text: firstText }], {
+						status: "completed",
+						requiresContinuation: true,
+					}),
+				}
+			})
+			.mockResolvedValueOnce({
+				status: "completed",
+				response: createAgentResponse([], { status: "completed", requiresContinuation: false }),
+			})
+		vi.mocked(task.evaluateCompletionHooks).mockImplementationOnce(async () => {
+			await task.say("text", warning, undefined, false)
+			return {}
+		})
+
+		await task["initiateTaskLoop"]([{ type: "text", text: "Find the result." }])
+
+		expect(task.runAgentRequests).toHaveBeenCalledTimes(2)
+		expect(task.isCompleted()).toBe(true)
+		expect(events.filter(({ type }) => type === "turn_terminal")).toHaveLength(1)
+		expect(persisted.at(-1)).toEqual([
+			expect.objectContaining({ say: "text", text: firstText }),
+			expect.objectContaining({ say: "text", text: warning }),
+			expect.objectContaining({
+				say: "completion_result",
+				text: "",
+				turn: expect.objectContaining({ terminalStatus: "completed" }),
+			}),
+		])
+	})
+
+	it.each(["timed_out", "blocked"] as const)(
+		"retains the current managed %s report across finalization retries and earlier turns",
+		async (status) => {
+			const { task, provider, persisted } = fixture()
+			const summary = status === "timed_out" ? "The child timed out." : "The prerequisite is unavailable."
+			const terminalSay = status === "timed_out" ? "error" : "completion_result"
+			Object.assign(task, { taskKind: "subagent" })
+			Object.assign(provider, {
+				getTaskWithId: async () => ({ historyItem: { id: task.taskId } }),
+				updateTaskHistory: vi.fn(),
+			})
+			await task["beginCanonicalLifecycleTurn"]()
+			const previousTurn = task.captureMessageTurn()
+			await task.say(terminalSay, summary)
+			await task["finishCanonicalLifecycleTurn"]({ status: "incomplete", steps: 1 })
+			await task["beginCanonicalLifecycleTurn"]()
+			const currentTurn = task.captureMessageTurn()
+			expect(currentTurn?.turnId).not.toBe(previousTurn?.turnId)
+			await task.say("error", "The file read could be retried.")
+
+			await task.finalizeSubagentHistory(status, summary)
+			await task.finalizeSubagentHistory(status, summary)
+
+			expect(persisted.at(-1)).toEqual([
+				expect.objectContaining({ say: terminalSay, text: summary, turn: previousTurn }),
+				expect.objectContaining({ say: "error", text: "The file read could be retried.", turn: currentTurn }),
+				expect.objectContaining({ say: terminalSay, text: summary, turn: currentTurn }),
+			])
+		},
+	)
+
 	it("attributes a completion-tool final created during effects instead of retained commentary", async () => {
 		const turn = { runId: "retained-run", turnId: "retained-turn" }
 		const { task } = fixture({

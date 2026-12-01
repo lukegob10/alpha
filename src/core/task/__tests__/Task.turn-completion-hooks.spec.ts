@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AgentLifecycleEvent, AgentLifecycleSnapshot } from "@alpha-code/types"
 
-import { createAgentResponse } from "../../agent/AgentResponse"
+import { createAgentResponse, type AgentResponseItem } from "../../agent/AgentResponse"
 import { AsyncLifecycleHooks } from "../../agent/AsyncLifecycleHooks"
 import { readCompletionHookConfig, runCompletionHooks, type CompletionHookTarget } from "../../agent/CompletionHooks"
 import type { AgentLifecycleEventInput } from "../../agent/lifecycle/AgentLifecycleJournal"
@@ -20,6 +20,13 @@ function deferred() {
 	let resolve!: () => void
 	const promise = new Promise<void>((finish) => (resolve = finish))
 	return { promise, resolve }
+}
+
+function nativeCompletionResponse(result: string) {
+	return createAgentResponse(
+		[{ type: "tool_call", name: "attempt_completion", id: "finish", arguments: { result } }],
+		{ status: "completed", requiresContinuation: true },
+	)
 }
 
 function fixture(target: CompletionHookTarget = "Stop") {
@@ -113,6 +120,70 @@ beforeEach(() => vi.clearAllMocks())
 afterEach(() => vi.restoreAllMocks())
 
 describe("completion hooks inside the canonical turn", () => {
+	it.each([
+		{
+			label: "phased messages",
+			items: [
+				{ type: "text", id: "progress", phase: "commentary", text: "Still checking. " },
+				{ type: "text", id: "answer", phase: "final_answer", text: "The checks " },
+				{ type: "text", id: "answer", phase: "final_answer", text: "passed." },
+				{ type: "text", id: "empty", phase: "commentary", text: "" },
+			],
+		},
+		{
+			label: "unmarked stream fragments",
+			items: [
+				{ type: "text", text: "The checks " },
+				{ type: "reasoning", text: "Considering the result." },
+				{ type: "text", text: "passed." },
+			],
+		},
+	] satisfies Array<{ label: string; items: AgentResponseItem[] }>)(
+		"passes the last visible provider message to Stop and completion for $label",
+		async ({ items }) => {
+			const { task } = fixture()
+			vi.mocked(runCompletionHooks).mockResolvedValue({ warnings: [] })
+			vi.mocked(task.runAgentRequests).mockResolvedValue({
+				status: "completed",
+				response: createAgentResponse(items),
+			})
+
+			await task["initiateTaskLoop"]([{ type: "text", text: "Verify the change." }])
+
+			expect(vi.mocked(runCompletionHooks).mock.calls[0][1].last_assistant_message).toBe("The checks passed.")
+			expect(task.presentCompletionResult).toHaveBeenCalledExactlyOnceWith("The checks passed.")
+			expect(task.isCompleted()).toBe(true)
+		},
+	)
+
+	it("journals a completed turn when a terminal tool settles the provider follow-up", async () => {
+		const { task, events } = fixture()
+		const result = "Finished the requested work."
+		const response = nativeCompletionResponse(result)
+		vi.mocked(task.runAgentRequests).mockResolvedValueOnce({
+			status: "completed",
+			response,
+			transaction: {
+				commitResponse: async () => ({ status: "completed", response }),
+				executeEffects: async () => {
+					await task.presentCompletionResult(result)
+					await task.finalizeTaskCompletion()
+					return { status: "completed", response }
+				},
+				release: () => undefined,
+			},
+		})
+
+		await task["initiateTaskLoop"]([{ type: "text", text: "Finish the work." }])
+
+		expect(task.isCompleted()).toBe(true)
+		expect(task.runAgentRequests).toHaveBeenCalledOnce()
+		expect(task.presentCompletionResult).toHaveBeenCalledExactlyOnceWith(result)
+		expect(events.filter(({ type }) => type === "turn_terminal")).toEqual([
+			expect.objectContaining({ payload: expect.objectContaining({ status: "completed" }) }),
+		])
+	})
+
 	it.each(["Stop", "SubagentStop"] as const)(
 		"honors %s stops before optional compaction and automatic goal continuation",
 		async (target) => {
@@ -749,6 +820,8 @@ describe("completion hooks inside the canonical turn", () => {
 					}),
 				])
 				expect(trace.indexOf("save-async-context")).toBeLessThan(trace.indexOf(`sample:${finalSample}`))
+				expect(await task.completeGoalTurn("Progress.")).toBe(true)
+				return { status: "completed", response: nativeCompletionResponse("Progress.") }
 			}
 			if (sample === lastSample) {
 				goal.status = "complete"

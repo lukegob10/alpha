@@ -1,3 +1,4 @@
+import * as fsSync from "fs"
 import * as fs from "fs/promises"
 import * as os from "os"
 import * as path from "path"
@@ -65,6 +66,91 @@ it("preserves newer durable fields that a stale sibling's metadata update omits"
 
 	const reloaded = await openStore()
 	expect(reloaded.get(item.id)).toEqual({ ...latest, tokensIn: 42 })
+})
+
+describe("Windows history metadata replacement", () => {
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+	const sharingViolation = Object.assign(new Error("Windows sharing violation"), { code: "EPERM" })
+
+	beforeEach(() => {
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+	})
+
+	afterEach(() => {
+		Object.defineProperty(process, "platform", platform)
+		vi.restoreAllMocks()
+	})
+
+	it("commits completed history after a sharing violation using the same staged file", async () => {
+		const store = await openStore()
+		await store.upsert(item)
+		const rename = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+			throw sharingViolation
+		})
+		const completed = { ...item, status: "completed" as const }
+
+		await store.upsert(completed)
+
+		expect(rename).toHaveBeenCalledTimes(2)
+		expect(rename.mock.calls[1]).toEqual(rename.mock.calls[0])
+		expect(JSON.parse(await fs.readFile(String(rename.mock.calls[0][1]), "utf8"))).toEqual(completed)
+		expect(store.get(item.id)).toEqual(completed)
+	})
+
+	it("preserves external metadata replaced between rename attempts", async () => {
+		const store = await openStore()
+		await store.upsert(item)
+		const external = JSON.stringify({ ...item, displayName: "External winner" })
+		const file = path.join(storage, "tasks", item.id, GlobalFileNames.historyItem)
+		const rename = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+			queueMicrotask(() => fsSync.writeFileSync(file, external))
+			throw sharingViolation
+		})
+
+		await expect(store.upsert({ ...item, status: "completed" })).rejects.toThrow("changed during metadata write")
+
+		expect(rename).toHaveBeenCalledOnce()
+		expect(await fs.readFile(file, "utf8")).toBe(external)
+		expect(await fs.readdir(path.dirname(file))).toEqual([GlobalFileNames.historyItem])
+		expect(store.get(item.id)).toEqual(item)
+	})
+
+	it("rechecks model route recovery ownership before retrying the rename", async () => {
+		const store = await openStore()
+		const current = { ...item, apiConfigName: "current route" }
+		await store.upsert(current)
+		let ownsRecovery = true
+		const rename = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+			queueMicrotask(() => {
+				ownsRecovery = false
+			})
+			throw sharingViolation
+		})
+
+		await expect(store.restoreModelRoute(item.id, current, item, () => ownsRecovery)).rejects.toThrow(
+			"model route recovery no longer owns the task",
+		)
+
+		expect(rename).toHaveBeenCalledOnce()
+		expect((await openStore()).get(item.id)).toEqual(current)
+	})
+
+	it.each([
+		["win32", "EIO"],
+		["linux", "EPERM"],
+	])("propagates %s rename failure %s immediately", async (platformName, code) => {
+		const store = await openStore()
+		await store.upsert(item)
+		Object.defineProperty(process, "platform", { ...platform, value: platformName })
+		const failure = Object.assign(new Error("Rename failed"), { code })
+		const rename = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+			throw failure
+		})
+
+		await expect(store.upsert({ ...item, status: "completed" })).rejects.toBe(failure)
+		expect(rename).toHaveBeenCalledOnce()
+		expect(store.get(item.id)).toEqual(item)
+	})
 })
 
 it("appends concurrent child IDs without rolling back newer parent history", async () => {

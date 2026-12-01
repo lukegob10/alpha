@@ -452,7 +452,7 @@ import {
 	type AgentTurnContinuationDiagnostic,
 } from "../agent/AgentTurnEngine"
 import { MAX_INCIDENT_RECEIPTS } from "../agent/IncidentDiagnostics"
-import { createAgentResponse } from "../agent/AgentResponse"
+import { createAgentResponse, getLastAssistantMessageText } from "../agent/AgentResponse"
 import {
 	buildCanonicalAnthropicAssistantHistoryContent,
 	buildCanonicalAssistantHistoryContent,
@@ -9670,7 +9670,6 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						sanitizeToolUseId(block.tool_use_id) === sanitizeToolUseId(stagedToolCallId),
 				)
 			: undefined
-		let joinedEvidence: Promise<void> | undefined
 		const lifetime = this.getTaskLifetimeCancellationSignal()
 		try {
 			for (let recheck = 0; ; recheck++) {
@@ -9710,13 +9709,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							message: t("common:errors.completion_evidence_changed_repeatedly"),
 						}
 					} else if (result.reasonCode === "evidence_pending") {
-						const evidence = this.pendingCommandVerification
-						if (joinedEvidence !== evidence) {
-							joinedEvidence = evidence
-							const failure = await this.waitForFinalCommandEvidence(evidence)
-							if (!failure && !superseded()) continue
-							if (failure) result = failure
-						}
+						// Background exits can invalidate successive snapshots without
+						// creating another evidence write. Recheck the gate after each one.
+						const failure = await this.waitForFinalCommandEvidence(this.pendingCommandVerification)
+						if (!failure && !superseded()) continue
+						if (failure) result = failure
 					} else {
 						result = await this.waitForCompletionGateDecision()
 						if (result.allowed && !superseded()) continue
@@ -12055,12 +12052,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (this.taskKind !== "subagent") return
 
 		const terminalSay = status === "completed" || status === "blocked" ? "completion_result" : "error"
-		const hasTerminalMessage = this.alphaMessages.some(
+		const turn = this.captureMessageTurn()
+		// A retained child shares history across runs. Before a turn is allocated,
+		// only the final row can already represent the current startup outcome.
+		const candidates = turn ? this.alphaMessages : this.alphaMessages.slice(-1)
+		const hasTerminalMessage = candidates.some(
 			(message) =>
 				message.type === "say" &&
 				message.say === terminalSay &&
 				message.partial !== true &&
-				Boolean(message.text?.trim()),
+				message.text === summary &&
+				message.turn?.runId === turn?.runId &&
+				message.turn?.turnId === turn?.turnId,
 		)
 		if (!hasTerminalMessage) {
 			const message: AlphaMessage = {
@@ -12069,6 +12072,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				say: terminalSay,
 				text: summary,
 				partial: false,
+				...(turn ? { turn } : {}),
 			}
 			this.observeUiMessageTimestamps([message])
 			this.alphaMessages.push(message)
@@ -12840,15 +12844,15 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	private shouldDeferAgentResultNotifications(response: AgentResponse): boolean {
 		if (response.toolCalls.length > 0) return false
-		const textItems = response.items.filter(
-			(item): item is Extract<AgentResponseItem, { type: "text" }> =>
-				item.type === "text" && item.text.trim().length > 0,
-		)
-		if (textItems.some((item) => item.phase === "final_answer")) return true
-		return (
-			response.outcome?.requiresContinuation !== true &&
-			response.text.trim().length > 0 &&
-			!textItems.some((item) => item.phase === "commentary")
+		// Codex 33aab1f2 defers passive mail at an explicit final marker, including
+		// an empty one. The provider's turn boundary still owns completion.
+		return response.items.some(
+			(item) =>
+				item.type === "text" &&
+				(item.phase === "final_answer" ||
+					(item.phase === undefined &&
+						response.outcome?.requiresContinuation !== true &&
+						item.text.trim().length > 0)),
 		)
 	}
 
@@ -16463,20 +16467,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						},
 					},
 				)
-				// A few legacy integrations still stub this public method with its
-				// historical boolean result. Normalize that boundary while keeping all
-				// production paths on explicit step statuses.
-				const responseMessageIndex = findLastIndex(
-					this.alphaMessages,
+				// A terminal sample can carry no text. Only its own published rows are
+				// eligible for promotion, even when an earlier step shares the turn ID.
+				const assistantMessageTs = findLast(
+					this.alphaMessages.slice(this.recoveryAttemptMessageStart),
 					(message) =>
 						message.type === "say" &&
 						(message.say === "text" || message.say === "completion_result") &&
 						message.turn?.runId === this.agentRunId &&
 						message.turn?.turnId === this.agentTurnId &&
 						!message.turn?.inputKind,
-				)
-				const assistantMessageTs =
-					this.alphaMessages[responseMessageIndex]?.ts ?? this.currentAssistantResponseMessageTs
+				)?.ts
+				// Legacy integrations can still return the historical boolean step result.
 				const legacyDidEndLoop = typeof rawStepResult === "boolean" && rawStepResult
 				const result: TaskStepExecutionResult =
 					typeof rawStepResult === "boolean" ? { status: "completed" } : rawStepResult
@@ -16719,6 +16721,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				if (step?.legacyDidEndLoop || stepResult.status !== "completed" || this.abort || this.didComplete) {
 					return {
 						nextInput: "complete",
+						terminalToolHandled: this.didComplete,
 						status: stepResult.status,
 						reason: stepResult.reason,
 						error: stepResult.error,
@@ -16736,7 +16739,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							reason: "Goal turn receipts could not be saved.",
 						}
 					}
-					return { nextInput: "complete", status: "completed" }
+					return { nextInput: "complete", status: "completed", terminalToolHandled: true }
 				}
 
 				const reasoningOnlyResponse =
@@ -16908,7 +16911,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					if (!decision.allowed) return continueAfterCompletionRejection(decision)
 				}
 				// As in Codex 67f0994, Stop runs before goal idle continuation, including progress turns.
-				const hooks = await this.evaluateCompletionHooks(this.goalTurnCompletionText ?? outcome.response.text)
+				const lastAssistantMessage = getLastAssistantMessageText(outcome.response)
+				const hooks = await this.evaluateCompletionHooks(this.goalTurnCompletionText ?? lastAssistantMessage)
 				if (
 					this.abort ||
 					this.getTaskLifetimeCancellationSignal().aborted ||
@@ -16929,7 +16933,26 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					}
 				}
 				if (goalProgress && goal && !goal.recoveryDeferred && (await this.getTaskMode()) === "code") return
-				return admitTaskCompletion(outcome)
+				const continuation = await admitTaskCompletion(outcome, lastAssistantMessage)
+				if (
+					this.taskKind === "subagent" &&
+					!this.didComplete &&
+					!isStopping() &&
+					ownsTurnAndSample() &&
+					(this.hasPendingSteerMessage() || this.messageQueueService.hasUnconsumedInput()) &&
+					this.currentAssistantResponseMessageTs !== undefined
+				) {
+					// A child owes its parent one report for the assignment. Keep a superseded
+					// report as ordinary text while it incorporates guidance in the next turn.
+					const report = this.findMessageByTimestamp(this.currentAssistantResponseMessageTs)
+					if (
+						report?.say === "completion_result" &&
+						report.turn?.runId === this.agentRunId &&
+						report.turn?.turnId === this.agentTurnId
+					)
+						await this.retractCompletionResult()
+				}
+				return continuation
 			},
 			releaseStep: async (sample) => {
 				sample.step?.result.transaction?.release()
@@ -17180,6 +17203,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		const admitTaskCompletion = async (
 			outcome: Extract<AgentTurnOutcome, { status: "completed" }>,
+			lastAssistantMessage: string,
 		): Promise<AgentTurnContinuation<TaskTurnInput> | undefined> => {
 			const isStopped = () =>
 				this.abort || this.abandoned || this.getTaskLifetimeCancellationSignal().aborted || !ownsTurnAndSample()
@@ -17209,8 +17233,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 			// Codex 81b995a6 keeps actionable Stop feedback inside the open turn.
 			// Alpha's durable evidence gate has the same continuation semantics.
-			const completionText = this.goalTurnCompletionText ?? outcome.response.text
-			if (finalAssistantMessageTs !== undefined) this.currentAssistantResponseMessageTs = finalAssistantMessageTs
+			const completionText = this.goalTurnCompletionText ?? lastAssistantMessage
+			this.currentAssistantResponseMessageTs = finalAssistantMessageTs
 			try {
 				await this.presentCompletionResult(completionText)
 			} catch (error) {

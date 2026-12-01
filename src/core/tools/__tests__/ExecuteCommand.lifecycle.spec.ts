@@ -176,6 +176,69 @@ async function createFixture(
 }
 
 describe("command launch failure ownership", () => {
+	it("releases the Execa reservation if the approved shell changed before spawn", async () => {
+		const fixture = await createFixture()
+		const terminal = new ExecaTerminal(
+			1,
+			fixture.cwd,
+			{},
+			{
+				shellPath: process.execPath,
+				family: "sh",
+				login: false,
+				binaryIdentity: "previous-identity",
+				identity: "approved-before-replacement",
+			},
+		)
+		terminal.taskId = fixture.task.taskId
+		vi.mocked(TerminalRegistry.getOrCreateTerminal).mockResolvedValue(terminal)
+		const onExecutionState = vi.fn()
+
+		await expect(
+			executeCommandInTerminal(fixture.task, {
+				executionId: "approved-shell-changed",
+				toolCallId: "pre-spawn-command",
+				command: "echo unused",
+				terminalShellIntegrationDisabled: true,
+				onExecutionState,
+			}),
+		).rejects.toThrow("approved shell executable changed")
+
+		expect(onExecutionState).toHaveBeenLastCalledWith("no")
+		expect(fixture.task.suspendAfterCurrentTurn).not.toHaveBeenCalled()
+		expect(fixture.store.getVerificationObligations()).toEqual([])
+	})
+
+	it("settles the real Execa workspace change when an output writer fails before the exit notification", async () => {
+		const fixture = await createFixture()
+		const storage = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-command-writer-failure-"))
+		directories.push(storage)
+		Object.assign(fixture.provider, { context: { globalStorageUri: { fsPath: storage } } })
+		const terminal = new ExecaTerminal(1, fixture.cwd)
+		terminal.taskId = fixture.task.taskId
+		vi.mocked(TerminalRegistry.getOrCreateTerminal).mockResolvedValue(terminal)
+		vi.spyOn(OutputInterceptor.prototype, "writeWithBackpressure").mockRejectedValue(
+			new Error("output write failed"),
+		)
+
+		await expect(
+			executeCommandInTerminal(fixture.task, {
+				executionId: "output-writer-failure",
+				toolCallId: "command-with-output",
+				command: `node -e "require('node:fs').writeFileSync('created.txt','saved');console.log('finished')"`,
+				terminalShellIntegrationDisabled: true,
+			}),
+		).rejects.toThrow("output write failed")
+
+		expect(await fs.readFile(path.join(fixture.cwd, "created.txt"), "utf8")).toBe("saved")
+		expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
+		expect(fixture.task.failCommandExecution).toHaveBeenCalled()
+		expect(fixture.store.getVerificationObligations()).toEqual([
+			expect.objectContaining({ changedFiles: ["created.txt"], mutationReservations: [] }),
+		])
+		expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(true)
+	})
+
 	it("joins the original archive and releases a proven prelaunch reservation", async () => {
 		const fixture = await createFixture()
 		const terminal = new ExecaTerminal(1, fixture.cwd)

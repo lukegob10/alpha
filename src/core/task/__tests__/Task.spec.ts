@@ -6642,9 +6642,17 @@ describe("Alpha", () => {
 			},
 		)
 
-		it.each(["commentary", "reasoning"] as const)(
+		it.each([
+			["commentary", createAgentResponse([{ type: "text", text: "Checking the review", phase: "commentary" }])],
+			["partial_answer", createAgentResponse([{ type: "text", text: "First finding", phase: "partial_answer" }])],
+			["reasoning", createAgentResponse([{ type: "reasoning", text: "Thinking about the review" }])],
+			[
+				"untagged empty completion",
+				createAgentResponse([], { status: "completed", requiresContinuation: false }),
+			],
+		] as const)(
 			"continues after %s to read automatic child reports without calling wait_agent",
-			async (phase) => {
+			async (_phase, response) => {
 				const task = createTask()
 				let resultPending = false
 				mockProvider.hasPendingAgentResultNotifications = vi.fn(() => resultPending)
@@ -6673,14 +6681,7 @@ describe("Alpha", () => {
 					.spyOn(task, "runAgentRequests")
 					.mockImplementationOnce(async () => {
 						resultPending = true
-						return {
-							status: "completed",
-							response: createAgentResponse(
-								phase === "reasoning"
-									? [{ type: "reasoning", text: "Thinking about the review" }]
-									: [{ type: "text", text: "Checking the review", phase: "commentary" }],
-							),
-						}
+						return { status: "completed", response }
 					})
 					.mockImplementationOnce(async () => {
 						await task["deliverAgentMessages"]()
@@ -6703,19 +6704,27 @@ describe("Alpha", () => {
 			},
 		)
 
-		it.each(["final_answer", undefined] as const)(
-			"retains passive child reports after a %s answer without another model request",
-			async (phase) => {
+		it.each([
+			["final_answer", "Review complete"],
+			["final_answer", ""],
+			[undefined, "Review complete"],
+		] as const)(
+			"retains passive child reports after a %s answer (%j) without another model request",
+			async (phase, text) => {
 				const task = createTask()
 				mockProvider.hasPendingAgentResultNotifications = vi.fn(() => true)
 				const delivery = vi.fn(async () => undefined)
 				mockProvider.deliverAgentMessages = delivery
-				const request = vi.spyOn(task, "runAgentRequests").mockResolvedValue({
-					status: "completed",
-					response: createAgentResponse([
-						{ type: "text", text: "Review complete", ...(phase ? { phase } : {}) },
-					]),
-				})
+				const request = vi
+					.spyOn(task, "runAgentRequests")
+					.mockResolvedValue(true)
+					.mockResolvedValueOnce({
+						status: "completed",
+						response: createAgentResponse(
+							[{ type: "text", text, ...(phase ? { phase } : {}) }],
+							text ? undefined : { status: "completed", requiresContinuation: false },
+						),
+					})
 				await task["initiateTaskLoop"]([{ type: "text", text: "start" }])
 				expect(request).toHaveBeenCalledOnce()
 				expect(delivery).not.toHaveBeenCalled()

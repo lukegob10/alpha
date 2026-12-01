@@ -1789,39 +1789,54 @@ describe("Task persistence", () => {
 			}
 		})
 
-		it.each(["verification_failed", "evidence_pending"] as const)(
-			"keeps completion recoverable when the single recheck returns %s",
-			async (reasonCode) => {
-				const task = createTask()
-				mockProvider.prepareTaskCompletionLifecycle = vi.fn().mockResolvedValue(undefined)
-				mockProvider.rollbackTaskCompletionLifecycle = vi.fn().mockResolvedValue(undefined)
-				const { waitOpened, settle, decision } = holdCompletionEvidence(task)
-				decision.mockResolvedValueOnce({
-					allowed: false,
-					classification: reasonCode === "evidence_pending" ? "waiting" : "blocked",
-					reasonCode,
-					message: "Fresh verification still prevents completion.",
-					modelCanResolveRejection: false,
-				})
-				const suspend = vi.spyOn(task, "suspendAfterCurrentTurn")
-				const completing = task.finalizeTaskCompletion()
+		it("keeps completion recoverable when freshly persisted evidence blocks it", async () => {
+			const task = createTask()
+			mockProvider.prepareTaskCompletionLifecycle = vi.fn().mockResolvedValue(undefined)
+			mockProvider.rollbackTaskCompletionLifecycle = vi.fn().mockResolvedValue(undefined)
+			const { waitOpened, settle, decision } = holdCompletionEvidence(task)
+			decision.mockResolvedValueOnce({
+				allowed: false,
+				classification: "blocked",
+				reasonCode: "verification_failed",
+				message: "Fresh verification still prevents completion.",
+				modelCanResolveRejection: false,
+			})
+			const suspend = vi.spyOn(task, "suspendAfterCurrentTurn")
+			const completing = task.finalizeTaskCompletion()
+			try {
+				await waitOpened
+				settle()
+				await expect(completing).resolves.toBe(false)
+				expect(decision).toHaveBeenCalledTimes(2)
+				expect(mockProvider.rollbackTaskCompletionLifecycle).toHaveBeenCalledTimes(2)
+				expect(suspend).toHaveBeenCalledExactlyOnceWith(
+					"Task remains incomplete and unverified. Fresh verification still prevents completion.",
+				)
+				expect(task.isCompleted()).toBe(false)
+			} finally {
+				settle()
+				await completing
+			}
+		})
 
-				try {
-					await waitOpened
-					settle()
-					await expect(completing).resolves.toBe(false)
-					expect(decision).toHaveBeenCalledTimes(2)
-					expect(mockProvider.rollbackTaskCompletionLifecycle).toHaveBeenCalledTimes(2)
-					expect(suspend).toHaveBeenCalledExactlyOnceWith(
-						"Task remains incomplete and unverified. Fresh verification still prevents completion.",
-					)
-					expect(task.isCompleted()).toBe(false)
-				} finally {
-					settle()
-					await completing
-				}
-			},
-		)
+		it("bounds final verification when every new snapshot is already stale", async () => {
+			const task = createTask()
+			mockProvider.prepareTaskCompletionLifecycle = vi.fn().mockResolvedValue(undefined)
+			mockProvider.rollbackTaskCompletionLifecycle = vi.fn().mockResolvedValue(undefined)
+			vi.spyOn(task, "getCompletionGateDecision").mockResolvedValue({
+				allowed: false,
+				classification: "waiting",
+				reasonCode: "evidence_pending",
+				modelCanResolveRejection: false,
+			})
+			const rejected = vi.fn()
+			await expect(task.finalizeTaskCompletion(undefined, rejected)).resolves.toBe(false)
+			expect(rejected).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ classification: "blocked", reasonCode: "stale_content" }),
+			)
+			expect(mockProvider.rollbackTaskCompletionLifecycle).toHaveBeenCalledTimes(4)
+			expect(task.isCompleted()).toBe(false)
+		})
 
 		it("rejects a save that starts and settles during the final verification gate", async () => {
 			const task = createTask()

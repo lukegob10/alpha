@@ -47,6 +47,8 @@ export interface AgentTurnPhaseResult {
 export interface AgentTurnContinuation<TInput> {
 	nextInput: TInput | "complete"
 	requiresContinuation?: boolean
+	/** A terminal tool effect already satisfied the provider's requested tool follow-up. */
+	terminalToolHandled?: boolean
 	continuationReason?: AgentTurnContinuationReason
 	status?: AgentTurnStepStatus
 	reason?: string
@@ -541,8 +543,11 @@ export class AgentTurnEngine<TInput, TStep = unknown> {
 									continuation.requiresContinuation,
 									steps,
 								)
+								const terminalToolHandled =
+									continuation.terminalToolHandled && sample.response.toolCalls.length > 0
 								const requiresContinuation =
-									continuation.requiresContinuation || sample.response.outcome?.requiresContinuation
+									continuation.requiresContinuation ||
+									(sample.response.outcome?.requiresContinuation && !terminalToolHandled)
 								if (continuation.nextInput === "complete" && requiresContinuation) {
 									outcome = terminalOutcome(
 										"incomplete",

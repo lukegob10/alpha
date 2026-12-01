@@ -101,6 +101,36 @@ export interface AgentResponse {
 	outcome?: AgentResponseOutcome
 }
 
+export function canMergeAssistantText(previous: AssistantMessageMetadata, current: AssistantMessageMetadata): boolean {
+	return (
+		// A matching phase describes meaning, not message identity. Only legacy
+		// fragments with no metadata may merge without a known source boundary.
+		(previous.id !== undefined || previous.outputIndex !== undefined || previous.phase === undefined) &&
+		previous.id === current.id &&
+		previous.phase === current.phase &&
+		previous.outputIndex === current.outputIndex
+	)
+}
+
+/** Codex 33aab1f2 passes the last visible assistant message to Stop and turn completion. */
+export function getLastAssistantMessageText(response: AgentResponse): string {
+	const text = response.items.filter((item) => item.type === "text")
+	if (!text.some((item) => item.id !== undefined || item.outputIndex !== undefined || item.phase !== undefined))
+		return response.text
+
+	for (let end = text.length; end > 0; ) {
+		let start = end - 1
+		while (start > 0 && canMergeAssistantText(text[start - 1], text[start])) start--
+		const message = text
+			.slice(start, end)
+			.map((item) => item.text)
+			.join("")
+		if (message.trim()) return message
+		end = start
+	}
+	return ""
+}
+
 /**
  * Build the compatibility projections from an ordered item list.
  *
