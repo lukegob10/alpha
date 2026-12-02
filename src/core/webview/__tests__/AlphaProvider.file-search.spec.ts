@@ -30,6 +30,7 @@ function fixture() {
 	let attached = true
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskSessions: { getOwnedTasks: () => [] },
+		publishedTaskTranscriptRevisions: new Map(),
 		taskStack: [],
 		subagentRunFinalizations: new Map(),
 		webviewMessageQueue: Promise.resolve(),

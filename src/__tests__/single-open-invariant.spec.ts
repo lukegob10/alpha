@@ -234,6 +234,7 @@ describe("Task creation and navigation ownership", () => {
 			taskNavigationGeneration: 0,
 			getActiveTask: vi.fn(() => activeTask),
 			finalizeActiveCompletionCandidate: vi.fn().mockResolvedValue(undefined),
+			setCurrentView: Reflect.get(AlphaProvider.prototype, "setCurrentView"),
 			taskSessions: { clearFocus },
 			resetNewTaskDraftMode,
 			postTaskStateToWebview,
@@ -245,6 +246,7 @@ describe("Task creation and navigation ownership", () => {
 		await (AlphaProvider.prototype as any).startBlankTask.call(provider)
 
 		expect(clearFocus).toHaveBeenCalledTimes(1)
+		expect(provider).toHaveProperty("currentView", { type: "newTaskDraft" })
 		expect(resetNewTaskDraftMode).toHaveBeenCalledTimes(1)
 		expect(activeTask.emit).toHaveBeenCalledWith("taskUnfocused")
 		expect(postTaskStateToWebview).toHaveBeenCalledWith({ clearManagedAgentTree: true })
@@ -294,6 +296,7 @@ describe("Task creation and navigation ownership", () => {
 				.createTaskWithHistoryItemUnderOwnership,
 			getTaskOwner: (AlphaProvider.prototype as any).getTaskOwner,
 			taskSessions: new TaskSessionRegistry(),
+			setCurrentView: Reflect.get(AlphaProvider.prototype, "setCurrentView"),
 			getCurrentTask: vi.fn(() => undefined), // ensure not rehydrating
 			getLiveTask: AlphaProvider.prototype.getLiveTask,
 			removeTaskFromStack,
@@ -350,6 +353,7 @@ describe("Task creation and navigation ownership", () => {
 		expect(removeTaskFromStack).toHaveBeenCalledTimes(1)
 		expect(addTaskToStack).toHaveBeenCalledTimes(1)
 		expect(provider.getLiveTask(historyItem.id)).toBe(task)
+		expect(provider).toHaveProperty("currentView", { type: "task", taskId: historyItem.id })
 	})
 
 	it("IPC task creation preserves the selected task and forwards runtime configuration", async () => {
