@@ -83,11 +83,18 @@ export async function exerciseUnattendedLifecycle(
 					s.resumeFrames();w.requestAnimationFrame=originalRequest;w.cancelAnimationFrame=originalCancel;
 					d.getSelection()?.removeAllRanges();delete d.defaultView.__alphaUnattended};
 				d.defaultView.__alphaUnattended=s;d.getSelection()?.removeAllRanges();
-				if(${testCase.selection}){const element=d.querySelector('[data-chat-message-index] p');
-					if(!element)throw new Error('Unattended fixture needs row text');const range=d.createRange();
+				if(${testCase.selection}){
+					// Older rows can leave the render window while the newly submitted turn arrives.
+					const element=[...d.querySelectorAll('[data-chat-message-index] p')].findLast(p=>
+						!p.closest('[hidden]')&&p.textContent?.startsWith('Lifecycle fixture row '));
+					if(!element)throw new Error('Unattended selection needs a completed fixture paragraph');const range=d.createRange();
 					range.selectNodeContents(element);d.getSelection().addRange(range)}return true})()`)
 			const before = await read(round)
-			assert.equal(before.selected, testCase.selection, "Unattended selection setup must match its case")
+			assert.equal(
+				before.selected,
+				testCase.selection,
+				`Unattended selection setup for ${testCase.mode}, round ${round}`,
+			)
 			const owner = await cdp.request<{ result: { value: boolean } }>(
 				"Runtime.evaluate",
 				{
