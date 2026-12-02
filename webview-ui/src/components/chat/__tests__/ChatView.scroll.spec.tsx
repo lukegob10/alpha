@@ -1,4 +1,5 @@
 import React, { useImperativeHandle } from "react"
+import { installNativeTestFocus } from "@/utils/test-native-focus"
 import { act, fireEvent, render, waitFor } from "@/utils/test-utils"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
@@ -324,10 +325,79 @@ describe("ChatView native scroll behavior", () => {
 
 		renderView()
 		await act(async () => postState([], "long-task"))
-		await act(async () => postState(messages, "long-task"))
-
+		const pendingScroller = getScrollable()
+		const restoreFocus = installNativeTestFocus()
+		try {
+			pendingScroller.focus()
+			await act(async () => postState(messages, "long-task"))
+			expect(getScrollable()).toBe(pendingScroller)
+			expect(pendingScroller).toHaveFocus()
+		} finally {
+			restoreFocus()
+		}
 		expect(document.querySelectorAll("[data-testid='chat-row']")).toHaveLength(80)
 		expect(document.querySelector("[data-testid='chat-load-older']")).toBeTruthy()
+	})
+
+	it("gives different saved chats their own scroller when their opening timestamps coincide", async () => {
+		const first = buildMessages(1000)
+		const second = [...first.slice(0, 1), { ...first[1], text: "A separate saved reply" }]
+		renderView()
+		await act(async () => postState(first, "first-chat"))
+		const firstScroller = getScrollable()
+		await act(async () => postState(second, "second-chat"))
+		expect(getScrollable()).not.toBe(firstScroller)
+	})
+
+	it("keeps a reopened final reply at the bottom through late layout until the reader scrolls away", async () => {
+		let notifyContentResize: (() => void) | undefined
+		vi.stubGlobal(
+			"ResizeObserver",
+			class implements ResizeObserver {
+				constructor(private readonly notify: ResizeObserverCallback) {}
+				observe(element: Element) {
+					if (element.matches("[data-testid='chat-transcript-content']")) {
+						notifyContentResize = () => this.notify([], this)
+					}
+				}
+				unobserve() {}
+				disconnect() {}
+			},
+		)
+		try {
+			renderView()
+			await act(async () => postState(buildMessages(1000), "previous-chat"))
+			seedBottomGeometry(getScrollable())
+			await beginBrowsing(getScrollable())
+
+			await act(async () =>
+				postState(
+					[
+						...buildMessages(2000),
+						{ type: "say", say: "completion_result", ts: 2003, text: "Saved final reply", partial: false },
+					],
+					"completed-chat",
+				),
+			)
+			const scroller = getScrollable()
+			setScrollGeometry(scroller, { scrollHeight: 1000, clientHeight: 400, scrollTop: 0 })
+			expect(notifyContentResize).toBeTypeOf("function")
+			act(() => notifyContentResize!())
+			await waitFor(() => expect(scroller.scrollTop).toBe(600))
+
+			// A late diagram layout is observed after animation callbacks and before the browser paints.
+			Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1350 })
+			act(() => notifyContentResize!())
+			expect(scroller.scrollTop).toBe(950)
+
+			await beginBrowsing(scroller)
+			Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1600 })
+			act(() => notifyContentResize!())
+			expect(scroller.scrollTop).toBe(450)
+			expect(getScrollToBottomButton()).toBeVisible()
+		} finally {
+			vi.unstubAllGlobals()
+		}
 	})
 
 	it("keeps a visible history row at its viewport offset when Load older prepends messages", async () => {

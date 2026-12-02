@@ -3618,7 +3618,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				<div data-testid="chat-transcript-viewport" className="relative mb-2 min-h-0 flex-1 overflow-hidden">
 					<div
 						ref={bindTranscriptScroller}
-						key={task.ts}
+						key={transcriptTaskKey}
 						data-testid="chat-transcript-scroller"
 						data-chat-transcript-scroller="true"
 						tabIndex={0}

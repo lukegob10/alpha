@@ -757,11 +757,11 @@ describe("AlphaProvider", () => {
 	})
 
 	test("shows the current release announcement once per installation without a reporting consent gate", async () => {
-		const announcementId = "december-2026-v3.2.46-task-completion"
+		const announcementId = "december-2026-v3.2.47-saved-chat-scrolling"
 
 		expect(provider.latestAnnouncementId).toBe(announcementId)
 
-		await provider.contextProxy.setValue("lastShownAnnouncementId", "november-2026-v3.2.45-windows-verification")
+		await provider.contextProxy.setValue("lastShownAnnouncementId", "december-2026-v3.2.46-task-completion")
 		const state = await provider.getStateToPostToWebview()
 		expect(state.shouldShowAnnouncement).toBe(true)
 		for (const key of ["telemetrySetting", "telemetryKey", "machineId"]) {

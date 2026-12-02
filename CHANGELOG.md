@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.47
+
+### Patch Changes
+
+- Reopening a saved chat keeps the end of the final answer in view while diagrams load. Scrolling up preserves your
+  reading position.
+
 ## 3.2.46
 
 ### Patch Changes

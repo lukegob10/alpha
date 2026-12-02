@@ -1,5 +1,5 @@
 import React from "react"
-import { act, renderHook } from "@/utils/test-utils"
+import { act, render, renderHook } from "@/utils/test-utils"
 
 import { useChatScrollController, type UseChatScrollControllerOptions } from "../useChatScrollController"
 
@@ -90,11 +90,13 @@ describe("useChatScrollController", () => {
 		vi.stubGlobal(
 			"ResizeObserver",
 			class {
-				constructor(callback: ResizeObserverCallback) {
+				constructor(private callback: ResizeObserverCallback) {
 					resizeObserverCallback = callback
 				}
 				observe() {}
-				disconnect() {}
+				disconnect() {
+					if (resizeObserverCallback === this.callback) resizeObserverCallback = undefined
+				}
 			},
 		)
 	})
@@ -116,6 +118,81 @@ describe("useChatScrollController", () => {
 		expect(frameCallbacks).toHaveLength(1)
 		flushFrame()
 		expect(scroller.scrollTop).toBe(600)
+	})
+
+	it("keeps the final line in view before painting a delayed diagram resize", () => {
+		const { scroller } = createHarness()
+		flushFrame()
+
+		// ResizeObserver delivers after this frame's animation callbacks and before its paint.
+		for (const scrollHeight of [1_360, 1_240, 1_600]) {
+			const scrollTop = Math.min(scroller.scrollTop, scrollHeight - scroller.clientHeight)
+			setScrollGeometry(scroller, { scrollHeight, clientHeight: 400, scrollTop })
+			act(() => resizeObserverCallback?.([], {} as ResizeObserver))
+
+			expect(scroller.scrollTop + scroller.clientHeight).toBe(scrollHeight)
+		}
+	})
+
+	it("positions the first populated commit of a restored task at the bottom", () => {
+		const { rerender, initialProps, scroller } = createHarness({ taskKey: "saved", itemCount: 0 })
+		setScrollGeometry(scroller, { scrollHeight: 1_850, clientHeight: 400, scrollTop: 0 })
+		rerender({ ...initialProps, itemCount: 4 })
+
+		expect(scroller.scrollTop).toBe(1_450)
+	})
+
+	it("cancels a pending bottom pin while the selected task has no transcript", () => {
+		const { result, rerender, initialProps, scroller } = createHarness({ taskKey: "saved" })
+		flushFrame()
+		act(() => result.current.handleContentLoad())
+		scroller.scrollTop = 420
+		rerender({ ...initialProps, taskTs: undefined })
+		act(() => resizeObserverCallback?.([], {} as ResizeObserver))
+		flushFrame()
+
+		expect(scroller.scrollTop).toBe(420)
+		expect(result.current.scrollMode).toBe("BROWSING")
+	})
+
+	it("continues to observe layout after StrictMode replays effects and disconnects on unmount", () => {
+		function Transcript() {
+			const { setScrollerRef, setContentRef } = useChatScrollController({ taskTs: 100, itemCount: 3 })
+			return (
+				<div ref={setScrollerRef} data-testid="scroller">
+					<div ref={setContentRef} />
+				</div>
+			)
+		}
+		const { getByTestId, unmount } = render(
+			<React.StrictMode>
+				<Transcript />
+			</React.StrictMode>,
+		)
+		const scroller = getByTestId("scroller")
+		flushFrame()
+		setScrollGeometry(scroller, { scrollHeight: 1_250, clientHeight: 400, scrollTop: 600 })
+		act(() => resizeObserverCallback?.([], {} as ResizeObserver))
+		flushFrame()
+		expect(scroller.scrollTop).toBe(850)
+
+		unmount()
+		expect(resizeObserverCallback).toBeUndefined()
+	})
+
+	it("preserves browsing when a saved task's opening message replaces its metadata timestamp", () => {
+		const { result, rerender, initialProps, scroller } = createHarness({ taskKey: "saved" })
+		flushFrame()
+		act(() => result.current.handleScrollerWheel({ deltaY: -80 } as React.WheelEvent<HTMLElement>))
+		scroller.scrollTop = 500
+		emitScroll(result, scroller)
+
+		rerender({ ...initialProps, taskTs: 10, itemCount: 4 })
+		act(() => resizeObserverCallback?.([], {} as ResizeObserver))
+		flushFrame()
+
+		expect(scroller.scrollTop).toBe(500)
+		expect(result.current.scrollMode).toBe("BROWSING")
 	})
 
 	it("releases follow immediately for an upward wheel gesture", () => {
@@ -364,8 +441,6 @@ describe("useChatScrollController", () => {
 			})
 		})
 
-		expect(scroller.scrollTop).toBe(450)
-		flushFrame()
 		expect(result.current.scrollMode).toBe("FOLLOWING")
 		expect(scroller.scrollTop).toBe(600)
 	})

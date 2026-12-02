@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Alpha keeps your final answer while background commands finish reporting, then shows it once when verification succeeds."
+		"Reopening a saved chat keeps the final answer in view as diagrams load. If you scroll up, Alpha keeps your place."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

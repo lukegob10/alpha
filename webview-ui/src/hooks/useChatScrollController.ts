@@ -40,8 +40,7 @@ interface ReadingAnchor {
 }
 
 interface PendingReadingAnchor {
-	taskKey: string | undefined
-	taskTs: number
+	taskIdentity: string | number
 	scroller: HTMLElement
 	anchors: ReadingAnchor[]
 }
@@ -116,11 +115,13 @@ export function useChatScrollController({
 	itemCount,
 }: UseChatScrollControllerOptions): UseChatScrollControllerReturn {
 	const hasTask = taskTs !== undefined
+	const taskIdentity = hasTask ? (taskKey ?? taskTs) : undefined
 	const [scrollMode, setScrollMode] = useState<ChatScrollMode>(hasTask ? "FOLLOWING" : "BROWSING")
 	const scrollModeRef = useRef<ChatScrollMode>(hasTask ? "FOLLOWING" : "BROWSING")
-	const taskKeyRef = useRef(taskKey)
-	const taskTsRef = useRef(taskTs)
-	const itemCountRef = useRef(itemCount)
+	const transcriptRef = useRef<{ taskIdentity: typeof taskIdentity; itemCount: number }>({
+		taskIdentity: undefined,
+		itemCount: 0,
+	})
 	const scrollerRef = useRef<HTMLElement | null>(null)
 	const contentRef = useRef<HTMLElement | null>(null)
 	const previousGeometryRef = useRef<ScrollGeometry | null>(null)
@@ -128,10 +129,6 @@ export function useChatScrollController({
 	const resizeObserverRef = useRef<ResizeObserver | null>(null)
 	const bottomPinFrameRef = useRef<number | null>(null)
 	const pendingReadingAnchorRef = useRef<PendingReadingAnchor | null>(null)
-
-	taskKeyRef.current = taskKey
-	taskTsRef.current = taskTs
-	itemCountRef.current = itemCount
 
 	const cancelBottomPin = useCallback(() => {
 		if (bottomPinFrameRef.current === null) {
@@ -150,11 +147,27 @@ export function useChatScrollController({
 	}, [])
 
 	// Bottom following targets the browser's exact maximum instead of an estimated list position.
+	const pinToBottom = useCallback(() => {
+		const scroller = scrollerRef.current
+		const { taskIdentity, itemCount } = transcriptRef.current
+		if (!scroller || scrollModeRef.current !== "FOLLOWING" || taskIdentity === undefined || itemCount === 0) {
+			return
+		}
+		const geometry = readGeometry(scroller)
+		const bottom = Math.max(0, geometry.scrollHeight - geometry.clientHeight)
+		if (Math.abs(geometry.scrollTop - bottom) > CHAT_BOTTOM_EPSILON_PX) {
+			scroller.scrollTop = bottom
+			geometry.scrollTop = scroller.scrollTop
+		}
+		previousGeometryRef.current = geometry
+	}, [])
+
 	const scheduleBottomPin = useCallback(() => {
+		const { taskIdentity, itemCount } = transcriptRef.current
 		if (
 			scrollModeRef.current !== "FOLLOWING" ||
-			taskTsRef.current === undefined ||
-			itemCountRef.current === 0 ||
+			taskIdentity === undefined ||
+			itemCount === 0 ||
 			bottomPinFrameRef.current !== null
 		) {
 			return
@@ -162,24 +175,9 @@ export function useChatScrollController({
 
 		bottomPinFrameRef.current = window.requestAnimationFrame(() => {
 			bottomPinFrameRef.current = null
-			const scroller = scrollerRef.current
-			if (
-				!scroller ||
-				scrollModeRef.current !== "FOLLOWING" ||
-				taskTsRef.current === undefined ||
-				itemCountRef.current === 0
-			) {
-				return
-			}
-
-			const geometry = readGeometry(scroller)
-			const bottom = Math.max(0, geometry.scrollHeight - geometry.clientHeight)
-			if (Math.abs(geometry.scrollTop - bottom) > CHAT_BOTTOM_EPSILON_PX) {
-				scroller.scrollTop = bottom
-			}
-			previousGeometryRef.current = readGeometry(scroller)
+			pinToBottom()
 		})
-	}, [])
+	}, [pinToBottom])
 
 	const reconnectResizeObserver = useCallback(() => {
 		resizeObserverRef.current?.disconnect()
@@ -195,11 +193,9 @@ export function useChatScrollController({
 			return
 		}
 
-		const observer = new ResizeObserver(() => {
-			if (scrollModeRef.current === "FOLLOWING") {
-				scheduleBottomPin()
-			}
-		})
+		// Resize delivery follows animation callbacks. Pin here so a resized final row
+		// cannot paint at the previous scroll position for a frame.
+		const observer = new ResizeObserver(pinToBottom)
 		if (scroller) {
 			observer.observe(scroller)
 		}
@@ -207,7 +203,7 @@ export function useChatScrollController({
 			observer.observe(content)
 		}
 		resizeObserverRef.current = observer
-	}, [scheduleBottomPin])
+	}, [pinToBottom])
 
 	const releaseFollow = useCallback(
 		(_reason: ChatScrollReleaseReason) => {
@@ -220,15 +216,13 @@ export function useChatScrollController({
 
 	const preserveReadingAnchor = useCallback((update: () => void) => {
 		const scroller = scrollerRef.current
-		const taskTs = taskTsRef.current
+		const { taskIdentity } = transcriptRef.current
 		const anchors =
-			scrollModeRef.current === "BROWSING" && scroller && taskTs !== undefined
+			scrollModeRef.current === "BROWSING" && scroller && taskIdentity !== undefined
 				? captureReadingAnchors(scroller)
 				: []
 		pendingReadingAnchorRef.current =
-			scroller && taskTs !== undefined && anchors.length > 0
-				? { taskKey: taskKeyRef.current, taskTs, scroller, anchors }
-				: null
+			scroller && taskIdentity !== undefined && anchors.length > 0 ? { taskIdentity, scroller, anchors } : null
 		try {
 			update()
 		} catch (error) {
@@ -263,37 +257,35 @@ export function useChatScrollController({
 		[reconnectResizeObserver, scheduleBottomPin],
 	)
 
-	useEffect(
-		() => () => {
+	useEffect(() => {
+		if (!resizeObserverRef.current) reconnectResizeObserver()
+		return () => {
 			pendingReadingAnchorRef.current = null
 			cancelBottomPin()
 			resizeObserverRef.current?.disconnect()
-		},
-		[cancelBottomPin],
-	)
+			resizeObserverRef.current = null
+		}
+	}, [cancelBottomPin, reconnectResizeObserver])
 
 	// A new task starts attached to its output. Appending to the same task never
 	// overrides an explicit browsing decision.
 	useLayoutEffect(() => {
-		pendingReadingAnchorRef.current = null
-		cancelBottomPin()
-		pointerScrollingRef.current = false
-		previousGeometryRef.current = scrollerRef.current ? readGeometry(scrollerRef.current) : null
-
-		if (taskTs === undefined) {
-			transitionTo("BROWSING")
-			return
+		const previous = transcriptRef.current
+		const taskChanged = previous.taskIdentity !== taskIdentity
+		transcriptRef.current = { taskIdentity, itemCount }
+		if (taskChanged) {
+			pendingReadingAnchorRef.current = null
+			pointerScrollingRef.current = false
+			previousGeometryRef.current = null
+			transitionTo(taskIdentity === undefined ? "BROWSING" : "FOLLOWING")
 		}
-
-		transitionTo("FOLLOWING")
-		scheduleBottomPin()
-	}, [cancelBottomPin, scheduleBottomPin, taskKey, taskTs, transitionTo])
-
-	useLayoutEffect(() => {
-		if (itemCount > 0 && scrollModeRef.current === "FOLLOWING") {
+		if (taskChanged || previous.itemCount === 0) {
+			cancelBottomPin()
+			pinToBottom()
+		} else {
 			scheduleBottomPin()
 		}
-	}, [itemCount, scheduleBottomPin])
+	}, [taskIdentity, itemCount, cancelBottomPin, pinToBottom, scheduleBottomPin, transitionTo])
 
 	// History prepends may leave itemCount unchanged. Restore once after their commit,
 	// using a surviving row rather than total height, which can also include new output.
@@ -303,8 +295,7 @@ export function useChatScrollController({
 		if (
 			!pending ||
 			scrollModeRef.current !== "BROWSING" ||
-			pending.taskKey !== taskKey ||
-			pending.taskTs !== taskTs ||
+			pending.taskIdentity !== taskIdentity ||
 			pending.scroller !== scrollerRef.current
 		) {
 			return
@@ -338,7 +329,7 @@ export function useChatScrollController({
 			const previous = previousGeometryRef.current
 			previousGeometryRef.current = current
 
-			if (!previous || taskTsRef.current === undefined) {
+			if (!previous || transcriptRef.current.taskIdentity === undefined) {
 				return
 			}
 
@@ -396,7 +387,7 @@ export function useChatScrollController({
 	}, [scheduleBottomPin])
 
 	const handleScrollToBottomClick = useCallback(() => {
-		if (itemCountRef.current === 0) {
+		if (transcriptRef.current.itemCount === 0) {
 			return
 		}
 		enterFollowMode()
