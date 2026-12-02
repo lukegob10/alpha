@@ -17,8 +17,9 @@ const fixture = (historyReady: Promise<void> = Promise.resolve()) => {
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskNavigationGeneration: 0,
 		taskHistoryStoreReady: historyReady,
+		taskHistoryStore: { readExistingTask: lookup },
+		taskSessions: { isHistoryDeleting: () => false },
 		focusTask: focus,
-		getTaskWithId: lookup,
 		createTaskWithHistoryItem: restore,
 	})
 	return { provider, focus, lookup, restore }
@@ -32,7 +33,7 @@ describe("editor chat identity restoration", () => {
 		expect(focus).not.toHaveBeenCalled()
 		ready.resolve()
 		await expect(restoring).resolves.toBe(true)
-		expect(lookup).toHaveBeenCalledWith("saved-task", { includeApiConversationHistory: false })
+		expect(lookup).toHaveBeenCalledWith("saved-task", expect.any(Function))
 		expect(restore).toHaveBeenCalledWith(
 			{ id: "saved-task" },
 			expect.objectContaining({
@@ -51,6 +52,29 @@ describe("editor chat identity restoration", () => {
 		expect(lookup).not.toHaveBeenCalled()
 		expect(restore).not.toHaveBeenCalled()
 	})
+
+	it.each([
+		{ rendererReady: false, published: undefined, shouldSend: false },
+		{ rendererReady: true, published: undefined, shouldSend: true },
+		{ rendererReady: true, published: 1, shouldSend: true },
+		{ rendererReady: true, published: 2, shouldSend: false },
+	])(
+		"delivers a warm restored transcript when needed by the renderer ($rendererReady, $published)",
+		async ({ rendererReady, published, shouldSend }) => {
+			const { provider, focus } = fixture()
+			focus.mockResolvedValue(true)
+			const publish = vi.fn()
+			Object.assign(provider, {
+				webviewAcceptsTaskMessages: rendererReady,
+				publishedTaskTranscriptRevisions: new Map(published === undefined ? [] : [["saved-task", published]]),
+				taskSessions: { getTranscriptRevision: () => 2 },
+				scheduleVisibleTranscript: publish,
+			})
+			await expect(provider.restoreEditorTask("saved-task", () => true)).resolves.toBe(true)
+			if (shouldSend) expect(publish).toHaveBeenCalledExactlyOnceWith("saved-task", 1)
+			else expect(publish).not.toHaveBeenCalled()
+		},
+	)
 
 	it.each(["closed", "navigation"] as const)(
 		"does not restore after %s supersedes history loading",
@@ -84,7 +108,7 @@ describe("editor chat identity restoration", () => {
 
 	it("propagates missing history so the panel can explain the failure without resetting data", async () => {
 		const { provider, lookup, restore } = fixture()
-		lookup.mockRejectedValue(new Error("Task not found"))
+		lookup.mockResolvedValue(undefined)
 		await expect(provider.restoreEditorTask("deleted-task", () => true)).rejects.toThrow("Task not found")
 		expect(restore).not.toHaveBeenCalled()
 	})

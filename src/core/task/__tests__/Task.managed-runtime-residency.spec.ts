@@ -50,6 +50,46 @@ const createIdleChild = () => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("Task managed runtime residency eligibility", () => {
+	it("unloads a settled primary while preserving its stored command output", async () => {
+		const { child: primary, fields } = createIdleChild()
+		Object.assign(primary, { taskKind: "primary", didComplete: true, providerRef: new WeakRef({}) })
+		expect(await primary.unloadCompletedRuntime(() => true)).toBe(true)
+		expect(fields.dispose).toHaveBeenCalledWith({ preserveCommandOutputArtifacts: true })
+		expect(fields.abortTask).not.toHaveBeenCalled()
+	})
+
+	it("keeps a failed save usable and retries a failed disposal under the same owner", async () => {
+		const { child: primary, fields } = createIdleChild()
+		Object.assign(primary, { taskKind: "primary", didComplete: true, providerRef: new WeakRef({}) })
+		fields.flushApiConversationHistoryPersistence.mockRejectedValueOnce(new Error("save failed"))
+		await expect(primary.unloadCompletedRuntime(() => true)).rejects.toThrow("save failed")
+		expect(primary.abort).toBe(false)
+		expect(primary.isUnloadingCompletedRuntime).toBeFalsy()
+		fields.dispose.mockImplementationOnce(() => {
+			throw new Error("disposal failed")
+		})
+		await expect(primary.unloadCompletedRuntime(() => true)).rejects.toThrow("disposal failed")
+		expect(primary.isUnloadingCompletedRuntime).toBe(true)
+		expect(await primary.unloadCompletedRuntime(() => true)).toBe(true)
+	})
+
+	it.each(["refocus", "queued input", "approval", "command", "goal"] as const)(
+		"keeps the primary alive when %s owns it",
+		async (reason) => {
+			const { child: primary, fields } = createIdleChild()
+			let background = true
+			Object.assign(primary, { taskKind: "primary", didComplete: true, providerRef: new WeakRef({}) })
+			if (reason === "goal") Object.assign(primary, { goalController: { get: () => ({ status: "active" }) } })
+			fields.flushApiConversationHistoryPersistence.mockImplementationOnce(async () => {
+				if (reason === "refocus") background = false
+				if (reason === "queued input") fields.queuedInput = true
+				if (reason === "approval") Object.assign(primary, { activeAsk: { type: "command" } })
+				if (reason === "command") fields.commandExecutionEvidence.set("cmd", { status: "running" })
+			})
+			expect(await primary.unloadCompletedRuntime(() => background)).toBe(false)
+			expect(fields.dispose).not.toHaveBeenCalled()
+		},
+	)
 	it.each(["completed", "blocked", "failed", "cancelled", "timed_out", "interrupted"])(
 		"allows a stopped %s child without changing its terminal outcome",
 		async (status) => {

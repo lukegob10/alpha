@@ -122,6 +122,7 @@ describe("SubtaskRow", () => {
 			expect(vscode.postMessage).toHaveBeenCalledWith({
 				type: "showTaskWithId",
 				text: "task-42",
+				requestId: expect.any(String),
 			})
 			expect(vscode.postMessage).toHaveBeenCalledTimes(1)
 			expect(row).toHaveAttribute("aria-busy", "true")

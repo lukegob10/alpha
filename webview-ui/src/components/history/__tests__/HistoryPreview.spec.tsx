@@ -127,7 +127,11 @@ describe("inline Chats history", () => {
 		const onExpand = vi.fn()
 		render(<HistoryPreview onExpand={onExpand} />)
 		fireEvent.click(screen.getByTestId("task-item-task-1"))
-		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "showTaskWithId", text: "task-1" })
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "showTaskWithId",
+			text: "task-1",
+			requestId: expect.any(String),
+		})
 		expect(onExpand).not.toHaveBeenCalled()
 	})
 
@@ -136,13 +140,13 @@ describe("inline Chats history", () => {
 		setHistory([tasks[0], { ...tasks[1], parentTaskId: tasks[0].id }])
 		const { rerender } = render(<HistoryPreview onOpenTask={onOpenTask} />)
 		fireEvent.click(screen.getByTestId("task-item-task-1"))
-		expect(onOpenTask).toHaveBeenCalledWith("task-1")
+		expect(onOpenTask).toHaveBeenCalledWith("task-1", expect.any(String))
 		rerender(<HistoryPreview expanded onOpenTask={onOpenTask} />)
 		fireEvent.click(screen.getByRole("button", { name: "history:expandSubtasks" }))
 		fireEvent.click(
 			within(screen.getByTestId("subtask-item-row-task-2")).getByRole("button", { name: "history:openChat" }),
 		)
-		expect(onOpenTask).toHaveBeenCalledWith("task-2")
+		expect(onOpenTask).toHaveBeenCalledWith("task-2", expect.any(String))
 		expect(vscode.postMessage).not.toHaveBeenCalled()
 	})
 
@@ -182,7 +186,11 @@ describe("inline Chats history", () => {
 		expect(screen.queryByTestId("history-done-button")).not.toBeInTheDocument()
 		expect(screen.queryByText(/history:viewAllHistory/)).not.toBeInTheDocument()
 		fireEvent.click(screen.getByTestId("task-item-task-6"))
-		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "showTaskWithId", text: "task-6" })
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "showTaskWithId",
+			text: "task-6",
+			requestId: expect.any(String),
+		})
 		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "switchTab" }))
 	})
 
@@ -315,7 +323,11 @@ describe("inline Chats history", () => {
 		expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
 		expect(screen.queryByRole("button", { name: "history:deleteSelectedCount" })).not.toBeInTheDocument()
 		fireEvent.click(screen.getByTestId("task-item-task-1"))
-		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "showTaskWithId", text: "task-1" })
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "showTaskWithId",
+			text: "task-1",
+			requestId: expect.any(String),
+		})
 	})
 
 	it("selects and deselects all search results without including other chats", () => {

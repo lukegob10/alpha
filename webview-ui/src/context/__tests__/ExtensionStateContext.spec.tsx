@@ -1144,6 +1144,118 @@ describe("ExtensionStateContext", () => {
 		expect(screen.getByTestId("latest-message")).toHaveTextContent("created")
 	})
 
+	it("keeps incremental tool rows out of the read preview until the authoritative snapshot arrives", () => {
+		const preview = { ts: 1, type: "say", say: "text", text: "Reading preview" } as const
+		const identity = { currentTaskId: "selected", currentView: { type: "task", taskId: "selected" } as const }
+		render(
+			<ExtensionStateContextProvider>
+				<MessagesTestComponent />
+			</ExtensionStateContextProvider>,
+		)
+		act(() =>
+			dispatchExtensionState({
+				...identity,
+				taskStateSeq: 1,
+				alphaMessagesSeq: 1,
+				alphaMessagesPreview: true,
+				alphaMessages: [preview],
+			}),
+		)
+		const ask = { ts: 2, type: "ask", ask: "tool", text: "Current tool request" } as const
+		act(() => {
+			for (const [type, ts] of [
+				["messageUpdated", 1],
+				["messageCreated", 2],
+			] as const) {
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: { type, taskId: "selected", alphaMessagesSeq: ts + 1, alphaMessage: { ...ask, ts } },
+					}),
+				)
+			}
+			// A state packet flushes any message updates awaiting a render frame.
+			dispatchExtensionState({ ...identity, taskStateSeq: 2 })
+		})
+		expect(screen.getByTestId("all-messages")).toHaveTextContent(/^Reading preview$/)
+		act(() =>
+			dispatchExtensionState({
+				...identity,
+				taskStateSeq: 2,
+				alphaMessagesSeq: 4,
+				alphaMessagesRevision: 5,
+				alphaMessages: [preview, ask],
+			}),
+		)
+		expect(screen.getByTestId("all-messages")).toHaveTextContent(/^Reading preview\|Current tool request$/)
+	})
+
+	it.each([false, true])("restores reopened rows only after a complete revision chain, gap: %s", (gap) => {
+		const liveTask = (id: string, transcriptRevision: number): LiveTaskMetadata => ({
+			id,
+			transcriptRevision,
+			status: TaskStatus.Running,
+			lifecycle: TaskLifecycleState.Running,
+			isActive: false,
+			isStreaming: false,
+			isWaitingForInput: false,
+			lastUpdatedAt: transcriptRevision,
+			queueCount: 0,
+			tokensIn: 0,
+			tokensOut: 0,
+			totalCost: 0,
+		})
+		const shell = (taskId: string, sequence: number, revision: number): Partial<ExtensionState> => ({
+			currentTaskId: taskId,
+			currentView: { type: "task", taskId },
+			taskStateSeq: sequence,
+			alphaMessagesSeq: sequence,
+			alphaMessages: [],
+			liveTasksById: { first: liveTask("first", revision), next: liveTask("next", 20) },
+		})
+		const createRow = (sequence: number, previousTranscriptRevision: number, revision: number, text: string) => {
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: {
+						type: "messageCreated",
+						taskId: "first",
+						alphaMessage: { ts: sequence, type: "say", say: "text", text },
+						alphaMessagesSeq: sequence,
+						previousTranscriptRevision,
+						liveTask: liveTask("first", revision),
+					},
+				}),
+			)
+		}
+		render(
+			<ExtensionStateContextProvider>
+				<MessagesTestComponent />
+			</ExtensionStateContextProvider>,
+		)
+		act(() => {
+			dispatchExtensionState({
+				...shell("first", 1, 10),
+				alphaMessages: [{ ts: 1, type: "say", say: "text", text: "baseline" }],
+				alphaMessagesRevision: 10,
+			})
+		})
+		if (gap) {
+			act(() => dispatchExtensionState(shell("next", 2, 10)))
+			act(() => createRow(3, 10, 11, "background"))
+			act(() => dispatchExtensionState(shell("first", 4, 11)))
+			expect(screen.getByTestId("all-messages")).toBeEmptyDOMElement()
+		}
+		act(() => createRow(5, gap ? 11 : 10, 12, "foreground"))
+		expect(screen.getByTestId("all-messages")).toHaveTextContent(gap ? /^foreground$/ : /^baseline\|foreground$/)
+		act(() => dispatchExtensionState(shell("next", 6, 12)))
+		act(() => dispatchExtensionState(shell("first", 7, 12)))
+
+		if (gap) {
+			expect(screen.getByTestId("all-messages")).toBeEmptyDOMElement()
+		} else {
+			expect(screen.getByTestId("all-messages")).toHaveTextContent(/^baseline\|foreground$/)
+		}
+	})
+
 	it("updates background task activity without replacing the visible transcript", () => {
 		const foregroundMessage: AlphaMessage = { ts: 1, type: "say", say: "text", text: "foreground" }
 		render(
@@ -1422,6 +1534,92 @@ describe("mergeExtensionState", () => {
 		const makeMessage = (ts: number, text: string): AlphaMessage =>
 			({ ts, type: "say", say: "text", text }) as AlphaMessage
 
+		it("keeps a preview through shell refreshes, and keeps the full history through late previews", () => {
+			const cache = new Map()
+			const preview = {
+				currentTaskId: "a",
+				currentView: { type: "task", taskId: "a" } as const,
+				alphaMessages: [makeMessage(1, "prompt"), makeMessage(9, "answer")],
+				alphaMessagesPreview: true as const,
+				alphaMessagesSeq: 3,
+				taskStateSeq: 2,
+			}
+			const opening = mergeExtensionState(baseState, preview, cache)
+			expect(opening.alphaMessagesPreview).toBe(true)
+			const emptyShell = mergeExtensionState(
+				opening,
+				{
+					currentTaskId: "a",
+					taskStateSeq: 3,
+					alphaMessagesSeq: 4,
+					alphaMessages: [],
+				},
+				cache,
+			)
+			expect(emptyShell.alphaMessages).toBe(preview.alphaMessages)
+			expect(emptyShell.alphaMessagesPreview).toBe(true)
+			const withdrawal = {
+				...preview,
+				alphaMessagesPreview: false,
+				alphaMessages: [],
+				taskStateSeq: 4,
+				alphaMessagesSeq: 6,
+			}
+			const failed = mergeExtensionState(emptyShell, withdrawal, cache)
+			expect(failed.alphaMessages).toEqual([])
+			expect(failed.alphaMessagesPreview).toBeUndefined()
+			expect(failed.alphaMessagesRevision).toBeUndefined()
+			const full = [preview.alphaMessages[0], makeMessage(3, "older context"), preview.alphaMessages[1]]
+			const hydrated = mergeExtensionState(
+				emptyShell,
+				{
+					currentTaskId: "a",
+					taskStateSeq: 3,
+					alphaMessagesSeq: 5,
+					alphaMessages: full,
+					alphaMessagesRevision: 10,
+				},
+				cache,
+			)
+			expect(hydrated.alphaMessagesPreview).toBeUndefined()
+			expect(hydrated.alphaMessages).toBe(full)
+			const duplicate = mergeExtensionState(hydrated, { ...preview, taskStateSeq: 3, alphaMessagesSeq: 6 }, cache)
+			expect(duplicate.alphaMessages).toBe(full)
+			expect(duplicate.alphaMessagesRevision).toBe(10)
+			expect(mergeExtensionState(hydrated, withdrawal, cache)).toBe(hydrated)
+			const next = mergeExtensionState(opening, { currentTaskId: "b", taskStateSeq: 4 }, cache)
+			expect(mergeExtensionState(next, withdrawal, cache)).toBe(next)
+			expect(next.alphaMessagesPreview).toBeUndefined()
+			expect(cache.has("a")).toBe(false)
+			const stale = mergeExtensionState(next, { ...preview, alphaMessagesSeq: 7 }, cache)
+			expect(stale.currentTaskId).toBe("b")
+			expect(stale.alphaMessages).toEqual([])
+			expect(stale.alphaMessagesPreview).toBeUndefined()
+		})
+
+		it("evicts an oversized transcript including attachment bytes without advertising its old revision", () => {
+			const cache = new Map()
+			const task = {
+				...baseState,
+				currentTaskId: "a",
+				alphaMessages: [makeMessage(1, "prompt")],
+				alphaMessagesRevision: 4,
+			}
+			const next = { currentTaskId: "b", taskStateSeq: 6 }
+			mergeExtensionState(task, next, cache)
+			expect(cache.get("a")?.revision).toBe(4)
+			mergeExtensionState(
+				{
+					...task,
+					alphaMessages: [{ ...task.alphaMessages[0], images: ["x".repeat(512 * 1024)] }],
+					alphaMessagesRevision: 5,
+				},
+				next,
+				cache,
+			)
+			expect(cache.has("a")).toBe(false)
+		})
+
 		it("reuses a cached task transcript only while its revision is current", () => {
 			const transcriptCache = new Map()
 			const parentMessages = [makeMessage(1, "parent")]
@@ -1431,6 +1629,7 @@ describe("mergeExtensionState", () => {
 				currentTaskId: "parent",
 				currentView: { type: "task", taskId: "parent" },
 				alphaMessages: parentMessages,
+				alphaMessagesRevision: 10,
 				alphaMessagesSeq: 1,
 				taskStateSeq: 1,
 				liveTasksById: { parent: { id: "parent", transcriptRevision: 10 } as any },
@@ -1456,6 +1655,7 @@ describe("mergeExtensionState", () => {
 					currentTaskId: "child",
 					currentView: { type: "task", taskId: "child" },
 					alphaMessages: childMessages,
+					alphaMessagesRevision: 20,
 					alphaMessagesSeq: 3,
 					taskStateSeq: 2,
 				},
@@ -1530,6 +1730,7 @@ describe("mergeExtensionState", () => {
 				currentTaskId: "parent",
 				currentView: { type: "task", taskId: "parent" },
 				alphaMessages: parentMessages,
+				alphaMessagesRevision: 10,
 				alphaMessagesSeq: 4,
 				messageQueue: [{ id: "parent-queued", text: "parent queue", timestamp: 1 }],
 				messageQueueSeq: 4,

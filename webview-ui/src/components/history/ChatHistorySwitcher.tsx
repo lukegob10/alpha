@@ -4,13 +4,14 @@ import { ArrowLeft, PanelsTopLeft } from "lucide-react"
 import { Button, Popover, PopoverContent, PopoverTrigger, StandardTooltip } from "@/components/ui"
 import { useAppTranslation } from "@/i18n/TranslationContext"
 import HistoryPreview from "./HistoryPreview"
+import type { OpenHistoryTask } from "./useTaskOpeningFeedback"
 import { cn } from "@/lib/utils"
 
 export type ChatHistorySwitcherProps = {
 	currentTaskId?: string
 	currentTaskName?: string
 	onBackToHome: () => void
-	onOpenTask: (taskId: string) => void
+	onOpenTask: OpenHistoryTask
 	onViewAll?: () => void
 	className?: string
 	isVisible?: boolean
@@ -118,9 +119,9 @@ function ChatHistorySwitcher({
 					}}>
 					<div data-chat-switcher>
 						<HistoryPreview
-							onOpenTask={(taskId) => {
+							onOpenTask={(taskId, requestId) => {
 								setOpen(false)
-								onOpenTask(taskId)
+								onOpenTask(taskId, requestId)
 							}}
 							onExpand={() => {
 								setOpen(false)

@@ -275,6 +275,7 @@
 	"pressToQueue": "Press {{keyCombination}} to queue",
 	"pressToSteer": "Press {{keyCombination}} to steer",
 	"typeMessage": "Type a message...",
+	"loadingChatDraft": "Loading chat… You can type a reply.",
 	"typeTask": "What should I work on?",
 	"composer": {
 		"settings": "Composer settings",
@@ -565,7 +566,7 @@
 			"goToSettingsButton": "Go to Settings"
 		},
 		"release": {
-			"description": "Reopening a saved chat keeps the final answer in view as diagrams load. If you scroll up, Alpha keeps your place."
+			"description": "Return to a recent chat to read its final answer while the full history loads. Alpha also remembers your reading position and restores your last sidebar chat when VS Code restarts."
 		}
 	},
 	"crossTasks": {

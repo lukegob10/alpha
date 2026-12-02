@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest"
-import type { ExtensionMessage, HistoryItem } from "@alpha-code/types"
+import { TaskLifecycleState, type AlphaMessage, type ExtensionMessage, type HistoryItem } from "@alpha-code/types"
 
 import { AlphaProvider } from "../AlphaProvider"
 import { TaskSessionRegistry } from "../TaskSessionRegistry"
 import { Task } from "../../task/Task"
+import * as taskReadPreview from "../../task-persistence/taskReadPreview"
 
 vi.mock("../../task/Task", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../task/Task")>()),
@@ -12,10 +13,12 @@ vi.mock("../../task/Task", async (importOriginal) => ({
 
 const barrier = () => {
 	let resolve!: () => void
-	const promise = new Promise<void>((complete) => {
+	let reject!: (error: Error) => void
+	const promise = new Promise<void>((complete, fail) => {
 		resolve = complete
+		reject = fail
 	})
-	return { promise, resolve }
+	return { promise, resolve, reject }
 }
 
 const createTask = (taskId: string): Task =>
@@ -49,6 +52,307 @@ const createProvider = () => {
 }
 
 describe("blank-task navigation generations", () => {
+	function setupCompletedReopen() {
+		const { provider, taskSessions, post, publishTranscript } = createProvider()
+		const taskId = "completed-primary"
+		const historyItem = { id: taskId, status: "completed" } as HistoryItem
+		const hydration = barrier()
+		const restored = Object.assign(createTask(taskId), { historyHydrationReady: hydration.promise })
+		const rows: AlphaMessage[] = [
+			{ ts: 1, type: "say", say: "text", text: "Question" },
+			{ ts: 2, type: "say", say: "completion_result", text: "Background answer" },
+		]
+		Object.assign(provider, {
+			context: { globalStorageUri: { fsPath: "/storage" } },
+			view: { webview: {} },
+			webviewAcceptsTaskMessages: true,
+			taskHistoryStore: { get: () => historyItem },
+			contextProxy: { getValues: () => ({}) },
+			getProviderSettingsSnapshot: () => ({ apiProvider: "openai" }),
+			providerSettingsManager: { listConfig: async () => [] },
+			agentControlStore: { retryPendingMailboxClaimSettlements: async () => undefined },
+			taskStack: [],
+			taskCreationCallback: vi.fn(),
+			addTaskToStack: vi.fn(async () => undefined),
+			alphaMessagesSeq: 0,
+			taskStateSeq: 0,
+		})
+		vi.spyOn(provider, "getTaskWithId").mockResolvedValue({
+			historyItem,
+			taskDirPath: "/task",
+			apiConversationHistoryFilePath: "/task/api.json",
+			uiMessagesFilePath: "/task/ui.json",
+			apiConversationHistory: [],
+		})
+		vi.mocked(Task).mockImplementationOnce(function (options) {
+			options.onCreated?.(restored)
+			return restored
+		})
+		return { provider, taskSessions, post, publishTranscript, taskId, restored, rows, hydration }
+	}
+
+	it("renders the most recent background answer before a cold runtime is ready, without reading a disk preview", async () => {
+		const { provider, taskSessions, post, publishTranscript, taskId, restored, rows, hydration } =
+			setupCompletedReopen()
+		const original = Object.assign(createTask(taskId), { alphaMessages: [...rows] })
+		taskSessions.register(original)
+		taskSessions.register(createTask("other"))
+		taskSessions.markLifecycle(taskId, TaskLifecycleState.Completed)
+		taskSessions.unregister(taskId, original, { preserveReadPreview: true })
+		await taskSessions.primeRecentStoredReadPreview(taskId, async () => ({ rows, fileIdentity: "saved-v1" }))
+		const stamp = vi.spyOn(taskReadPreview, "getTaskReadPreviewFileIdentity").mockResolvedValue("saved-v1")
+		const read = vi.spyOn(taskReadPreview, "readTaskReadPreview")
+		const shown = barrier()
+		post.mockImplementation(async (message) => {
+			if (message.state?.alphaMessagesPreview) shown.resolve()
+		})
+		const opening = provider.showTaskWithId(taskId)
+		try {
+			await Promise.race([shown.promise, opening])
+			expect(post).toHaveBeenCalledWith({
+				type: "state",
+				state: expect.objectContaining({
+					currentTaskId: taskId,
+					alphaMessagesPreview: true,
+					alphaMessages: rows,
+				}),
+			})
+			const preview = post.mock.calls.find(([message]) => message.state?.alphaMessagesPreview)?.[0]
+			expect(preview?.state).not.toHaveProperty("alphaMessagesRevision")
+			expect(restored.alphaMessages).toEqual([])
+			expect(read).not.toHaveBeenCalled()
+			expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: "taskOpenResult" }))
+			const metadata = vi.fn(async () => undefined)
+			await Reflect.get(provider, "postTranscriptStateToWebview").call(
+				provider,
+				{
+					currentTaskId: taskId,
+					alphaMessages: [],
+					alphaMessagesRevision: 99,
+				},
+				metadata,
+			)
+			expect(metadata).toHaveBeenLastCalledWith({ type: "state", state: { currentTaskId: taskId } })
+			await Reflect.get(provider, "postTranscriptStateToWebview").call(
+				provider,
+				{
+					currentTaskId: taskId,
+					alphaMessages: rows,
+					alphaMessagesRevision: 100,
+				},
+				metadata,
+			)
+			expect(metadata.mock.calls).toEqual([
+				[{ type: "state", state: { currentTaskId: taskId } }],
+				[{ type: "state", state: { currentTaskId: taskId } }],
+			])
+		} finally {
+			hydration.resolve()
+			read.mockRestore()
+			stamp.mockRestore()
+			await opening
+		}
+		expect(publishTranscript).toHaveBeenCalledExactlyOnceWith(taskId, 1)
+	})
+
+	it("defers the preview read until a renderer is available and republishes for its delivery epoch", async () => {
+		const { provider, taskId, post, rows, hydration, publishTranscript } = setupCompletedReopen()
+		Object.assign(provider, { webviewAcceptsTaskMessages: false })
+		const read = vi.spyOn(taskReadPreview, "readTaskReadPreview").mockResolvedValue(rows)
+		const selected = barrier()
+		const visible = barrier()
+		post.mockImplementation(async (message) => {
+			if (message.action === "chatButtonClicked") selected.resolve()
+			if (message.state?.alphaMessagesPreview) visible.resolve()
+		})
+		const opening = provider.showTaskWithId(taskId)
+		try {
+			await Promise.race([selected.promise, opening])
+			expect(read).not.toHaveBeenCalled()
+			Object.assign(provider, { webviewAcceptsTaskMessages: true })
+			provider.clearPublishedTaskTranscriptRevisions(() => true)
+			await Promise.race([visible.promise, opening])
+			expect(read).toHaveBeenCalledOnce()
+			expect(
+				post.mock.calls.find(([message]) => message.state?.alphaMessagesPreview)?.[0].state?.alphaMessages,
+			).toEqual(rows)
+		} finally {
+			hydration.resolve()
+			await opening
+			read.mockRestore()
+		}
+		expect(publishTranscript).toHaveBeenCalledWith(taskId, 1)
+	})
+
+	it("keeps a UI-first recovery read-only if the full UI arrives before the disk preview or provider history", async () => {
+		const { provider, taskId, post, rows, hydration, restored } = setupCompletedReopen()
+		const reading = barrier()
+		const release = barrier()
+		const read = vi.spyOn(taskReadPreview, "readTaskReadPreview").mockImplementation(async () => {
+			reading.resolve()
+			await release.promise
+			return rows
+		})
+		const opening = provider.showTaskWithId(taskId)
+		const publishing = Reflect.get(provider, "postTranscriptStateToWebview").bind(provider)
+		try {
+			await Promise.race([reading.promise, opening])
+			restored.alphaMessages = rows
+			const full = {
+				currentTaskId: taskId,
+				alphaMessages: rows,
+				alphaMessagesRevision: 5,
+				taskStateSeq: 2,
+				alphaMessagesSeq: 2,
+			}
+			await publishing(full)
+			const provisional = post.mock.lastCall?.[0].state
+			expect(provisional).toMatchObject({
+				currentTaskId: taskId,
+				alphaMessagesPreview: true,
+				alphaMessages: rows,
+			})
+			expect(provisional).not.toHaveProperty("alphaMessagesRevision")
+			hydration.resolve()
+			await opening
+			await publishing(full)
+			expect(post).toHaveBeenLastCalledWith({ type: "state", state: full })
+		} finally {
+			hydration.resolve()
+			release.resolve()
+			await opening
+			read.mockRestore()
+		}
+	})
+
+	it("shows a large live chat's new background answer and skips the preview for an exact renderer cache hit", async () => {
+		const { provider, taskSessions, post } = createProvider()
+		const a = createTask("long-A")
+		const b = createTask("other-B")
+		a.alphaMessages = Array.from({ length: 40 }, (_, i) => ({
+			ts: i + 1,
+			type: "say",
+			say: "text",
+			text: String(i),
+		}))
+		taskSessions.register(a)
+		taskSessions.register(b)
+		Object.assign(provider, {
+			currentView: { type: "task", taskId: b.taskId },
+			view: { webview: {} },
+			taskStateSeq: 0,
+			alphaMessagesSeq: 0,
+			taskHistoryStore: { get: () => ({ id: a.taskId, status: "completed" }) },
+		})
+		taskSessions.markLifecycle(a.taskId, TaskLifecycleState.Completed)
+		await provider.showTaskWithId(a.taskId)
+		const preview = post.mock.calls.find(([message]) => message.state?.alphaMessagesPreview)?.[0].state
+		expect(preview?.alphaMessages?.at(-1)).toEqual(a.alphaMessages.at(-1))
+		expect(preview?.alphaMessages?.length).toBeLessThan(a.alphaMessages.length)
+		await provider.showTaskWithId(b.taskId)
+		post.mockClear()
+		await provider.showTaskWithId(a.taskId, taskSessions.getTranscriptRevision(a.taskId))
+		expect(post.mock.calls.some(([message]) => message.state?.alphaMessagesPreview)).toBe(false)
+	})
+
+	it("reads the changed saved answer if a different window replaced the preview source", async () => {
+		const { provider, taskSessions, taskId, post, rows, hydration } = setupCompletedReopen()
+		const original = createTask(taskId)
+		taskSessions.register(original)
+		taskSessions.unregister(taskId, original, { preserveReadPreview: true })
+		await taskSessions.primeRecentStoredReadPreview(taskId, async () => ({ rows, fileIdentity: "saved-v1" }))
+		const updatedRows = [rows[0], { ...rows[1], text: "Saved in another window" }]
+		const stamp = vi.spyOn(taskReadPreview, "getTaskReadPreviewFileIdentity").mockResolvedValue("saved-v2")
+		const read = vi.spyOn(taskReadPreview, "readTaskReadPreview").mockResolvedValue(updatedRows)
+		const shown = barrier()
+		post.mockImplementation(async (message) => {
+			if (message.state?.alphaMessagesPreview) shown.resolve()
+		})
+		const opening = provider.showTaskWithId(taskId)
+		try {
+			await Promise.race([shown.promise, opening])
+			expect(
+				post.mock.calls.find(([message]) => message.state?.alphaMessagesPreview)?.[0].state?.alphaMessages,
+			).toEqual(updatedRows)
+			expect(read).toHaveBeenCalledOnce()
+		} finally {
+			hydration.resolve()
+			await opening
+			stamp.mockRestore()
+			read.mockRestore()
+		}
+	})
+
+	it.each(["navigation", "hydration"] as const)("drops a disk preview overtaken by %s", async (winner) => {
+		const { provider, taskSessions, taskId, post, rows, hydration } = setupCompletedReopen()
+		const reading = barrier()
+		const releaseRead = barrier()
+		const read = vi.spyOn(taskReadPreview, "readTaskReadPreview").mockImplementation(async () => {
+			reading.resolve()
+			await releaseRead.promise
+			return rows
+		})
+		const opening = provider.showTaskWithId(taskId)
+		try {
+			await Promise.race([reading.promise, opening])
+			expect(read).toHaveBeenCalledOnce()
+			if (winner === "navigation") {
+				const other = createTask("other")
+				taskSessions.register(other, { focus: false })
+				await provider.showTaskWithId(other.taskId)
+				releaseRead.resolve()
+				await new Promise<void>((resolve) => setImmediate(resolve))
+			}
+			hydration.resolve()
+			await opening
+		} finally {
+			hydration.resolve()
+			releaseRead.resolve()
+			await opening
+			read.mockRestore()
+		}
+		expect(post.mock.calls.some(([message]) => message.state?.alphaMessagesPreview)).toBe(false)
+	})
+
+	it.each([false, true])(
+		"retires a preview after history recovery fails only while still selected (switched=%s)",
+		async (switched) => {
+			const { provider, taskSessions, taskId, post, rows, hydration } = setupCompletedReopen()
+			const read = vi.spyOn(taskReadPreview, "readTaskReadPreview").mockResolvedValue(rows)
+			const shown = barrier()
+			post.mockImplementation(async (message) => {
+				if (message.state?.alphaMessagesPreview) shown.resolve()
+			})
+			const opening = provider.showTaskWithId(taskId)
+			try {
+				await Promise.race([shown.promise, opening])
+				if (switched) {
+					taskSessions.register(createTask("other"), { focus: false })
+					await provider.showTaskWithId("other")
+				}
+				const failure = new Error("Strict transcript recovery failed")
+				hydration.reject(failure)
+				if (switched) await expect(opening).resolves.toBe(false)
+				else await expect(opening).rejects.toBe(failure)
+				const clears = post.mock.calls.filter(([message]) => message.state?.alphaMessagesPreview === false)
+				if (switched) expect(clears).toHaveLength(0)
+				else
+					expect(clears).toEqual([
+						[
+							{
+								type: "state",
+								state: expect.objectContaining({ currentTaskId: taskId, alphaMessages: [] }),
+							},
+						],
+					])
+			} finally {
+				hydration.resolve()
+				read.mockRestore()
+				await opening.catch(() => undefined)
+			}
+		},
+	)
+
 	it("reads saved-task metadata after startup recovery before opening an early history result", async () => {
 		const { provider } = createProvider()
 		const recovery = barrier()

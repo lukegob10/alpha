@@ -106,6 +106,7 @@ const completedTaskResponseAskTypes = new Set<AlphaAsk>(["completion_result", "r
 const approvalAskTypes = new Set<AlphaAsk>(["tool", "command", "use_mcp_server"])
 const MODEL_RESPONSE_DELAY_MS = 30_000
 const MAX_PENDING_HOST_SENDS = 16
+const EMPTY_CHAT_MESSAGES: AlphaMessage[] = []
 const MAX_DISCLOSURE_TASKS = 16
 const MAX_DISCLOSURES_PER_KIND = 2_048
 const getBatchToolPayload = createMessagePayloadSelector((payload) => payload as AlphaSayTool | undefined)
@@ -161,6 +162,7 @@ function useStableConversationPromptMessages(messages: AlphaMessage[]): AlphaMes
 }
 
 interface ChatTranscriptRowsProps {
+	promptActionsDisabled: boolean
 	isHidden: boolean
 	transcriptTaskKey: string | undefined
 	transcriptStartIndex: number
@@ -178,7 +180,7 @@ interface ChatTranscriptRowsProps {
 	fileChangeTurnsByEndIndex: Map<number, FileChangeTurn>
 	itemContent: (index: number, message: AlphaMessage) => React.ReactNode
 	loadOlderTranscript: () => void
-	revealTranscriptIndex: (index: number) => void
+	loadAllTranscript: () => void
 	releaseFollow: (reason: ChatScrollReleaseReason) => void
 	preserveReadingAnchor: (update: () => void) => void
 	setTraceExpanded: (id: number | string, expanded: boolean, kind: ActionActivity["kind"]) => void
@@ -188,6 +190,7 @@ interface ChatTranscriptRowsProps {
 }
 
 const ChatTranscriptRows = memo(function ChatTranscriptRows({
+	promptActionsDisabled,
 	isHidden,
 	transcriptTaskKey,
 	transcriptStartIndex,
@@ -205,7 +208,7 @@ const ChatTranscriptRows = memo(function ChatTranscriptRows({
 	fileChangeTurnsByEndIndex,
 	itemContent,
 	loadOlderTranscript,
-	revealTranscriptIndex,
+	loadAllTranscript,
 	releaseFollow,
 	preserveReadingAnchor,
 	setTraceExpanded,
@@ -242,17 +245,18 @@ const ChatTranscriptRows = memo(function ChatTranscriptRows({
 		<>
 			{/* Keep the prompt outside assistant activity groups and prepend it with the oldest rows. */}
 			{transcriptStartIndex === 0 && (
-				<ChatRow
-					key={`${transcriptTaskKey}:prompt`}
-					message={task}
-					isTaskPrompt
-					environment={chatRowEnvironment}
-					isExpanded={expandedRows[task.ts] || false}
-					isLast={false}
-					isStreaming={false}
-					messageActionsDisabled={isTurnActive}
-					onToggleExpand={toggleRowExpansion}
-				/>
+				<div data-chat-prompt-ts={task.ts}>
+					<ChatRow
+						message={task}
+						isTaskPrompt
+						environment={chatRowEnvironment}
+						isExpanded={expandedRows[task.ts] || false}
+						isLast={false}
+						isStreaming={false}
+						messageActionsDisabled={isTurnActive || promptActionsDisabled}
+						onToggleExpand={toggleRowExpansion}
+					/>
+				</div>
 			)}
 			{hasOlderTranscript && (
 				<div className="flex flex-wrap justify-center gap-2 px-[15px] py-2">
@@ -272,7 +276,7 @@ const ChatTranscriptRows = memo(function ChatTranscriptRows({
 						data-testid="chat-load-all"
 						onClick={() => {
 							releaseFollow("load-older")
-							preserveReadingAnchor(() => revealTranscriptIndex(0))
+							preserveReadingAnchor(loadAllTranscript)
 						}}>
 						{loadAllLabel}
 					</Button>
@@ -410,11 +414,19 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		previousDraftViewRef.current = isDraftView
 		setDraftApprovalMode(undefined)
 	}, [isDraftView])
-	const activeMessages = useMemo(() => (isDraftView ? [] : messages), [isDraftView, messages])
+	const readingMessages = isDraftView ? EMPTY_CHAT_MESSAGES : messages
+	// A cached final answer can paint before the host has reconstructed its input boundary.
+	const isReadPreview = !isDraftView && extensionState.alphaMessagesPreview === true
+	const activeMessages = isReadPreview ? EMPTY_CHAT_MESSAGES : readingMessages
 	const conversationPromptMessages = useStableConversationPromptMessages(activeMessages)
 	const projectedMessageQueue = useMemo(() => (isDraftView ? [] : messageQueue), [isDraftView, messageQueue])
 	const visibleCurrentTaskId = isDraftView ? undefined : currentTaskId
-	const isTaskTranscriptPending = Boolean(visibleCurrentTaskId) && activeMessages.length === 0
+	const [requestedChatId, setRequestedChatId] = useState<string>()
+	const switchingChats = requestedChatId !== undefined && requestedChatId !== visibleCurrentTaskId
+	const isTaskTranscriptPending = switchingChats || (Boolean(visibleCurrentTaskId) && activeMessages.length === 0)
+	useEffect(() => {
+		if (requestedChatId && requestedChatId === visibleCurrentTaskId) setRequestedChatId(undefined)
+	}, [requestedChatId, visibleCurrentTaskId])
 	const visibleLiveTask = visibleCurrentTaskId ? liveTasksById?.[visibleCurrentTaskId] : undefined
 	const hasHostLifecycleMetadata = visibleLiveTask?.hasPendingToolCalls !== undefined
 	const visibleTurnId = hasHostLifecycleMetadata
@@ -426,8 +438,9 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		() => (visibleCurrentTaskId ? { taskId: visibleCurrentTaskId } : {}),
 		[visibleCurrentTaskId],
 	)
+	const latestHistoryOpenRequest = useRef<{ taskId: string; requestId: string }>()
 	const openTaskWithCache = useCallback(
-		(taskId: string) => {
+		(taskId: string, requestId: string = crypto.randomUUID()) => {
 			// Explicitly reopening the loaded chat supersedes the local home overlay,
 			// even when its draft snapshot has not arrived from the host yet.
 			if (taskId === currentTaskId) {
@@ -435,8 +448,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				isBlankTaskPendingRef.current = false
 			}
 			const cachedTranscriptRevision = getCachedTranscriptRevision(taskId)
+			setRequestedChatId(taskId)
+			latestHistoryOpenRequest.current = { taskId, requestId }
 			vscode.postMessage({
 				type: "showTaskWithId",
+				requestId,
 				text: taskId,
 				...(cachedTranscriptRevision === undefined ? {} : { values: { cachedTranscriptRevision } }),
 			})
@@ -578,7 +594,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	// This is a presentation receipt until the host publishes the task's durable
 	// first message. It never supplies lifecycle or execution authority.
 	const task = useMemo<AlphaMessage | undefined>(() => {
-		if (activeMessages[0]) return activeMessages[0]
+		if (readingMessages[0]) return readingMessages[0]
 		if (visibleNewTaskSubmission) {
 			return {
 				ts: visibleNewTaskSubmission.clientSubmittedAt ?? 0,
@@ -597,7 +613,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				}
 			: undefined
 	}, [
-		activeMessages,
+		readingMessages,
 		visibleNewTaskSubmission,
 		visibleCurrentTaskId,
 		visibleCurrentTaskItem?.ts,
@@ -617,7 +633,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		Boolean(visibleNewTaskSubmission) ||
 		Boolean(
 			visibleCurrentTaskId &&
-				activeMessages.length <= 1 &&
+				// An empty selection or read preview has no evidence of a new request.
+				activeMessages.length === 1 &&
 				!effectiveVisibleLiveTask?.isStreaming &&
 				(effectiveVisibleLiveTask?.lifecycle === TaskLifecycleState.Initializing ||
 					effectiveVisibleLiveTask?.lifecycle === TaskLifecycleState.Running) &&
@@ -1407,6 +1424,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	}, [setInputValue, setSelectedImages])
 
 	const enterBlankTaskView = useCallback(() => {
+		latestHistoryOpenRequest.current = undefined
+		setRequestedChatId(undefined)
 		setShowRetiredProviderWarning(false)
 		blankTaskSourceIdRef.current = currentTaskId ?? lastFocusedTaskIdRef.current
 		hasSeenProviderDraftRef.current = currentView?.type === "newTaskDraft"
@@ -1588,7 +1607,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			}
 			// Restoration publishes task identity before its transcript. Preserve the
 			// draft until that chat's input boundary is available for routing.
-			if (visibleCurrentTaskId && messagesRef.current.length === 0) {
+			if (isTaskTranscriptPending) {
 				return false
 			}
 			if (pendingResumeRequestRef.current || pendingEditRequestRef.current) {
@@ -1827,6 +1846,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			editingQueuedMessage,
 			isVisibleTaskFailedOrClosed,
 			isVisibleTaskCompleted,
+			isTaskTranscriptPending,
 			hasOpenCompletedTaskResponseBoundary,
 			isLastFollowUpAnswered,
 			postQueuedMessage,
@@ -1870,7 +1890,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	}, [handleHostSendMessage])
 
 	useEffect(() => {
-		if (!visibleCurrentTaskId || messagesRef.current.length === 0) return
+		if (!visibleCurrentTaskId || isTaskTranscriptPending) return
 
 		const pending = pendingHostSendsRef.current
 		const ready = pending.filter((invoke) => invoke.taskId === visibleCurrentTaskId)
@@ -1883,6 +1903,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		pendingHostSendsRef.current = retained
 	}, [
 		activeMessages.length,
+		isTaskTranscriptPending,
 		visibleCurrentTaskId,
 		pendingQueueRequest,
 		pendingResumeRequest,
@@ -1906,13 +1927,14 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 	// Handle stop button click from textarea
 	const handleStopTask = useCallback(() => {
+		if (isTaskTranscriptPending) return
 		vscode.postMessage({
 			type: "cancelTask",
 			...visibleTaskPayload,
 			...(visibleTurnId ? { expectedTurnId: visibleTurnId } : {}),
 		})
 		setDidClickCancel(true)
-	}, [visibleTaskPayload, visibleTurnId, setDidClickCancel])
+	}, [isTaskTranscriptPending, visibleTaskPayload, visibleTurnId, setDidClickCancel])
 
 	const handleComposerFork = useCallback(() => {
 		if (editingQueuedMessage) return false
@@ -1949,12 +1971,13 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	}, [])
 
 	const handleComposerSend = useCallback(() => {
-		if (pendingImageReads.current.has(visibleCurrentTaskId)) return
+		if (isTaskTranscriptPending || pendingImageReads.current.has(visibleCurrentTaskId)) return
 		if (!handleComposerFork() && !isProfileDisabled && !isCondensing)
 			handleSendMessage(inputValue, selectedImages, undefined, autoSteer && !isManagedSubagent)
 	}, [
 		visibleCurrentTaskId,
 		handleComposerFork,
+		isTaskTranscriptPending,
 		isProfileDisabled,
 		isCondensing,
 		handleSendMessage,
@@ -1966,10 +1989,18 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 	// Handle enqueue button click from textarea
 	const handleEnqueueCurrentMessage = useCallback(() => {
-		if (pendingImageReads.current.has(visibleCurrentTaskId) || handleComposerFork()) return
+		if (isTaskTranscriptPending || pendingImageReads.current.has(visibleCurrentTaskId) || handleComposerFork())
+			return
 		const text = inputValue.trim()
 		if (text || selectedImages.length > 0) postQueuedMessage(text, selectedImages)
-	}, [visibleCurrentTaskId, handleComposerFork, inputValue, postQueuedMessage, selectedImages])
+	}, [
+		isTaskTranscriptPending,
+		visibleCurrentTaskId,
+		handleComposerFork,
+		inputValue,
+		postQueuedMessage,
+		selectedImages,
+	])
 
 	const startQueuedMessageEdit = useCallback(
 		(message: QueuedMessage) => {
@@ -2326,7 +2357,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 							if (
 								hostOwner &&
 								(hostOwner !== visibleCurrentTaskId ||
-									messagesRef.current.length === 0 ||
+									isTaskTranscriptPending ||
 									hostDraft.editingQueuedMessage ||
 									hostDraft.pendingEditRequest ||
 									hostDraft.pendingResumeRequest ||
@@ -2567,17 +2598,33 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					}
 					break
 				}
-				case "taskOpenResult":
+				case "taskOpenResult": {
+					if (typeof message.success !== "boolean") break
+					const pending = latestHistoryOpenRequest.current
+					if (pending || message.requestId !== undefined) {
+						// A delayed or legacy receipt cannot retire a newer open of the same chat.
+						if (!pending || pending.requestId !== message.requestId || pending.taskId !== message.taskId)
+							break
+						latestHistoryOpenRequest.current = undefined
+					}
+					if (message.success === false) {
+						setRequestedChatId((requested) => (requested === message.taskId ? undefined : requested))
+					}
 					if (message.success === true && typeof message.taskId === "string") {
 						setIsHistoryExpanded(false)
 						setDismissedHistoryRequest(historyFocusRequest)
 					}
-					if (message.success === false && typeof message.taskId === "string") {
+					if (
+						message.requestId === undefined &&
+						message.success === false &&
+						typeof message.taskId === "string"
+					) {
 						pendingHostSendsRef.current = pendingHostSendsRef.current.filter(
 							(invoke) => invoke.taskId !== message.taskId,
 						)
 					}
 					break
+				}
 				case "checkpointInitWarning":
 					// Concurrent and recently viewed tasks share this message channel.
 					// Never project one task's checkpoint state onto another task.
@@ -2615,6 +2662,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			getTaskDraft,
 			updateTaskDraft,
 			setChatCommandError,
+			isTaskTranscriptPending,
 			historyFocusRequest,
 			isHidden,
 			sendingDisabled,
@@ -2639,6 +2687,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	useEvent("message", dispatchCommittedMessage)
 
 	const visibleMessages = useMemo(() => {
+		if (isReadPreview) return readingMessages.slice(1)
 		// Pre-compute checkpoint hashes that have associated user messages for O(1) lookup
 		const userMessageCheckpointHashes = new Set<string>()
 		modifiedMessages.forEach((msg) => {
@@ -2731,7 +2780,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			.forEach((msg: AlphaMessage) => everVisibleMessagesTsRef.current.set(msg.ts, true))
 
 		return newVisibleMessages
-	}, [modifiedMessages])
+	}, [modifiedMessages, isReadPreview, readingMessages])
 
 	useEffect(() => {
 		if (!isHidden && !sendingDisabled && !enableButtons) textAreaRef.current?.focus()
@@ -2880,10 +2929,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		() => new Map(fileChangeTurns.map((turn) => [turn.endIndex, turn] as const)),
 		[fileChangeTurns],
 	)
-	const transcriptRootMessageTs = activeMessages.at(0)?.ts
+	const transcriptRootMessageTs = readingMessages.at(0)?.ts
 	const transcriptTaskKey = transcriptIdentity
+	const isPartialTranscript = isTaskTranscriptPending || extensionState.alphaMessagesPreview === true
 	const transcriptWindowKey = transcriptIdentity
-		? `${transcriptIdentity}:${transcriptRootMessageTs ?? "pending"}`
+		? `${transcriptIdentity}:${transcriptRootMessageTs ?? "pending"}:${isPartialTranscript ? "preview" : "full"}`
 		: undefined
 	const pendingApprovalTs =
 		lastMessage?.type === "ask" &&
@@ -2948,6 +2998,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	// automatic bottom pinning.
 	const {
 		scrollMode,
+		readingMessageTs,
 		showScrollToBottom,
 		handleScrollToBottomClick,
 		releaseFollow,
@@ -2961,16 +3012,44 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		handleContentLoad,
 	} = useChatScrollController({
 		taskKey: transcriptTaskKey,
+		readingTaskId: visibleCurrentTaskId,
+		preview: isPartialTranscript,
 		taskTs: task?.ts,
 		itemCount: groupedMessages.length,
 	})
+	const readingIndex = useMemo(() => {
+		if (readingMessageTs === undefined) return -1
+		if (readingMessageTs === task?.ts) return 0
+		return groupedMessages.findIndex((message) => message.ts === readingMessageTs)
+	}, [groupedMessages, readingMessageTs, task?.ts])
 	const {
 		items: renderedGroupedMessages,
 		startIndex: transcriptStartIndex,
 		hasOlder: hasOlderTranscript,
+		hasNewer: hasNewerTranscript,
 		loadOlder: loadOlderTranscript,
+		loadNewer: loadNewerTranscript,
+		loadAll: loadAllTranscript,
 		revealIndex: revealTranscriptIndex,
-	} = useProgressiveTranscript(groupedMessages, transcriptWindowKey, false, scrollMode === "FOLLOWING")
+	} = useProgressiveTranscript(groupedMessages, transcriptWindowKey, false, scrollMode === "FOLLOWING", readingIndex)
+	const olderPageRequested = useRef(false)
+	useLayoutEffect(() => {
+		olderPageRequested.current = false
+	}, [transcriptWindowKey, transcriptStartIndex])
+	const readPreviousPage = (event: React.UIEvent<HTMLElement>) => {
+		const scroller = event.currentTarget
+		if (isPartialTranscript || !hasOlderTranscript || scroller.scrollTop > 1 || olderPageRequested.current) return
+		for (
+			let child = event.target instanceof Element ? event.target : null;
+			child && child !== scroller;
+			child = child.parentElement
+		) {
+			if (child.scrollTop > 1) return
+		}
+		olderPageRequested.current = true
+		releaseFollow("load-older")
+		preserveReadingAnchor(loadOlderTranscript)
+	}
 
 	const bindTranscriptScroller = useCallback(
 		(element: HTMLDivElement | null) => {
@@ -3055,7 +3134,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			? checkpointWarningState.warning
 			: undefined
 
-	const placeholderText = task ? t("chat:typeMessage") : t("chat:typeTask")
+	const placeholderText = isReadPreview
+		? t("chat:loadingChatDraft")
+		: task
+			? t("chat:typeMessage")
+			: t("chat:typeTask")
 
 	const switchToMode = useCallback(
 		(modeSlug: string): void => {
@@ -3349,7 +3432,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					lastModifiedMessage={isLast ? modifiedMessages.at(-1) : undefined}
 					isLast={isLast}
 					isStreaming={isLast && isStreaming}
-					messageActionsDisabled={isTurnActive || isCompletedTaskResumePending}
+					messageActionsDisabled={isReadPreview || isTurnActive || isCompletedTaskResumePending}
 					hideSubagentGroups={showManagedAgentTree}
 					onSuggestionClick={handleSuggestionClickInRow} // This was already stabilized
 					onRequestUserInputSubmit={handleRequestUserInputSubmit}
@@ -3401,6 +3484,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			isStreaming,
 			isTurnActive,
 			isCompletedTaskResumePending,
+			isReadPreview,
 			showManagedAgentTree,
 			handleSuggestionClickInRow,
 			handleRequestUserInputSubmit,
@@ -3432,6 +3516,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		steerNextQueuedMessage: (taskId) => {
 			if (
 				!taskId ||
+				isTaskTranscriptPending ||
 				taskId !== visibleCurrentTaskId ||
 				isHidden ||
 				isManagedSubagent ||
@@ -3456,6 +3541,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		},
 		sendAndSteer: (taskId) => {
 			if (
+				isTaskTranscriptPending ||
 				taskId !== visibleCurrentTaskId ||
 				pendingImageReads.current.has(visibleCurrentTaskId) ||
 				isHidden ||
@@ -3472,7 +3558,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			if (!handleComposerFork()) handleSendMessage(inputValue, selectedImages, undefined, true)
 		},
 		acceptInput: () => {
-			if (pendingImageReads.current.has(visibleCurrentTaskId)) return
+			if (isTaskTranscriptPending || pendingImageReads.current.has(visibleCurrentTaskId)) return
 			const hasInput = inputValue.trim() || selectedImages.length > 0
 
 			if (hasInput) {
@@ -3490,7 +3576,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 	const areActionButtonsVisible = primaryButtonText || secondaryButtonText || tertiaryButtonText
 	const shouldShowActionButtons =
-		areActionButtonsVisible && !isStandaloneNewTaskAction && !isManagedSubagent && !isCompletedTaskResumePending
+		areActionButtonsVisible &&
+		!isTaskTranscriptPending &&
+		!isStandaloneNewTaskAction &&
+		!isManagedSubagent &&
+		!isCompletedTaskResumePending
 	const taskHeaderProps: TaskHeaderProps = {
 		isVisible: !isHidden,
 		apiConfiguration,
@@ -3522,7 +3612,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					})
 				: undefined,
 		contextTokens: task ? apiMetrics.contextTokens : 0,
-		buttonsDisabled: sendingDisabled || isManagedSubagent || !task,
+		buttonsDisabled: sendingDisabled || isTaskTranscriptPending || isManagedSubagent || !task,
 		handleCondenseContext,
 		todos: latestTodos,
 		onExpandedChange: handleTaskHeaderExpandedChange,
@@ -3621,11 +3711,29 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						key={transcriptTaskKey}
 						data-testid="chat-transcript-scroller"
 						data-chat-transcript-scroller="true"
+						data-chat-has-newer={hasNewerTranscript || undefined}
 						tabIndex={0}
 						className="scrollable h-full min-h-0 w-full overflow-y-auto overscroll-contain"
 						style={{ overflowAnchor: "none", scrollbarGutter: "stable both-edges" }}
 						onScroll={handleScrollerScroll}
-						onWheel={handleScrollerWheel}
+						onWheel={(event) => {
+							handleScrollerWheel(event)
+							if (event.defaultPrevented || event.ctrlKey || -event.deltaY <= Math.abs(event.deltaX))
+								return
+							readPreviousPage(event)
+						}}
+						onKeyDown={(event) => {
+							if (
+								event.target === event.currentTarget &&
+								!event.defaultPrevented &&
+								!event.altKey &&
+								!event.ctrlKey &&
+								!event.metaKey &&
+								(event.key === "ArrowUp" || event.key === "PageUp")
+							) {
+								readPreviousPage(event)
+							}
+						}}
 						onPointerDown={handleScrollerPointerDown}
 						onPointerUp={handleScrollerPointerUp}
 						onPointerCancel={handleScrollerPointerUp}
@@ -3644,7 +3752,10 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								task={task}
 								expandedRows={expandedRows}
 								isTurnActive={isTurnActive}
-								commandWaitStartedAt={effectiveVisibleLiveTask?.commandWaitStartedAt}
+								promptActionsDisabled={isReadPreview}
+								commandWaitStartedAt={
+									hasNewerTranscript ? undefined : effectiveVisibleLiveTask?.commandWaitStartedAt
+								}
 								chatRowEnvironment={chatRowEnvironment}
 								toggleRowExpansion={toggleRowExpansion}
 								renderedGroupedMessages={renderedGroupedMessages}
@@ -3654,7 +3765,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								fileChangeTurnsByEndIndex={fileChangeTurnsByEndIndex}
 								itemContent={itemContent}
 								loadOlderTranscript={loadOlderTranscript}
-								revealTranscriptIndex={revealTranscriptIndex}
+								loadAllTranscript={loadAllTranscript}
 								releaseFollow={releaseFollow}
 								preserveReadingAnchor={preserveReadingAnchor}
 								setTraceExpanded={setTraceExpanded}
@@ -3662,6 +3773,13 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								loadOlderLabel={t("chat:transcript.loadOlder")}
 								loadAllLabel={t("chat:transcript.loadAll")}
 							/>
+							{hasNewerTranscript && (
+								<div className="flex justify-center px-[15px] py-2">
+									<Button variant="secondary" size="sm" onClick={loadNewerTranscript}>
+										{t("chat:transcript.loadNewer")}
+									</Button>
+								</div>
+							)}
 						</div>
 					</div>
 					{showScrollToBottom && (
@@ -3698,6 +3816,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 			<div
 				data-testid="chat-bottom-dock"
+				aria-busy={isTaskTranscriptPending || undefined}
 				className={cn("chat-column relative z-20 flex shrink-0 flex-col", task ? "pb-3" : "new-task-dock")}>
 				{canShowCrossTaskPanel && visibleCurrentTaskId && (
 					<CrossTaskPanel
@@ -4041,10 +4160,10 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						modeShortcutText={modeShortcutText}
 						isEditMode={Boolean(editingQueuedMessage)}
 						onCancel={cancelQueuedMessageEdit}
-						isStreaming={isStreaming}
+						isStreaming={!isTaskTranscriptPending && isStreaming}
 						onStop={handleStopTask}
 						onEnqueueMessage={handleEnqueueCurrentMessage}
-						enqueueDisabled={Boolean(pendingQueueRequest)}
+						enqueueDisabled={Boolean(pendingQueueRequest) || isTaskTranscriptPending}
 						conversationAlphaMessages={conversationPromptMessages}
 						conversationTaskId={visibleCurrentTaskId}
 						onRestoreHistoryDraft={restoreHistoryDraft}

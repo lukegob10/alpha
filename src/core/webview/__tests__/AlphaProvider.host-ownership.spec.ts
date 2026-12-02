@@ -318,6 +318,7 @@ describe("agent hotkey view ownership", () => {
 		vi.spyOn(provider, "getActiveTaskId").mockImplementation(() => current)
 		const open = vi.spyOn(provider, "showTaskWithId").mockImplementation(async (id) => {
 			current = id
+			return true
 		})
 		await provider.navigateTask(-1)
 		await provider.navigateTask(-1)
@@ -377,7 +378,7 @@ describe("agent hotkey view ownership", () => {
 		Object.assign(provider, { taskHistoryStoreReady: ready.promise })
 		vi.spyOn(sessions(provider), "getAdjacentTaskId").mockReturnValue("question")
 		vi.spyOn(provider, "getActiveTaskId").mockReturnValue("question")
-		const open = vi.spyOn(provider, "showTaskWithId").mockResolvedValue(undefined)
+		const open = vi.spyOn(provider, "showTaskWithId").mockResolvedValue(true)
 		try {
 			await provider.navigateTask(1, true)
 			expect(open).toHaveBeenCalledExactlyOnceWith("question")
@@ -433,6 +434,184 @@ describe("agent hotkey view ownership", () => {
 		expect(restore).toHaveBeenCalledWith(older, expect.objectContaining({ preserveExisting: true }))
 		expect(provider.getActiveTaskId()).toBe("older")
 		expect(newest.abortTask).not.toHaveBeenCalled()
+	})
+})
+
+describe("sidebar selection across host reload", () => {
+	function workspaceState() {
+		const entries = new Map<string, unknown>()
+		return {
+			get: (key: string) => entries.get(key),
+			update: vi.fn(async (key: string, value: unknown) => entries.set(key, value)),
+		}
+	}
+
+	function sidebar(state: ReturnType<typeof workspaceState>) {
+		const provider = makeProvider(storage())
+		Object.assign(provider.context, { workspaceState: state })
+		Object.assign(provider.taskHistoryStore, { get: (id: string) => (id === history.id ? history : undefined) })
+		vi.spyOn(provider, "getCurrentWorkspaceCodeIndexManager").mockReturnValue(undefined)
+		return provider
+	}
+
+	function attach(provider: AlphaProvider) {
+		return provider.resolveWebviewView({
+			visible: true,
+			webview: { onDidReceiveMessage: () => ({ dispose: vi.fn() }) },
+			onDidDispose: () => ({ dispose: vi.fn() }),
+			onDidChangeVisibility: () => ({ dispose: vi.fn() }),
+		} as unknown as vscode.WebviewView)
+	}
+
+	it("reopens the sidebar selection using the explicit-resume restore, isolated from editor and other workspaces", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		const editor = sidebar(state)
+		Object.assign(editor, { renderContext: "editor" })
+		await editor.addTaskToStack(makeTask("editor-task"))
+		await first.dispose()
+
+		const reopened = sidebar(state)
+		const restore = vi.spyOn(reopened, "restoreEditorTask").mockResolvedValue(true)
+		await attach(reopened)
+		expect(restore).toHaveBeenCalledExactlyOnceWith(history.id, expect.any(Function))
+		const elsewhere = sidebar(workspaceState())
+		const otherRestore = vi.spyOn(elsewhere, "restoreEditorTask")
+		await attach(elsewhere)
+		expect(otherRestore).not.toHaveBeenCalled()
+	})
+
+	it("remembers an explicit blank draft after selecting a chat", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		await first.startBlankTask()
+		await first.dispose()
+		const next = sidebar(state)
+		const restore = vi.spyOn(next, "restoreEditorTask")
+		await attach(next)
+		expect(restore).not.toHaveBeenCalled()
+	})
+
+	it("ignores a malformed saved identity before a history lookup", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		await first.dispose()
+		const [key] = state.update.mock.calls[0]!
+		await state.update(key, { version: 1, currentView: { type: "task", taskId: "../invalid" } })
+		const next = sidebar(state)
+		const restore = vi.spyOn(next, "restoreEditorTask")
+		await attach(next)
+		expect(restore).not.toHaveBeenCalled()
+		expect(next.getActiveTaskId()).toBeUndefined()
+	})
+
+	it("forgets a deleted chat and leaves its replacement draft usable", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		await first.dispose()
+		const next = sidebar(state)
+		const read = vi.fn(async () => undefined)
+		Object.assign(next.taskHistoryStore, { readExistingTask: read })
+		const restore = vi.spyOn(next, "createTaskWithHistoryItem")
+		await attach(next)
+		expect(read).toHaveBeenCalledWith(history.id, expect.any(Function))
+		expect(restore).not.toHaveBeenCalled()
+		await next.dispose()
+		const subsequent = sidebar(state)
+		const retry = vi.spyOn(subsequent, "restoreEditorTask")
+		await attach(subsequent)
+		expect(retry).not.toHaveBeenCalled()
+	})
+
+	it("uses the normal read-only history lookup even when the saved chat is absent from the catalog", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		await first.dispose()
+		const next = sidebar(state)
+		Object.assign(next.taskHistoryStore, {
+			get: () => undefined,
+			readExistingTask: async (id: string) =>
+				id === history.id ? { taskDirPath: "/legacy-task", historyItem: history } : undefined,
+		})
+		const restore = vi.spyOn(next, "createTaskWithHistoryItem").mockResolvedValue(makeTask(history.id))
+		await attach(next)
+		expect(restore).toHaveBeenCalledWith(history, expect.objectContaining({ requireExplicitResume: true }))
+	})
+
+	it("coalesces switches behind a slow write and waits for the last selection on shutdown", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		const pending = barrier()
+		state.update.mockImplementationOnce(async () => {
+			await pending.promise
+			return new Map()
+		})
+		await first.addTaskToStack(makeTask("first"))
+		await first.addTaskToStack(makeTask("second"))
+		await first.addTaskToStack(makeTask(history.id))
+		expect(state.update).toHaveBeenCalledTimes(1)
+		const closed = first.dispose()
+		pending.resolve()
+		await closed
+		expect(state.update).toHaveBeenCalledTimes(2)
+		const reopened = sidebar(state)
+		const restore = vi.spyOn(reopened, "restoreEditorTask").mockResolvedValue(true)
+		await attach(reopened)
+		expect(restore).toHaveBeenCalledExactlyOnceWith(history.id, expect.any(Function))
+	})
+
+	it("honors a new selection while the sidebar is waiting for startup recovery", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		await first.dispose()
+		const next = sidebar(state)
+		const recovery = barrier()
+		const waiting = barrier()
+		Object.defineProperty(next, "taskHistoryStoreReady", {
+			get() {
+				waiting.resolve()
+				return recovery.promise
+			},
+		})
+		const restore = vi.spyOn(next, "restoreEditorTask")
+		const attachment = attach(next)
+		await waiting.promise
+		await next.addTaskToStack(makeTask("new-selection"))
+		recovery.resolve()
+		await attachment
+		expect(restore).not.toHaveBeenCalled()
+		expect(next.getActiveTaskId()).toBe("new-selection")
+	})
+
+	it("revokes a pending saved restore when a newer task takes focus during history lookup", async () => {
+		const state = workspaceState()
+		const first = sidebar(state)
+		await first.addTaskToStack(makeTask(history.id))
+		await first.dispose()
+		const next = sidebar(state)
+		const waiting = barrier()
+		const release = barrier()
+		const lookup = vi.fn(async () => {
+			waiting.resolve()
+			await release.promise
+			return { historyItem: history, taskDirPath: "/saved-task" }
+		})
+		Object.assign(next.taskHistoryStore, { readExistingTask: lookup })
+		const restore = vi.spyOn(next, "createTaskWithHistoryItem")
+		const attachment = attach(next)
+		await waiting.promise
+		await next.addTaskToStack(makeTask("new-selection"))
+		release.resolve()
+		await attachment
+		expect(lookup).toHaveBeenCalledOnce()
+		expect(restore).not.toHaveBeenCalled()
+		expect(next.getActiveTaskId()).toBe("new-selection")
 	})
 })
 
@@ -1164,7 +1343,10 @@ describe("AlphaProvider host ownership", () => {
 		await borrowed.focusTask(task.taskId)
 		await unrelated.addTaskToStack(makeTask("different-task"))
 		for (const provider of [owner, borrowed, unrelated]) vi.mocked(provider.postMessageToWebview).mockClear()
+		const previousRevision = sessions(owner).getTranscriptRevision(task.taskId)!
 		await owner.postTaskQueueToWebview(task.taskId, [], { includeTranscript: true })
+		const receiptRevision = sessions(owner).getTranscriptRevision(task.taskId)!
+		expect(receiptRevision).toBeGreaterThan(previousRevision)
 		for (const provider of [owner, borrowed]) {
 			expect(provider.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
 				type: "state",
@@ -1174,6 +1356,7 @@ describe("AlphaProvider host ownership", () => {
 					messageQueueSeq: expect.any(Number),
 					alphaMessages: task.alphaMessages,
 					alphaMessagesSeq: expect.any(Number),
+					alphaMessagesRevision: receiptRevision,
 					taskStateSeq: expect.any(Number),
 				},
 			})

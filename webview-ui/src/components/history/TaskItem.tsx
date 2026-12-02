@@ -12,7 +12,7 @@ import { useAppTranslation } from "@/i18n/TranslationContext"
 import TaskItemFooter from "./TaskItemFooter"
 import TaskItemActionsMenu, { type TaskItemActionsMenuHandle } from "./TaskItemActionsMenu"
 import { StandardTooltip } from "../ui"
-import { useTaskOpeningFeedback } from "./useTaskOpeningFeedback"
+import { useTaskOpeningFeedback, type OpenHistoryTask } from "./useTaskOpeningFeedback"
 
 const formatStatusText = (value: string) =>
 	value.replace(/[_-]/g, " ").replace(/\b\w/g, (character) => character.toUpperCase())
@@ -62,7 +62,7 @@ interface TaskItemProps {
 	isSelected?: boolean
 	onToggleSelection?: (taskId: string, isSelected: boolean) => void
 	onDelete?: (taskId: string) => void
-	onOpenTask?: (taskId: string) => void
+	onOpenTask?: OpenHistoryTask
 	className?: string
 }
 

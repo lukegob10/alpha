@@ -10,6 +10,7 @@ import path from "node:path"
 
 import { findLast } from "../../shared/array"
 import type { Task } from "../task/Task"
+import { buildTaskReadPreview, type StoredTaskReadPreview } from "../task-persistence/taskReadPreview"
 import { commandSessionRegistry } from "../tools/CommandSessionRegistry"
 import {
 	projectAgentLifecycleSnapshot,
@@ -30,6 +31,7 @@ export const normalizeMaxLiveTasks = (value: unknown): number => {
 }
 
 type TaskSession = {
+	idleTimer?: NodeJS.Timeout
 	task: Task
 	owner: TaskSessionRegistry
 	lifecycle: TaskLifecycleState
@@ -42,8 +44,14 @@ type TaskSession = {
 	hasPendingToolCalls: boolean
 }
 
+interface RecentPrimaryView {
+	live?: { revision: number; rows: AlphaMessage[] }
+	stored?: StoredTaskReadPreview
+}
+
 type SharedTaskSessions = {
 	sessions: Map<string, TaskSession>
+	recentPrimaryViews: Map<string, RecentPrimaryView>
 	views: Set<TaskSessionRegistry>
 	lifecycleSnapshots: Map<string, AgentLifecycleSnapshot>
 	lifecycleDegradedTaskIds: Set<string>
@@ -65,6 +73,7 @@ type TaskSlotReservation = {
 
 const createSharedTaskSessions = (maxLiveTasks: number): SharedTaskSessions => ({
 	sessions: new Map(),
+	recentPrimaryViews: new Map(),
 	views: new Set(),
 	lifecycleSnapshots: new Map(),
 	lifecycleDegradedTaskIds: new Set(),
@@ -102,7 +111,88 @@ const hasPendingToolCalls = (snapshot: AgentLifecycleSnapshot | undefined): bool
 export class TaskSessionRegistry {
 	private static readonly hosts = new Map<string, SharedTaskSessions>()
 	private readonly shared: SharedTaskSessions
-	private activeTaskId: string | undefined
+	private selectedId: string | undefined
+	private selectionSubscribed = true
+	onIdleCompletedTask?: (task: Task, stillIdle: () => boolean) => Promise<void>
+
+	setSelectionSubscribed(subscribed: boolean): void {
+		if (this.selectionSubscribed === subscribed) return
+		this.selectionSubscribed = subscribed
+		if (subscribed && this.selectedId) this.rememberPrimaryView(this.selectedId)
+		if (this.selectedId) this.refreshIdleTimer(this.sessions.get(this.selectedId))
+	}
+
+	private rememberPrimaryView(taskId: string): void {
+		const recent = this.shared.recentPrimaryViews
+		if (!this.selectionSubscribed || this.sessions.get(taskId)?.task.taskKind !== "primary") return
+		const preview = recent.get(taskId)
+		recent.delete(taskId)
+		recent.set(taskId, { ...preview })
+		if (recent.size > 2) {
+			const oldest = recent.keys().next().value
+			if (oldest !== undefined) recent.delete(oldest)
+		}
+	}
+
+	getRecentLiveReadPreview(taskId: string): AlphaMessage[] | undefined {
+		const live = this.shared.recentPrimaryViews.get(taskId)?.live
+		return live && live.revision === this.getTranscriptRevision(taskId) ? live.rows : undefined
+	}
+
+	getRecentStoredReadPreview(taskId: string): StoredTaskReadPreview | undefined {
+		return this.shared.recentPrimaryViews.get(taskId)?.stored
+	}
+
+	async primeRecentStoredReadPreview(
+		taskId: string,
+		read: () => Promise<StoredTaskReadPreview | undefined>,
+	): Promise<void> {
+		const slot = this.shared.recentPrimaryViews.get(taskId)
+		if (!slot || this.sessions.has(taskId)) return
+		const stored = await read()
+		// A new selection, replacement, or deletion can retire this slot during the read.
+		if (slot === this.shared.recentPrimaryViews.get(taskId) && !this.sessions.has(taskId)) slot.stored = stored
+	}
+
+	private get activeTaskId(): string | undefined {
+		return this.selectedId
+	}
+
+	private set activeTaskId(id: string | undefined) {
+		const previous = this.selectedId
+		if (id === previous) return
+		this.selectedId = id
+		if (previous) this.refreshIdleTimer(this.sessions.get(previous))
+		if (id) this.refreshIdleTimer(this.sessions.get(id))
+	}
+
+	/** Codex app-server d67d903b grants 60s after the last subscriber leaves. Each Alpha view pins its selection. */
+	private refreshIdleTimer(session: TaskSession | undefined): void {
+		if (!session) return
+		clearTimeout(session.idleTimer)
+		session.idleTimer = undefined
+		const unload = session.owner.onIdleCompletedTask
+		if (!unload || session.task.taskKind !== "primary") return
+		const { task } = session
+		const eligible = () =>
+			this.sessions.get(task.taskId) === session &&
+			!this.isHistoryDeleting(task.taskId) &&
+			!session.hasPendingToolCalls &&
+			(session.lifecycle === TaskLifecycleState.Completed || task.taskAsk?.ask === "resume_completed_task") &&
+			![...this.shared.views].some((view) => view.selectionSubscribed && view.activeTaskId === task.taskId)
+		if (!eligible()) return
+		const timer = setTimeout(async () => {
+			const stillIdle = () => session.idleTimer === timer && eligible()
+			try {
+				if (stillIdle()) await unload(task, stillIdle)
+			} finally {
+				// A busy background task gets a new grace period. Never rearm a replaced owner or timer.
+				if (session.idleTimer === timer) this.refreshIdleTimer(session)
+			}
+		}, 60_000)
+		timer.unref()
+		session.idleTimer = timer
+	}
 
 	/** Share runtime ownership while retaining a distinct selection for each view. */
 	static forGlobalStorage(globalStoragePath: string, maxLiveTasks = DEFAULT_MAX_LIVE_TASKS): TaskSessionRegistry {
@@ -290,8 +380,16 @@ export class TaskSessionRegistry {
 
 	/** Detach presentation without releasing tasks whose cleanup may still need retrying. */
 	disposeView(): void {
+		this.onIdleCompletedTask = undefined
+		for (const session of this.sessions.values()) {
+			if (session.owner === this) {
+				clearTimeout(session.idleTimer)
+				session.idleTimer = undefined
+			}
+		}
 		this.clearFocus()
 		this.shared.views.delete(this)
+		if (this.shared.views.size === 0) this.shared.recentPrimaryViews.clear()
 	}
 
 	/** Serialize replacement and cleanup for one stable task identity across views. */
@@ -324,7 +422,10 @@ export class TaskSessionRegistry {
 	/** Keep selected IDs unavailable for restore until their history and artifacts have settled. */
 	async runHistoryDeletion<T>(taskIds: readonly string[], operation: () => Promise<T>): Promise<T> {
 		if (taskIds.some((id) => this.isHistoryDeleting(id))) throw new Error("Task history is already being deleted")
-		for (const id of taskIds) this.shared.deletingHistory.add(id)
+		for (const id of taskIds) {
+			this.shared.deletingHistory.add(id)
+			this.shared.recentPrimaryViews.delete(id)
+		}
 		try {
 			return await operation()
 		} finally {
@@ -491,7 +592,7 @@ export class TaskSessionRegistry {
 			if (existing.task !== task) {
 				throw new Error(`Task ${task.taskId} already has a registered runtime owner`)
 			}
-			if (options.focus ?? true) this.activeTaskId = task.taskId
+			if (options.focus ?? true) this.focus(task.taskId)
 			return
 		}
 		const transcriptRevision = ++this.nextTranscriptRevision
@@ -522,7 +623,7 @@ export class TaskSessionRegistry {
 		if (lifecycleSnapshot) this.lifecycleSnapshots.set(task.taskId, lifecycleSnapshot)
 
 		if (options.focus ?? true) {
-			this.activeTaskId = task.taskId
+			this.focus(task.taskId)
 		}
 	}
 
@@ -538,6 +639,7 @@ export class TaskSessionRegistry {
 		}
 
 		this.activeTaskId = taskId
+		this.rememberPrimaryView(taskId)
 		return session.task
 	}
 
@@ -552,11 +654,13 @@ export class TaskSessionRegistry {
 		if (!this.ownsTask(previous.taskId)) {
 			throw new Error(`Task ${previous.taskId} replacement requires its current session owner`)
 		}
+		clearTimeout(this.sessions.get(previous.taskId)?.idleTimer)
 		this.sessions.delete(previous.taskId)
+		this.shared.recentPrimaryViews.delete(previous.taskId)
 		this.register(replacement, options)
 	}
 
-	unregister(taskId: string, expectedTask?: Task): Task | undefined {
+	unregister(taskId: string, expectedTask?: Task, options?: { preserveReadPreview: true }): Task | undefined {
 		const session = this.sessions.get(taskId)
 		if (!session) {
 			return undefined
@@ -565,6 +669,13 @@ export class TaskSessionRegistry {
 			throw new Error(`Task ${taskId} removal requires its current session owner`)
 		}
 
+		clearTimeout(session.idleTimer)
+		session.idleTimer = undefined
+		if (options?.preserveReadPreview && this.shared.recentPrimaryViews.has(taskId)) {
+			this.shared.recentPrimaryViews.set(taskId, {})
+		} else {
+			this.shared.recentPrimaryViews.delete(taskId)
+		}
 		this.sessions.delete(taskId)
 
 		for (const view of this.shared.views) {
@@ -583,14 +694,25 @@ export class TaskSessionRegistry {
 		// Canonical snapshots describe turns. Task events remain authoritative for
 		// the containing task's completion, failure, and follow-up boundaries.
 		session.lifecycle = lifecycle
+		const recentView = this.shared.recentPrimaryViews.get(taskId)
+		if (recentView) {
+			const rows =
+				lifecycle === TaskLifecycleState.Completed
+					? buildTaskReadPreview(session.task.alphaMessages)
+					: undefined
+			recentView.live = rows ? { rows, revision: session.transcriptRevision } : undefined
+			recentView.stored = undefined
+		}
 		session.lastActivityAt = Date.now()
 		session.waitingReason = waitingReason
+		this.refreshIdleTimer(session)
 	}
 
 	markActivity(taskId: string, observedAt = Date.now()): void {
 		const session = this.sessions.get(taskId)
 		if (!session) return
 		session.lastActivityAt = Math.max(observedAt, session.lastActivityAt)
+		this.refreshIdleTimer(session)
 	}
 
 	markTranscriptChanged(taskId: string): number | undefined {

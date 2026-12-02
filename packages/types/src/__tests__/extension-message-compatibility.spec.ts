@@ -14,6 +14,47 @@ describe("extension transcript wire compatibility", () => {
 		expect(normalizeExtensionMessageTranscript(state)).toBe(state)
 	})
 
+	test("rejects a transcript revision when the publication carries no rows", () => {
+		expect(
+			normalizeExtensionMessageTranscript({ type: "state", state: { alphaMessagesRevision: 3 } }),
+		).toBeUndefined()
+	})
+
+	test("requires a scoped, sequenced, read-only preview without an authoritative revision", () => {
+		const preview = {
+			currentTaskId: "selected",
+			currentView: { type: "task", taskId: "selected" } as const,
+			alphaMessages: [prompt],
+			alphaMessagesSeq: 2,
+			taskStateSeq: 3,
+			alphaMessagesPreview: true as const,
+		}
+		const message: ExtensionMessage = { type: "state", state: preview }
+		expect(normalizeExtensionMessageTranscript(message)).toBe(message)
+		const withdrawal: ExtensionMessage = {
+			type: "state",
+			state: { ...preview, alphaMessagesPreview: false, alphaMessages: [] },
+		}
+		expect(normalizeExtensionMessageTranscript(withdrawal)).toBe(withdrawal)
+		for (const patch of [
+			{ currentTaskId: "other" },
+			{ taskStateSeq: undefined },
+			{ alphaMessagesSeq: undefined },
+			{ alphaMessagesRevision: 4 },
+			{ alphaMessages: [] },
+			{ alphaMessagesPreview: false },
+			{ alphaMessages: [{ ts: 2, type: "ask", ask: "tool", text: "approve" }] },
+			{ alphaMessages: [{ ...prompt, checkpoint: { hash: "not a real checkpoint" } }] },
+		]) {
+			expect(
+				normalizeExtensionMessageTranscript({
+					type: "state",
+					state: { ...preview, ...patch },
+				} as ExtensionMessage),
+			).toBeUndefined()
+		}
+	})
+
 	test("normalizes legacy fields without copying or losing transcript metadata", () => {
 		const messages = [{ ...prompt, futureMetadata: { signature: "opaque" } }]
 		const legacy = { type: "state" as const, state: { clineMessages: messages, clineMessagesSeq: 7 } }

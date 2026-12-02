@@ -7,6 +7,35 @@ import {
 } from "./useProgressiveTranscript"
 
 describe("useProgressiveTranscript", () => {
+	it("restores a deep reading row without mounting the rest of a huge transcript", () => {
+		const items = Array.from({ length: 20_000 }, (_, index) => index)
+		const { result, rerender } = renderHook(
+			({ count, index, following }) =>
+				useProgressiveTranscript(items.slice(0, count), "chat", false, following, index),
+			{ initialProps: { count: 20, index: -1, following: false } },
+		)
+		rerender({ count: items.length, index: 1024, following: false })
+		expect(result.current.items).toContain(1024)
+		expect(result.current.items).toHaveLength(INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT)
+		expect(result.current.hasOlder).toBe(true)
+		expect(result.current.hasNewer).toBe(true)
+		const start = result.current.startIndex
+		const last = result.current.items.at(-1)
+		act(() => result.current.loadOlder())
+		expect(result.current.startIndex).toBe(start - CHAT_TRANSCRIPT_RENDER_BATCH_SIZE)
+		expect(result.current.items.at(-1)).toBe(last)
+		expect(result.current.hasNewer).toBe(true)
+		act(() => result.current.loadNewer())
+		expect(result.current.startIndex).toBe(start - CHAT_TRANSCRIPT_RENDER_BATCH_SIZE)
+		expect(result.current.items).toHaveLength(
+			INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT + 2 * CHAT_TRANSCRIPT_RENDER_BATCH_SIZE,
+		)
+		act(() => result.current.loadAll())
+		expect(result.current.items).toEqual(items)
+		rerender({ count: items.length, index: 1024, following: true })
+		expect(result.current.items).toEqual(items.slice(-INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT))
+		expect(result.current.hasNewer).toBe(false)
+	})
 	it("bounds a mounted task's live transcript as new rows arrive", () => {
 		const items = Array.from({ length: 2_000 }, (_, index) => index)
 		const { result, rerender } = renderHook(

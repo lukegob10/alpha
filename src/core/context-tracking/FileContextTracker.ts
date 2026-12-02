@@ -250,6 +250,17 @@ export class FileContextTracker {
 		this.recentlyModifiedFiles.set(filePath, ++this.recentlyModifiedFilesVersion)
 	}
 
+	/** No watcher witnessed the offline interval. Invalidate old observations before the next edit. */
+	async restoreColdFileContext(): Promise<void> {
+		const { files_in_context: entries } = await this.getTaskMetadata(this.taskId)
+		if (this.disposed || !Array.isArray(entries)) return
+		for (const entry of entries) {
+			if (entry?.record_state === "active" && typeof entry.path === "string") {
+				this.markRecentlyModifiedFile(entry.path)
+			}
+		}
+	}
+
 	/**
 	 * Captures a bounded snapshot of pending user modifications.
 	 *

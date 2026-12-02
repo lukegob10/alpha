@@ -7,6 +7,8 @@ interface TranscriptWindow {
 	taskKey: string | undefined
 	/** An omitted start follows the latest rows; a number anchors browsing. */
 	startIndex?: number
+	endIndex?: number
+	restoredIndex?: number
 	wasFollowing: boolean
 }
 
@@ -19,7 +21,10 @@ interface ProgressiveTranscript<T> {
 	items: T[]
 	startIndex: number
 	hasOlder: boolean
+	hasNewer: boolean
 	loadOlder: () => void
+	loadNewer: () => void
+	loadAll: () => void
 	revealIndex: (index: number) => void
 }
 
@@ -34,6 +39,7 @@ export function useProgressiveTranscript<T>(
 	taskKey: string | undefined,
 	autoLoadOlder = false,
 	followLatest = true,
+	readingIndex = -1,
 ): ProgressiveTranscript<T> {
 	const initialStartIndex = Math.max(0, items.length - INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT)
 	const [renderWindow, setRenderWindow] = useState<TranscriptWindow>({
@@ -49,9 +55,24 @@ export function useProgressiveTranscript<T>(
 			startIndex: autoLoadOlder || !followLatest ? initialStartIndex : undefined,
 			wasFollowing: followLatest,
 		}
+	}
+	if (readingIndex >= 0 && currentWindow.restoredIndex !== readingIndex) {
+		const start = Math.min(
+			initialStartIndex,
+			Math.max(0, readingIndex - Math.floor(INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT / 2)),
+		)
+		const end = start + INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT
+		currentWindow = {
+			...currentWindow,
+			restoredIndex: readingIndex,
+			startIndex: start,
+			endIndex: end < items.length ? end : undefined,
+			wasFollowing: followLatest,
+		}
 	} else if (
-		renderWindow.wasFollowing !== followLatest ||
-		(renderWindow.startIndex !== undefined && renderWindow.startIndex > initialStartIndex)
+		currentWindow === renderWindow &&
+		(renderWindow.wasFollowing !== followLatest ||
+			(renderWindow.startIndex !== undefined && renderWindow.startIndex > initialStartIndex))
 	) {
 		const browsingStartIndex =
 			renderWindow.startIndex ??
@@ -63,6 +84,7 @@ export function useProgressiveTranscript<T>(
 					? undefined
 					: Math.min(browsingStartIndex, initialStartIndex),
 			wasFollowing: followLatest,
+			endIndex: followLatest ? undefined : renderWindow.endIndex,
 		}
 	}
 	if (currentWindow !== renderWindow) {
@@ -70,6 +92,7 @@ export function useProgressiveTranscript<T>(
 		setRenderWindow(currentWindow)
 	}
 	const startIndex = Math.min(currentWindow.startIndex ?? initialStartIndex, initialStartIndex)
+	const endIndex = currentWindow.endIndex
 	useLayoutEffect(() => {
 		// A wheel gesture and a transcript append can arrive in one render; retain the row the reader actually saw.
 		committedWindow.current = { taskKey, startIndex }
@@ -130,10 +153,15 @@ export function useProgressiveTranscript<T>(
 					current.taskKey === taskKey
 						? Math.min(current.startIndex ?? initialStartIndex, initialStartIndex)
 						: initialStartIndex
-				if (index >= currentStartIndex) {
+				if (index >= currentStartIndex && (current.endIndex === undefined || index < current.endIndex)) {
 					return current
 				}
-				return { taskKey, startIndex: index, wasFollowing: current.wasFollowing }
+				return {
+					...current,
+					taskKey,
+					startIndex: Math.min(index, currentStartIndex),
+					endIndex: current.endIndex === undefined ? undefined : Math.max(current.endIndex, index + 1),
+				}
 			})
 		},
 		[initialStartIndex, items.length, taskKey],
@@ -153,6 +181,7 @@ export function useProgressiveTranscript<T>(
 				return current
 			}
 			return {
+				...current,
 				taskKey,
 				startIndex: Math.max(0, currentStartIndex - CHAT_TRANSCRIPT_RENDER_BATCH_SIZE),
 				wasFollowing: current.wasFollowing,
@@ -160,7 +189,26 @@ export function useProgressiveTranscript<T>(
 		})
 	}, [initialStartIndex, startIndex, taskKey])
 
-	const renderedItems = useMemo(() => items.slice(startIndex), [items, startIndex])
+	const loadNewer = useCallback(() => {
+		setRenderWindow((current) => {
+			if (current.taskKey !== taskKey || current.endIndex === undefined) return current
+			const next = current.endIndex + CHAT_TRANSCRIPT_RENDER_BATCH_SIZE
+			return { ...current, endIndex: next < items.length ? next : undefined }
+		})
+	}, [items.length, taskKey])
+	const loadAll = useCallback(() => {
+		setRenderWindow((current) => ({ ...current, taskKey, startIndex: 0, endIndex: undefined }))
+	}, [taskKey])
+	const renderedItems = useMemo(() => items.slice(startIndex, endIndex), [items, startIndex, endIndex])
 
-	return { items: renderedItems, startIndex, hasOlder: startIndex > 0, loadOlder, revealIndex }
+	return {
+		items: renderedItems,
+		startIndex,
+		hasOlder: startIndex > 0,
+		hasNewer: endIndex !== undefined && endIndex < items.length,
+		loadOlder,
+		loadNewer,
+		loadAll,
+		revealIndex,
+	}
 }

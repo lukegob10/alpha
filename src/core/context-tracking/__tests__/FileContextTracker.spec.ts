@@ -470,6 +470,19 @@ describe("FileContextTracker watcher ownership", () => {
 })
 
 describe("FileContextTracker modified-file receipts", () => {
+	it("invalidates previously active file observations on cold reopen without touching the workspace", async () => {
+		const { tracker } = createPersistedTracker({
+			files_in_context: [
+				legacyEntry({ path: "active.ts", record_state: "active" }),
+				legacyEntry({ path: "active.ts", record_state: "active", record_source: "alpha_edited" }),
+				legacyEntry({ path: "stale.ts", record_state: "stale" }),
+			],
+		})
+		await tracker.restoreColdFileContext()
+		expect(tracker.captureRecentlyModifiedFiles().files).toEqual(["active.ts"])
+		expect(vscode.workspace.createFileSystemWatcher).not.toHaveBeenCalled()
+		expect(tracker.saveTaskMetadata).not.toHaveBeenCalled()
+	})
 	it("keeps captured files pending when persistence does not commit the receipt", async () => {
 		const tracker = createTracker()
 		await markUserEditedFile(tracker, "src/one.ts")

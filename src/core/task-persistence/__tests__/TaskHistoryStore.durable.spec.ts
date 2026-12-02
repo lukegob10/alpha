@@ -54,6 +54,20 @@ async function linkTaskDirectory(): Promise<{ contents: string; outsideFile: str
 	return { contents, outsideFile }
 }
 
+it("reads saved views from disk and leaves missing task directories absent", async () => {
+	const store = await openStore()
+	const taskDirPath = path.join(storage, "tasks", item.id)
+	const legacy = () => item
+	await expect(store.readExistingTask(item.id, legacy)).resolves.toBeUndefined()
+	await expect(fs.lstat(taskDirPath)).rejects.toMatchObject({ code: "ENOENT" })
+	await fs.mkdir(taskDirPath)
+	await expect(store.readExistingTask(item.id, legacy)).resolves.toEqual({ historyItem: item, taskDirPath })
+	const durable = { ...item, task: "Updated in another window" }
+	await fs.writeFile(path.join(taskDirPath, GlobalFileNames.historyItem), JSON.stringify(durable))
+	await expect(store.readExistingTask(item.id, legacy)).resolves.toEqual({ historyItem: durable, taskDirPath })
+	expect(store.get(item.id)).toBeUndefined()
+})
+
 it("preserves newer durable fields that a stale sibling's metadata update omits", async () => {
 	const first = await openStore()
 	await first.upsert({ ...item, childIds: ["first-child"], archived: false })

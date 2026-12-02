@@ -19,6 +19,7 @@ import TaskItem from "./TaskItem"
 import { DeleteTaskDialog } from "./DeleteTaskDialog"
 import { BatchDeleteTaskDialog } from "./BatchDeleteTaskDialog"
 import { useExtensionState } from "@/context/ExtensionStateContext"
+import type { OpenHistoryTask } from "./useTaskOpeningFeedback"
 import "./chat-history.css"
 
 const sortOptions = ["newest", "oldest", "mostExpensive", "mostTokens", "mostRelevant"] as const
@@ -28,7 +29,7 @@ type HistoryPreviewProps = {
 	expanded?: boolean
 	onExpand?: () => void
 	onClose?: () => void
-	onOpenTask?: (taskId: string) => void
+	onOpenTask?: OpenHistoryTask
 }
 
 const HistoryPreview = ({ focusRequest = 0, expanded = false, onExpand, onClose, onOpenTask }: HistoryPreviewProps) => {

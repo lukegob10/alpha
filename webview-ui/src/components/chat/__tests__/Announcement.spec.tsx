@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Reopening a saved chat keeps the final answer in view as diagrams load. If you scroll up, Alpha keeps your place."
+		"Return to a recent chat to read its final answer while the full history loads. Alpha also remembers your reading position and restores your last sidebar chat when VS Code restarts."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

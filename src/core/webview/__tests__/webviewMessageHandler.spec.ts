@@ -1205,6 +1205,24 @@ describe("webviewMessageHandler - showTaskWithId", () => {
 
 		expect(mockAlphaProvider.showTaskWithId).toHaveBeenCalledWith("cached-task")
 	})
+
+	it("binds a correlated open result to its originating task request and renderer", async () => {
+		const isCurrentWebview = () => true
+		await webviewMessageHandler(
+			mockAlphaProvider,
+			{
+				type: "showTaskWithId",
+				text: "cached-task",
+				requestId: "reopen-A",
+				values: { cachedTranscriptRevision: 42 },
+			},
+			{ isCurrentWebview },
+		)
+		expect(mockAlphaProvider.showTaskWithId).toHaveBeenCalledWith("cached-task", 42, {
+			requestId: "reopen-A",
+			isCurrentWebview,
+		})
+	})
 })
 
 describe("webviewMessageHandler - forkChat", () => {

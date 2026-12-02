@@ -13,6 +13,39 @@ const publishState = (state: Partial<ExtensionState>) =>
 describe("task opening transcript cache", () => {
 	beforeEach(() => vi.clearAllMocks())
 
+	it("keeps a reopened row busy when an earlier request for the same chat fails", () => {
+		const Probe = () => {
+			const { openTask, isOpening } = useTaskOpeningFeedback("saved-chat")
+			return (
+				<button disabled={isOpening} onClick={openTask}>
+					Open chat
+				</button>
+			)
+		}
+		const { rerender } = render(<Probe key="first-history-view" />)
+		fireEvent.click(screen.getByRole("button", { name: "Open chat" }))
+		const oldRequest = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
+		rerender(<Probe key="reopened-history-view" />)
+		const button = screen.getByRole("button", { name: "Open chat" })
+		fireEvent.click(button)
+		const newRequest = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
+		expect(newRequest).toEqual(expect.any(String))
+		expect(newRequest).not.toBe(oldRequest)
+
+		const settle = (requestId: string | undefined, success: boolean) =>
+			act(() =>
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: { type: "taskOpenResult", taskId: "saved-chat", requestId, success },
+					}),
+				),
+			)
+		settle(oldRequest, false)
+		expect(button).toBeDisabled()
+		settle(newRequest, true)
+		expect(button).toBeEnabled()
+	})
+
 	it("does not re-render opening controls for 120 transcript-only updates", () => {
 		let renders = 0
 		const Probe = () => {
@@ -52,6 +85,7 @@ describe("task opening transcript cache", () => {
 			currentTaskId: "cached-task",
 			alphaMessages: messages,
 			alphaMessagesSeq: 2,
+			alphaMessagesRevision: 7,
 			liveTasksById: {
 				"cached-task": {
 					id: "cached-task",
@@ -73,6 +107,7 @@ describe("task opening transcript cache", () => {
 		expect(vscode.postMessage).toHaveBeenCalledWith({
 			type: "showTaskWithId",
 			text: "cached-task",
+			requestId: expect.any(String),
 			values: { cachedTranscriptRevision: 7 },
 		})
 	})

@@ -615,7 +615,7 @@ export const webviewMessageHandler = async (
 		case "webviewDidLaunch":
 			const webviewLaunchStartedAt = performance.now()
 			const isCurrentWebview = options?.isCurrentWebview ?? (() => true)
-			provider.clearPublishedTaskTranscriptRevisions()
+			provider.clearPublishedTaskTranscriptRevisions(isCurrentWebview)
 			// Load custom modes first
 			const customModes = await provider.customModesManager.getCustomModes()
 			if (!isCurrentWebview()) break
@@ -1076,7 +1076,13 @@ export const webviewMessageHandler = async (
 					cachedTranscriptRevision >= 0
 						? cachedTranscriptRevision
 						: undefined
-				if (validCachedTranscriptRevision === undefined) await provider.showTaskWithId(taskId)
+				const requestId = message.requestId
+				if (typeof requestId === "string" && requestId.length > 0 && requestId.length <= 128) {
+					await provider.showTaskWithId(taskId, validCachedTranscriptRevision, {
+						requestId,
+						isCurrentWebview: options?.isCurrentWebview,
+					})
+				} else if (validCachedTranscriptRevision === undefined) await provider.showTaskWithId(taskId)
 				else await provider.showTaskWithId(taskId, validCachedTranscriptRevision)
 			} catch (error) {
 				provider.log(

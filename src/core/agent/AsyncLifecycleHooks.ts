@@ -86,6 +86,11 @@ export class AsyncLifecycleHooks {
 		this.throwFailures()
 	}
 
+	/** A runtime must retain its hook owner until executor cleanup can be confirmed. */
+	hasUnsettledResources(): boolean {
+		return this.active.size > 0 || this.queued.length > 0 || this.failures.length > 0
+	}
+
 	/** Completion may defer for ready feedback; running hooks never hold an idle turn open. */
 	hasPendingContext(): boolean {
 		return this.completed.some(

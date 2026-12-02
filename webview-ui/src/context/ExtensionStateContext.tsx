@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useRef, useState } from "react"
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 
 import { ExtensionStateContext, ShellStateContext, retainUnchangedExtensionState } from "./ExtensionStateContextStore"
 
@@ -132,6 +132,32 @@ interface CachedTaskTranscript {
 type TaskTranscriptCache = Map<string, CachedTaskTranscript>
 
 const MAX_CACHED_TASK_TRANSCRIPTS = 2
+const MAX_CACHED_TRANSCRIPT_BYTES = 512 * 1024
+
+// Bound both work and retained data, including nested images and tool results.
+// Budget UTF-16 string storage and object slots without serializing a large history.
+function fitsTranscriptCache(messages: AlphaMessage[]): boolean {
+	let remaining = MAX_CACHED_TRANSCRIPT_BYTES
+	const fits = (value: unknown, depth: number): boolean => {
+		remaining -= 16
+		if (remaining < 0 || depth > 32) return false
+		if (typeof value === "string") {
+			remaining -= 2 * value.length
+			return remaining >= 0
+		}
+		if (Array.isArray(value)) return value.length <= remaining / 16 && value.every((item) => fits(item, depth + 1))
+		if (value && typeof value === "object") {
+			const fields = value as Record<string, unknown>
+			for (const key in fields) {
+				if (!Object.hasOwn(fields, key)) continue
+				remaining -= 2 * key.length
+				if (!fits(fields[key], depth + 1)) return false
+			}
+		}
+		return true
+	}
+	return fits(messages, 0)
+}
 
 function shouldApplyIncrementalLiveTask(
 	existing: LiveTaskMetadata | undefined,
@@ -156,7 +182,9 @@ function cacheTaskTranscript(
 	revision: number | undefined,
 ): void {
 	if (!taskId || !messages.length || revision === undefined) return
+	const existing = cache.get(taskId)
 	cache.delete(taskId)
+	if (existing?.messages !== messages && !fitsTranscriptCache(messages)) return
 	cache.set(taskId, { messages, revision })
 	while (cache.size > MAX_CACHED_TASK_TRANSCRIPTS) {
 		const oldestTaskId = cache.keys().next().value
@@ -173,6 +201,24 @@ function getCachedTaskTranscript(cache: TaskTranscriptCache, taskId: string): Ca
 	return cached
 }
 
+function extendTranscriptRevision(
+	revision: number | undefined,
+	taskId: string | undefined,
+	previousRevision: number | undefined,
+	liveTask: LiveTaskMetadata | undefined,
+): number | undefined {
+	const next = liveTask?.transcriptRevision
+	return revision !== undefined &&
+		revision === previousRevision &&
+		taskId !== undefined &&
+		liveTask?.id === taskId &&
+		next !== undefined &&
+		Number.isSafeInteger(next) &&
+		next > revision
+		? next
+		: undefined
+}
+
 type RendererState = ExtensionState & { providerSetupRequired?: boolean }
 
 export const mergeExtensionState = (
@@ -180,6 +226,11 @@ export const mergeExtensionState = (
 	newState: Partial<ExtensionState>,
 	transcriptCache?: TaskTranscriptCache,
 ) => {
+	if (
+		newState.alphaMessagesPreview === false &&
+		(prevState.currentTaskId !== newState.currentTaskId || prevState.alphaMessagesPreview !== true)
+	)
+		return prevState
 	const { customModePrompts: prevCustomModePrompts, experiments: prevExperiments, ...prevRest } = prevState
 
 	const {
@@ -361,7 +412,24 @@ export const mergeExtensionState = (
 	const previousTaskId = prevState.currentTaskId
 	const currentTaskId = rest.currentTaskId
 	const taskChanged = previousTaskId !== currentTaskId
+	const sameTaskPreviewAfterTranscript =
+		newState.alphaMessagesPreview === true &&
+		!taskChanged &&
+		!prevState.alphaMessagesPreview &&
+		prevState.alphaMessages.length > 0
+	const emptyShellDuringPreview =
+		!taskChanged &&
+		prevState.alphaMessagesPreview === true &&
+		newState.alphaMessagesPreview === undefined &&
+		newState.alphaMessages?.length === 0 &&
+		newState.alphaMessagesRevision === undefined
+	if (sameTaskPreviewAfterTranscript || emptyShellDuringPreview) {
+		rest.alphaMessages = prevState.alphaMessages
+		rest.alphaMessagesSeq = prevState.alphaMessagesSeq
+	}
 	const receivedTranscript =
+		!sameTaskPreviewAfterTranscript &&
+		!emptyShellDuringPreview &&
 		!staleAlphaMessages &&
 		!staleTranscriptNavigation &&
 		!rejectScopedDomains &&
@@ -377,6 +445,16 @@ export const mergeExtensionState = (
 	const acceptedApiConfiguration = acceptedTaskSnapshot ? apiConfiguration : undefined
 	const mergedState = {
 		...rest,
+		alphaMessagesPreview: receivedTranscript
+			? newState.alphaMessagesPreview || undefined
+			: taskChanged
+				? undefined
+				: prevState.alphaMessagesPreview,
+		alphaMessagesRevision: receivedTranscript
+			? newState.alphaMessagesRevision
+			: taskChanged
+				? undefined
+				: prevState.alphaMessagesRevision,
 		apiConfiguration: acceptedApiConfiguration ?? prevState.apiConfiguration,
 		// Onboarding follows accepted host settings, independently of local form edits.
 		providerSetupRequired:
@@ -391,34 +469,26 @@ export const mergeExtensionState = (
 	}
 
 	if (transcriptCache) {
-		if (taskChanged && previousTaskId) {
-			cacheTaskTranscript(
-				transcriptCache,
-				previousTaskId,
-				prevState.alphaMessages,
-				prevState.liveTasksById?.[previousTaskId]?.transcriptRevision,
-			)
-		}
-
-		if (taskChanged && currentTaskId && mergedState.alphaMessages.length === 0) {
+		if (
+			taskChanged &&
+			currentTaskId &&
+			mergedState.alphaMessagesRevision === undefined &&
+			mergedState.alphaMessages.length === 0
+		) {
 			const cached = getCachedTaskTranscript(transcriptCache, currentTaskId)
 			const revision = mergedState.liveTasksById?.[currentTaskId]?.transcriptRevision
 			if (cached && revision !== undefined && cached.revision === revision) {
 				mergedState.alphaMessages = cached.messages
+				mergedState.alphaMessagesRevision = cached.revision
 			}
 		}
 
-		if (
-			currentTaskId &&
-			newState.currentTaskId === currentTaskId &&
-			receivedTranscript &&
-			newState.alphaMessages?.length
-		) {
+		if (taskChanged && previousTaskId && !prevState.alphaMessagesPreview) {
 			cacheTaskTranscript(
 				transcriptCache,
-				currentTaskId,
-				mergedState.alphaMessages,
-				mergedState.liveTasksById?.[currentTaskId]?.transcriptRevision,
+				previousTaskId,
+				prevState.alphaMessages,
+				prevState.alphaMessagesRevision,
 			)
 		}
 	}
@@ -432,6 +502,8 @@ export const mergeExtensionState = (
 const TRANSCRIPT_STATE_KEYS = [
 	"alphaMessages",
 	"alphaMessagesSeq",
+	"alphaMessagesRevision",
+	"alphaMessagesPreview",
 	"messageQueue",
 	"messageQueueSeq",
 	"currentTaskTodos",
@@ -507,9 +579,6 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		})
 	}, [])
 	const transcriptCacheRef = useRef<TaskTranscriptCache>(new Map())
-	const getCachedTranscriptRevision = useCallback((taskId: string) => {
-		return getCachedTaskTranscript(transcriptCacheRef.current, taskId)?.revision
-	}, [])
 	const [state, setState] = useState<RendererState>({
 		apiConfiguration: {},
 		version: "",
@@ -588,6 +657,21 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		includeCurrentCost: true,
 		lockApiConfigAcrossModes: false,
 	})
+	const committedState = useRef(state)
+	useLayoutEffect(() => {
+		committedState.current = state
+	}, [state])
+	const getCachedTranscriptRevision = useCallback((taskId: string) => {
+		const selected = committedState.current
+		const cache = transcriptCacheRef.current
+		if (selected.currentTaskId === taskId) {
+			if (selected.alphaMessagesPreview || selected.alphaMessagesRevision === undefined) return undefined
+			// An explicit reopen can ask about the still-visible chat. Only advertise rows
+			// we can retain through a navigation that is already in flight.
+			cacheTaskTranscript(cache, taskId, selected.alphaMessages, selected.alphaMessagesRevision)
+		}
+		return getCachedTaskTranscript(cache, taskId)?.revision
+	}, [])
 
 	const [didHydrateState, setDidHydrateState] = useState(false)
 	const [observedActiveTaskId, setObservedActiveTaskId] = useState<string>()
@@ -609,6 +693,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		taskId?: string
 		alphaMessage: AlphaMessage
 		alphaMessagesSeq?: number
+		previousTranscriptRevision?: number
 		liveTask?: LiveTaskMetadata
 	}
 	const pendingMessageUpdatesRef = useRef(new Map<string, IncrementalMessage>())
@@ -638,10 +723,11 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		setState((prevState) => {
 			let nextMessages = prevState.alphaMessages
 			let nextSequence = prevState.alphaMessagesSeq
+			let nextTranscriptRevision = prevState.alphaMessagesRevision
 			let didChange = false
 			let liveTasksById = prevState.liveTasksById
 
-			for (const { taskId, alphaMessage, alphaMessagesSeq, liveTask } of updates) {
+			for (const { taskId, alphaMessage, alphaMessagesSeq, previousTranscriptRevision, liveTask } of updates) {
 				const isVisibleTask = !taskId || taskId === prevState.currentTaskId
 				// The live metadata belongs to the same publication as the transcript.
 				// Reject both before a delayed update can restore stale running controls.
@@ -661,7 +747,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					}
 					liveTasksById[liveTask.id] = liveTask
 				}
-				if (!isVisibleTask) continue
+				if (!isVisibleTask || prevState.alphaMessagesPreview) continue
 
 				const index = findLastIndex(nextMessages, (msg) => msg.ts === alphaMessage.ts)
 				if (index === -1) {
@@ -677,17 +763,29 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					didChange = true
 				}
 				nextMessages[index] = alphaMessage
+				nextTranscriptRevision = extendTranscriptRevision(
+					nextTranscriptRevision,
+					taskId,
+					previousTranscriptRevision,
+					liveTask,
+				)
 				if (alphaMessagesSeq !== undefined) nextSequence = alphaMessagesSeq
 			}
 
 			return didChange || liveTasksById !== prevState.liveTasksById
-				? { ...prevState, alphaMessages: nextMessages, alphaMessagesSeq: nextSequence, liveTasksById }
+				? {
+						...prevState,
+						alphaMessages: nextMessages,
+						alphaMessagesSeq: nextSequence,
+						alphaMessagesRevision: nextTranscriptRevision,
+						liveTasksById,
+					}
 				: prevState
 		})
 	}, [])
 
 	const applyMessageCreation = useCallback(
-		({ taskId, alphaMessage, alphaMessagesSeq, liveTask }: IncrementalMessage) => {
+		({ taskId, alphaMessage, alphaMessagesSeq, previousTranscriptRevision, liveTask }: IncrementalMessage) => {
 			setState((prevState) => {
 				const isVisibleTask = !taskId || taskId === prevState.currentTaskId
 				if (
@@ -703,7 +801,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					liveTask && shouldApplyIncrementalLiveTask(existingLiveTask, liveTask, prevState)
 						? { ...(prevState.liveTasksById ?? {}), [liveTask.id]: liveTask }
 						: prevState.liveTasksById
-				if (!isVisibleTask) {
+				if (!isVisibleTask || prevState.alphaMessagesPreview) {
 					return liveTasksById === prevState.liveTasksById ? prevState : { ...prevState, liveTasksById }
 				}
 
@@ -722,6 +820,12 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					...prevState,
 					alphaMessages,
 					alphaMessagesSeq: alphaMessagesSeq ?? prevState.alphaMessagesSeq,
+					alphaMessagesRevision: extendTranscriptRevision(
+						prevState.alphaMessagesRevision,
+						taskId,
+						previousTranscriptRevision,
+						liveTask,
+					),
 					liveTasksById,
 				}
 			})
@@ -756,6 +860,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 			alphaMessage: AlphaMessage,
 			alphaMessagesSeq?: number,
 			liveTask?: LiveTaskMetadata,
+			previousTranscriptRevision?: number,
 		) => {
 			const key = `${taskId ?? ""}:${alphaMessage.ts}`
 			const pending = pendingMessageUpdatesRef.current.get(key)
@@ -766,7 +871,16 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 			) {
 				return
 			}
-			pendingMessageUpdatesRef.current.set(key, { taskId, alphaMessage, alphaMessagesSeq, liveTask })
+			pendingMessageUpdatesRef.current.set(key, {
+				taskId,
+				alphaMessage,
+				alphaMessagesSeq,
+				liveTask,
+				previousTranscriptRevision:
+					pending && pending.liveTask?.transcriptRevision === previousTranscriptRevision
+						? pending.previousTranscriptRevision
+						: previousTranscriptRevision,
+			})
 
 			if (messageUpdateFrameRef.current !== undefined) return
 			messageUpdateFrameRef.current = requestAnimationFrame(() => {
@@ -895,6 +1009,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 							alphaMessage,
 							message.alphaMessagesSeq,
 							message.liveTask,
+							message.previousTranscriptRevision,
 						)
 					} else {
 						// A terminal update supersedes any partial for the same message and is
@@ -907,6 +1022,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 								alphaMessage,
 								alphaMessagesSeq: message.alphaMessagesSeq,
 								liveTask: message.liveTask,
+								previousTranscriptRevision: message.previousTranscriptRevision,
 							},
 						])
 					}
@@ -920,6 +1036,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 						alphaMessage: message.alphaMessage,
 						alphaMessagesSeq: message.alphaMessagesSeq,
 						liveTask: message.liveTask,
+						previousTranscriptRevision: message.previousTranscriptRevision,
 					})
 					break
 				}

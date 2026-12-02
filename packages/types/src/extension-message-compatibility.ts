@@ -31,6 +31,47 @@ function isTranscript(value: unknown): value is AlphaMessage[] {
 	return true
 }
 
+function isOptionalSequence(value: number | undefined): boolean {
+	return value === undefined || (Number.isSafeInteger(value) && value >= 0)
+}
+
+function isReadPreviewRow(row: AlphaMessage): boolean {
+	if (typeof row.text !== "string" || !row.text) return false
+	if (row.type === "ask") {
+		return (
+			row.ask === "completion_result" &&
+			row.isAnswered === true &&
+			Object.keys(row).every((key) => ["ts", "type", "ask", "text", "isAnswered"].includes(key))
+		)
+	}
+	return (
+		(row.say === "text" || row.say === "user_feedback" || row.say === "completion_result") &&
+		Object.keys(row).every((key) => ["ts", "type", "say", "text"].includes(key))
+	)
+}
+
+function isValidPreview(
+	state: Partial<ExtensionState>,
+	messages: AlphaMessage[] | undefined,
+	sequence: number | undefined,
+): boolean {
+	if (state.alphaMessagesPreview === undefined) return true
+	if (
+		!messages ||
+		state.alphaMessagesRevision !== undefined ||
+		typeof state.currentTaskId !== "string" ||
+		!state.currentTaskId ||
+		state.currentView?.type !== "task" ||
+		state.currentView.taskId !== state.currentTaskId ||
+		sequence === undefined ||
+		state.taskStateSeq === undefined ||
+		!isOptionalSequence(state.taskStateSeq)
+	)
+		return false
+	if (state.alphaMessagesPreview === false) return messages.length === 0
+	return state.alphaMessagesPreview === true && messages.length > 0 && messages.every(isReadPreviewRow)
+}
+
 /** A host using older transcript field names can outlive rebuilt webview assets. */
 export function normalizeExtensionMessageTranscript(message: CompatibleExtensionMessage): ExtensionMessage | undefined {
 	const incoming = message
@@ -40,7 +81,7 @@ export function normalizeExtensionMessageTranscript(message: CompatibleExtension
 			? incoming.alphaMessagesSeq
 			: incoming.clineMessagesSeq
 		if (!isTranscriptMessage(alphaMessage)) return undefined
-		if (alphaMessagesSeq !== undefined && (!Number.isSafeInteger(alphaMessagesSeq) || alphaMessagesSeq < 0)) {
+		if (!isOptionalSequence(alphaMessagesSeq) || !isOptionalSequence(incoming.previousTranscriptRevision)) {
 			return undefined
 		}
 		if (alphaMessage === message.alphaMessage && alphaMessagesSeq === message.alphaMessagesSeq) return message
@@ -54,11 +95,21 @@ export function normalizeExtensionMessageTranscript(message: CompatibleExtension
 	const alphaMessages = Object.hasOwn(state, "alphaMessages") ? state.alphaMessages : state.clineMessages
 	const alphaMessagesSeq = Object.hasOwn(state, "alphaMessagesSeq") ? state.alphaMessagesSeq : state.clineMessagesSeq
 	const validTranscript = !hasTranscript || isTranscript(alphaMessages)
-	const validSequence =
-		alphaMessagesSeq === undefined || (Number.isSafeInteger(alphaMessagesSeq) && alphaMessagesSeq >= 0)
 	// Reject the whole publication so task identity cannot outrun its transcript.
-	if (!validTranscript || !validSequence) return undefined
-	if (!Object.hasOwn(state, "clineMessages") && !Object.hasOwn(state, "clineMessagesSeq")) {
+	if (
+		!validTranscript ||
+		!isOptionalSequence(alphaMessagesSeq) ||
+		!isOptionalSequence(state.alphaMessagesRevision) ||
+		(state.alphaMessagesRevision !== undefined && !hasTranscript) ||
+		!isValidPreview(state, alphaMessages, alphaMessagesSeq)
+	) {
+		return undefined
+	}
+	if (
+		(!hasTranscript || alphaMessages === state.alphaMessages) &&
+		!Object.hasOwn(state, "clineMessages") &&
+		!Object.hasOwn(state, "clineMessagesSeq")
+	) {
 		return message
 	}
 

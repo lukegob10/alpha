@@ -579,6 +579,8 @@ export interface ExtensionMessage {
 	alphaMessage?: AlphaMessage
 	/** Transcript sequence shared with transcript snapshots for ordered incremental delivery. */
 	alphaMessagesSeq?: number
+	/** Last complete revision before this task-scoped incremental update. */
+	previousTranscriptRevision?: number
 	openAiModels?: string[]
 	vsCodeLmModels?: {
 		vendor?: string
@@ -838,6 +840,10 @@ export type ExtensionState = Pick<
 	 * incremental message pushes.
 	 */
 	alphaMessagesSeq?: number
+	/** Revision covered by a complete transcript snapshot, independent of live-task metadata. */
+	alphaMessagesRevision?: number
+	/** True for a read-only subset during hydration, false to withdraw it when restoration fails. */
+	alphaMessagesPreview?: boolean
 	/** Sequence for task identity and lifecycle projections. */
 	taskStateSeq?: number
 	/** Sequence for the visible task's queued messages. */

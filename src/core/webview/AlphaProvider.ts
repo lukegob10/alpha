@@ -1,4 +1,4 @@
-import { assertPrimaryMode, restoreTaskMode } from "@alpha-code/types"
+import { assertPrimaryMode, editorChatStateSchema, restoreTaskMode } from "@alpha-code/types"
 import {
 	taskReasoningPreferenceSchema,
 	type TaskReasoningPreference,
@@ -278,6 +278,12 @@ import {
 	TaskHistoryStore,
 } from "../task-persistence"
 import { readTaskMessages } from "../task-persistence/taskMessages"
+import {
+	buildTaskReadPreview,
+	getTaskReadPreviewFileIdentity,
+	readStoredTaskReadPreview,
+	readTaskReadPreview,
+} from "../task-persistence/taskReadPreview"
 import type { ApiMessagesWritePrecondition } from "../task-persistence/apiMessages"
 import { resolveWorkerArtifactRecoveryTarget } from "../task-persistence/workerArtifactRecovery"
 import { buildThreadReadResult, ChatForkEmptyError, forkTaskHistory } from "../task-persistence/ThreadHistory"
@@ -446,6 +452,7 @@ type TaskMessagePost = {
 	type: "messageCreated" | "messageUpdated"
 	taskId: string
 	alphaMessage: AlphaMessage
+	previousTranscriptRevision?: number
 	alphaMessagesSeq: number
 	liveTask?: LiveTaskMetadata
 }
@@ -556,6 +563,7 @@ export class AlphaProvider
 	// break existing instances of the extension.
 	public static readonly sideBarId = `${Package.name}.SidebarProvider`
 	public static readonly tabPanelId = `${Package.name}.TabPanelProvider`
+	private static readonly sidebarSelectionKey = "alpha.sidebarChat"
 	private static activeInstances: Set<AlphaProvider> = new Set()
 	private static focusedInstance?: AlphaProvider
 	private static readonly configurationQueues = new WeakMap<vscode.ExtensionContext["secrets"], Promise<void>>()
@@ -583,6 +591,10 @@ export class AlphaProvider
 	/** Tasks whose legacy transcript remains authoritative after a canonical failure. */
 	private readonly agentLifecycleDegradedSignals = new Map<string, AgentLifecycleDegradedSignal>()
 	private currentView: CurrentTaskView = { type: "newTaskDraft" }
+	private detachedSidebarSelection?: string
+	private sidebarSelectionInitialized = false
+	private pendingSidebarSelection?: CurrentTaskView
+	private sidebarSelectionWrite?: Promise<void>
 	private newTaskDraftMode: Mode = defaultModeSlug
 	private readonly workspaceMutationGate: WorkspaceMutationGate
 	private readonly subagentNicknameRegistry = new SubagentNicknameRegistry()
@@ -670,7 +682,10 @@ export class AlphaProvider
 	private taskStateSeq = 0
 	/** Latest task open wins. Older navigations must not focus or publish over it. */
 	private taskNavigationGeneration = 0
+	private pendingHistoryOpen?: { id: string; generation: number }
 	private taskHistoryNavigator?: TaskHistoryNavigator
+	private transcriptDeliveryEpoch = {}
+	private openingReadPreview?: { task: WeakRef<Task>; visible: boolean; failed: boolean }
 	private readonly publishedTaskTranscriptRevisions = new Map<string, number>()
 	private get configurationQueue(): Promise<void> {
 		return AlphaProvider.configurationQueues.get(this.context.secrets) ?? Promise.resolve()
@@ -1160,7 +1175,7 @@ export class AlphaProvider
 	private webviewAcceptsTaskMessages = false
 	private webviewLaunchWaiters?: Set<() => void>
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "december-2026-v3.2.47-saved-chat-scrolling"
+	public readonly latestAnnouncementId = "december-2026-v3.2.48-recent-chats"
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 
@@ -1185,6 +1200,7 @@ export class AlphaProvider
 			this.contextProxy.globalStorageUri.fsPath,
 			this.getConfiguredMaxConcurrentTasks(),
 		)
+		this.taskSessions.onIdleCompletedTask = (task, stillIdle) => this.unloadIdlePrimary(task, stillIdle)
 		this.agentLifecycleProjector = new AgentLifecycleProjector({
 			onSnapshotResyncRequired: (request) => this.handleAgentLifecycleSnapshotResync(request),
 			onSnapshotUpdated: (snapshot) => this.handleAgentLifecycleSnapshotUpdated(snapshot),
@@ -1449,7 +1465,7 @@ export class AlphaProvider
 			this.taskStack.push(task)
 		}
 		if (shouldFocus) {
-			this.currentView = { type: "task", taskId: task.taskId }
+			this.setCurrentView({ type: "task", taskId: task.taskId })
 			this.newTaskDraftMode = defaultModeSlug
 		}
 		if (!alreadyRegistered) this.taskSessions.markLifecycle(task.taskId, TaskLifecycleState.Initializing)
@@ -1563,7 +1579,7 @@ export class AlphaProvider
 			provider.publishedTaskTranscriptRevisions.delete(currentTask.taskId)
 			if (provider.currentView.type === "task" && provider.currentView.taskId === currentTask.taskId) {
 				const nextTaskId = provider.getActiveTaskId()
-				provider.currentView = nextTaskId ? { type: "task", taskId: nextTaskId } : { type: "newTaskDraft" }
+				provider.setCurrentView(nextTaskId ? { type: "task", taskId: nextTaskId } : { type: "newTaskDraft" })
 				// Reset only views entering a fresh draft, in the same synchronous
 				// projection that closes their task. Later metadata repair must not
 				// overwrite a mode the user selects after this transition.
@@ -1644,6 +1660,7 @@ export class AlphaProvider
 	private clearWebviewResources() {
 		this.compactLifecycleDelivery = undefined
 		this.assistantPreviewDelivery = undefined
+		this.clearPublishedTaskTranscriptRevisions()
 		this.isViewLaunched = false
 		cancelWebviewSearches(this)
 		this.clearWebviewFocus()
@@ -1796,6 +1813,7 @@ export class AlphaProvider
 			this.log(`TaskHistoryStore did not finish initialization before disposal: ${String(error)}`)
 		})
 		if (this.taskLifecycleHistoryWrites) await Promise.all(this.taskLifecycleHistoryWrites.values())
+		await this.sidebarSelectionWrite
 		await this.flushGlobalStateWriteThrough()
 		await memoryStopped
 		await this.taskHistoryStore.dispose()
@@ -1882,8 +1900,10 @@ export class AlphaProvider
 
 	async resolveWebviewView(webviewView: vscode.WebviewView | vscode.WebviewPanel) {
 		if (this._disposed) return
+		const attachmentGeneration = this.taskNavigationGeneration
 		this.clearWebviewResources()
 		this.view = webviewView
+		this.taskSessions.setSelectionSubscribed(true)
 		const inTabMode = "onDidChangeViewState" in webviewView
 		const isCurrentView = () => !this._disposed && this.view === webviewView
 
@@ -1896,6 +1916,8 @@ export class AlphaProvider
 					await this.dispose()
 				} else {
 					this.log("Clearing webview resources for sidebar view")
+					this.detachedSidebarSelection = this.getActiveTaskId()
+					this.taskSessions.setSelectionSubscribed(false)
 					this.view = undefined
 					this.clearWebviewResources()
 				}
@@ -1995,11 +2017,55 @@ export class AlphaProvider
 		})
 		this.webviewDisposables.push(configDisposable)
 
-		// If the extension is starting a new session, clear previous task state.
-		// But don't clear if there's already an active task (e.g., resumed via IPC/bridge).
+		if (!inTabMode && this.renderContext === "sidebar" && !this.sidebarSelectionInitialized) {
+			const saved = editorChatStateSchema.safeParse(
+				this.context.workspaceState?.get(AlphaProvider.sidebarSelectionKey),
+			)
+			if (saved.success && saved.data.currentView.type === "task") {
+				const id = saved.data.currentView.taskId
+				await this.taskHistoryStoreReady
+				if (
+					!isCurrentView() ||
+					this.sidebarSelectionInitialized ||
+					this.taskNavigationGeneration !== attachmentGeneration
+				) {
+					return
+				}
+				const canRestore = () =>
+					isCurrentView() &&
+					(!this.sidebarSelectionInitialized ||
+						(this.currentView.type === "task" && this.currentView.taskId === id))
+				try {
+					await this.restoreEditorTask(id, canRestore)
+				} catch (error) {
+					if (canRestore()) {
+						if (error instanceof Error && error.message === "Task not found") {
+							this.setCurrentView(this.currentView)
+						} else {
+							this.log(`Failed to restore the saved sidebar selection: ${String(error)}`)
+						}
+					}
+				}
+				return
+			}
+			this.sidebarSelectionInitialized = true
+		}
+		// A draft has no selected task. Attaching the view must leave its background tasks alone.
+		const detached = this.detachedSidebarSelection
+		this.detachedSidebarSelection = undefined
+		if (
+			detached &&
+			this.isTaskSelected(detached) &&
+			this.taskHistoryStore.get(detached) &&
+			(!this.getLiveTask(detached) ||
+				this.getHostProviders().some((provider) => provider.subagentResidencyEvictions.has(detached)))
+		) {
+			await this.restoreEditorTask(detached, isCurrentView)
+			return
+		}
 		const currentTask = this.getCurrentTask()
-		if (!currentTask || currentTask.abandoned || currentTask.abort) {
-			await this.removeTaskFromStack()
+		if (currentTask && (currentTask.abandoned || currentTask.abort)) {
+			await this.removeTaskFromStack({ taskId: currentTask.taskId, expectedTask: currentTask })
 		}
 	}
 
@@ -2330,7 +2396,7 @@ export class AlphaProvider
 			} else {
 				this.taskSessions.register(instance, { focus: focusThisRestore() })
 			}
-			if (focusThisRestore()) this.currentView = { type: "task", taskId: instance.taskId }
+			if (focusThisRestore()) this.setCurrentView({ type: "task", taskId: instance.taskId })
 		}
 		// Admitted synchronous construction commits the restore and supersedes the old Task.
 		assertRestoreAdmission()
@@ -2375,6 +2441,14 @@ export class AlphaProvider
 
 		const ownsRestoredTask = () => this.getLiveTask(task.taskId) === task
 		if (!ownsRestoredTask()) return this.getLiveTask(task.taskId) ?? task
+		if (focusThisRestore() && !existingTask && options?.isRestoreCurrent) {
+			void this.postOpeningReadPreview(
+				task,
+				historyItem,
+				options.isRestoreCurrent,
+				!options.deferTranscript,
+			).catch((error) => this.log(`[task-navigation] Could not display chat preview: ${String(error)}`))
+		}
 
 		if (isRehydratingCurrentTask) {
 			// Replace the current task in-place to avoid UI flicker
@@ -2386,7 +2460,7 @@ export class AlphaProvider
 			}
 			registerRestoredTask(task)
 			if (focusThisRestore()) {
-				this.currentView = { type: "task", taskId: task.taskId }
+				this.setCurrentView({ type: "task", taskId: task.taskId })
 				this.newTaskDraftMode = defaultModeSlug
 				task.emit(AlphaCodeEventName.TaskFocused)
 				if (!ownsRestoredTask()) return this.getLiveTask(task.taskId) ?? task
@@ -3652,11 +3726,26 @@ export class AlphaProvider
 		try {
 			await this.taskHistoryStoreReady
 			if (!isCurrent()) return false
-			if (await this.focusTask(id, generation)) return isCurrent()
+			if (await this.focusTask(id, generation)) {
+				if (!isCurrent()) return false
+				// A renderer that launches later gets this transcript in its initial state.
+				if (
+					this.webviewAcceptsTaskMessages &&
+					this.publishedTaskTranscriptRevisions.get(id) !== this.taskSessions.getTranscriptRevision(id)
+				) {
+					this.scheduleVisibleTranscript(id, generation)
+				}
+				return true
+			}
 			if (!isCurrent()) return false
-			const { historyItem } = await this.getTaskWithId(id, { includeApiConversationHistory: false })
+			const entry = await this.taskHistoryStore.readExistingTask(id, () => {
+				if (this.context.globalState.get<boolean>("taskHistoryMigratedToFiles")) return undefined
+				const legacy = this.context.globalState.get<HistoryItem[]>("taskHistory")
+				return Array.isArray(legacy) ? legacy.find((item) => item?.id === id) : undefined
+			})
 			if (!isCurrent()) return false
-			await this.createTaskWithHistoryItem(historyItem, {
+			if (!entry || this.taskSessions.isHistoryDeleting(id)) throw new Error("Task not found")
+			await this.createTaskWithHistoryItem(entry.historyItem, {
 				requireExplicitResume: true,
 				preserveExisting: true,
 				navigationGeneration: generation,
@@ -3669,47 +3758,52 @@ export class AlphaProvider
 		}
 	}
 
-	async showTaskWithId(id: string, cachedTranscriptRevision?: number) {
+	async showTaskWithId(
+		id: string,
+		cachedTranscriptRevision?: number,
+		request?: { requestId: string; isCurrentWebview?: () => boolean },
+	): Promise<boolean> {
 		const alreadySelected = id === this.getCurrentTask()?.taskId
 		const generation = ++this.taskNavigationGeneration
-		const stillCurrent = () => generation === this.taskNavigationGeneration
-		const reportSuperseded = async () => {
-			// Results have task identity but no request identity. An obsolete open
-			// cannot report failure over a newer open of the same selected task.
-			if (!this.isTaskSelected(id)) await this.postTaskOpenResult(id, false)
+		this.pendingHistoryOpen = { id, generation }
+		const isCurrentWebview = request?.isCurrentWebview ?? (() => true)
+		const stillCurrent = () => !this._disposed && generation === this.taskNavigationGeneration && isCurrentWebview()
+		let task: Task | undefined
+		const ownsOpen = () => stillCurrent() && (!task?.historyHydrationReady || this.getCurrentTask() === task)
+		const postResult = async (success: boolean) => {
+			if (isCurrentWebview()) await this.postTaskOpenResult(id, success, request?.requestId)
+		}
+		const reportSuperseded = async (): Promise<false> => {
+			// Legacy receipts share a task key. Only correlated receipts can always settle their own controls.
+			const reopeningSameTask =
+				this.pendingHistoryOpen?.id === id && this.pendingHistoryOpen.generation !== generation
+			if (request || (!reopeningSameTask && !this.isTaskSelected(id))) await postResult(false)
+			return false
 		}
 		let publishTranscript = false
 		try {
 			// Selection is installed before its state publication can finish. A
 			// repeated open must take over publication, even when already selected.
-			const focused = await this.focusTask(id, generation)
-			if (!stillCurrent()) {
-				await reportSuperseded()
-				return
-			}
+			const focused = await this.focusTask(id, generation, {
+				showRecentPreview: !alreadySelected,
+				cachedTranscriptRevision,
+			})
+			if (!stillCurrent()) return reportSuperseded()
 			if (!focused) {
 				// The catalog can render before recovery repairs this task's metadata.
 				await this.taskHistoryStoreReady
-				if (!stillCurrent()) {
-					await reportSuperseded()
-					return
-				}
+				if (!stillCurrent()) return reportSuperseded()
 				const { historyItem } = await this.getTaskWithId(id, { includeApiConversationHistory: false })
-				if (!stillCurrent()) {
-					await reportSuperseded()
-					return
-				}
-				await this.createTaskWithHistoryItem(historyItem, {
+				if (!stillCurrent()) return reportSuperseded()
+				task = await this.createTaskWithHistoryItem(historyItem, {
 					preserveExisting: true,
 					deferTranscript: true,
 					navigationGeneration: generation,
+					isRestoreCurrent: stillCurrent,
 				})
-				if (!stillCurrent()) {
-					await reportSuperseded()
-					return
-				}
 				publishTranscript = true
 			} else {
+				task = this.getCurrentTask()
 				const transcriptRevision = this.taskSessions.getTranscriptRevision(id)
 				publishTranscript =
 					alreadySelected ||
@@ -3718,25 +3812,32 @@ export class AlphaProvider
 					this.publishedTaskTranscriptRevisions.get(id) !== transcriptRevision
 			}
 
-			if (!stillCurrent()) {
-				await reportSuperseded()
-				return
-			}
+			if (!stillCurrent()) return reportSuperseded()
 			await this.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
-			if (!stillCurrent()) {
-				await reportSuperseded()
-				return
-			}
-			await this.postTaskOpenResult(id, true)
-			if (publishTranscript && stillCurrent()) this.scheduleVisibleTranscript(id, generation)
+			if (!ownsOpen()) return reportSuperseded()
+			// The shell and UI transcript can paint while the runtime prepares the resume boundary.
+			if (task?.historyHydrationReady) await task.historyHydrationReady
+			if (!ownsOpen()) return reportSuperseded()
+			await postResult(true)
+			if (!ownsOpen()) return false
+			if (publishTranscript) this.scheduleVisibleTranscript(id, generation)
+			return true
 		} catch (error) {
-			if (stillCurrent()) await this.postTaskOpenResult(id, false)
+			if (!ownsOpen()) return reportSuperseded()
+			await postResult(false)
 			throw error
+		} finally {
+			if (this.pendingHistoryOpen?.generation === generation) this.pendingHistoryOpen = undefined
 		}
 	}
 
-	private async postTaskOpenResult(taskId: string, success: boolean): Promise<void> {
-		await this.postMessageToWebview({ type: "taskOpenResult", taskId, success })
+	private async postTaskOpenResult(taskId: string, success: boolean, requestId?: string): Promise<void> {
+		await this.postMessageToWebview({
+			type: "taskOpenResult",
+			taskId,
+			success,
+			...(requestId === undefined ? {} : { requestId }),
+		})
 	}
 
 	async exportTaskWithId(id: string) {
@@ -4057,6 +4158,7 @@ export class AlphaProvider
 		const navigationGeneration = this.taskNavigationGeneration
 		const currentView = this.currentView
 		const webview = this.view
+		const deliveryEpoch = this.transcriptDeliveryEpoch
 		const deferTaskHistory =
 			options.deferTaskHistory === true &&
 			!this.taskHistoryStoreInitialized &&
@@ -4070,7 +4172,17 @@ export class AlphaProvider
 		const state = await this.getStateToPostToWebview(deferTaskHistory ? { includeTaskHistory: false } : {})
 		Object.assign(state, { alphaMessagesSeq, taskStateSeq, messageQueueSeq, currentTaskTodosSeq })
 		const selectionIsCurrent =
-			navigationGeneration === this.taskNavigationGeneration && currentView === this.currentView
+			navigationGeneration === this.taskNavigationGeneration &&
+			currentView === this.currentView &&
+			deliveryEpoch === this.transcriptDeliveryEpoch
+		if (
+			visibleTaskId &&
+			visibleTaskId === state.currentTaskId &&
+			transcriptRevision !== undefined &&
+			transcriptRevision === this.taskSessions.getTranscriptRevision(visibleTaskId)
+		) {
+			state.alphaMessagesRevision = transcriptRevision
+		}
 		// A cold draft can hydrate its composer without publishing unrecovered history.
 		// Omit the field rather than clearing history cached by an existing renderer.
 		let publishedState: Partial<ExtensionState> = state
@@ -4078,9 +4190,7 @@ export class AlphaProvider
 			const { taskHistory: _history, ...rest } = state
 			publishedState = rest
 		}
-		const publications = selectionIsCurrent
-			? [this.postMessageToWebview({ type: "state", state: publishedState })]
-			: []
+		const publications = selectionIsCurrent ? [this.postTranscriptStateToWebview(publishedState)] : []
 		// Save, import, and reset all refresh here. Propagate only the global submission
 		// preference so another composer cannot retain steering after it is disabled.
 		// Dispatch every view before awaiting transport; a late send cannot defer peers.
@@ -4094,7 +4204,6 @@ export class AlphaProvider
 			)
 		}
 		await Promise.all(publications)
-		if (selectionIsCurrent) this.recordPublishedTaskTranscript(visibleTaskId, transcriptRevision)
 		await this.restoreSupersededManagedAgentTree(
 			state.managedAgentTree,
 			taskStateSeq,
@@ -4130,6 +4239,7 @@ export class AlphaProvider
 		alphaMessage: AlphaMessage,
 	): Promise<void> {
 		this.taskSessions.markActivity(taskId)
+		const previousTranscriptRevision = this.taskSessions.getTranscriptRevision(taskId)
 		this.taskSessions.markTranscriptChanged(taskId)
 		const liveTask = this.taskSessions.getMetadataForTask(taskId)
 		const publications: Promise<void>[] = []
@@ -4142,7 +4252,14 @@ export class AlphaProvider
 			if (provider._disposed) continue
 			// VS Code queues posts until the webview starts. Its launch snapshot supplies the transcript.
 			if (isAssistantPreview && !provider.webviewAcceptsTaskMessages) continue
-			const message = { type, taskId, alphaMessage, alphaMessagesSeq: ++provider.alphaMessagesSeq, liveTask }
+			const message = {
+				type,
+				taskId,
+				alphaMessage,
+				alphaMessagesSeq: ++provider.alphaMessagesSeq,
+				previousTranscriptRevision,
+				liveTask,
+			}
 			const publication = isAssistantPreview
 				? provider.postAssistantPreview(message)
 				: provider.postLocalTaskMessage(message)
@@ -4171,13 +4288,24 @@ export class AlphaProvider
 	}
 
 	private async postLocalTaskMessage(message: TaskMessagePost): Promise<void> {
-		const view = this.view
+		const deliveryEpoch = this.transcriptDeliveryEpoch
+		const navigationGeneration = this.taskNavigationGeneration
+		const { taskId, previousTranscriptRevision } = message
+		const canExtend =
+			this.isTaskSelected(taskId) &&
+			previousTranscriptRevision !== undefined &&
+			this.publishedTaskTranscriptRevisions.get(taskId) === previousTranscriptRevision
 		await this.postMessageToWebview(message)
 		const pending = this.assistantPreviewDelivery?.pending
 		// A later row can arrive before a buffered partial. Its revision cannot certify the whole transcript yet.
-		if (this._disposed || this.view !== view || pending === "resync" || pending?.taskId === message.taskId) return
-		if (this.isTaskSelected(message.taskId) && this.publishedTaskTranscriptRevisions.has(message.taskId)) {
-			this.recordPublishedTaskTranscript(message.taskId, message.liveTask?.transcriptRevision)
+		if (
+			canExtend &&
+			deliveryEpoch === this.transcriptDeliveryEpoch &&
+			navigationGeneration === this.taskNavigationGeneration &&
+			pending !== "resync" &&
+			pending?.taskId !== taskId
+		) {
+			this.recordPublishedTaskTranscript(taskId, message.liveTask?.transcriptRevision)
 		}
 	}
 
@@ -4190,14 +4318,20 @@ export class AlphaProvider
 				pending !== "resync" &&
 				pending.taskId === message.taskId &&
 				pending.alphaMessage.ts === message.alphaMessage.ts
+			const coalesced =
+				sameRow &&
+				pending.previousTranscriptRevision !== undefined &&
+				pending.liveTask?.transcriptRevision === message.previousTranscriptRevision
+					? { ...message, previousTranscriptRevision: pending.previousTranscriptRevision }
+					: message
 			if (message.type === "messageUpdated" && message.alphaMessage.partial) {
 				// Updates are cumulative. If multiple rows fell behind, one transcript snapshot covers them all.
-				active.pending = !pending || sameRow ? message : "resync"
+				active.pending = !pending || sameRow ? coalesced : "resync"
 				return
 			}
 			// Submit creates and final rows immediately, even when a partial post is still waiting on VS Code.
 			if (sameRow) active.pending = undefined
-			return this.postLocalTaskMessage(message)
+			return this.postLocalTaskMessage(coalesced)
 		}
 
 		const delivery: AssistantPreviewDelivery = {}
@@ -4246,27 +4380,26 @@ export class AlphaProvider
 		options: { includeTranscript?: boolean } = {},
 	): Promise<void> {
 		const publications: Promise<void>[] = []
+		const task = options.includeTranscript ? this.getLiveTask(taskId) : undefined
+		const transcriptRevision = task && this.taskSessions.markTranscriptChanged(taskId)
 		// Reserve and dispatch each registered view before awaiting any transport.
 		// An older broadcast must never receive a newer sequence on a later view.
 		for (const provider of this.getHostProviders()) {
 			if (provider._disposed || !provider.isTaskSelected(taskId)) continue
 			const messageQueueSeq = ++provider.messageQueueSeq
-			const task = options.includeTranscript ? this.getLiveTask(taskId) : undefined
 			publications.push(
-				provider.postMessageToWebview({
-					type: "state",
-					state: {
-						currentTaskId: taskId,
-						messageQueue,
-						messageQueueSeq,
-						...(task
-							? {
-									alphaMessages: task.alphaMessages,
-									alphaMessagesSeq: ++provider.alphaMessagesSeq,
-									taskStateSeq: provider.taskStateSeq,
-								}
-							: {}),
-					},
+				provider.postTranscriptStateToWebview({
+					currentTaskId: taskId,
+					messageQueue,
+					messageQueueSeq,
+					...(task
+						? {
+								alphaMessages: task.alphaMessages,
+								alphaMessagesRevision: transcriptRevision,
+								alphaMessagesSeq: ++provider.alphaMessagesSeq,
+								taskStateSeq: provider.taskStateSeq,
+							}
+						: {}),
 				}),
 			)
 		}
@@ -4756,6 +4889,7 @@ export class AlphaProvider
 	): Promise<void> {
 		const navigationGeneration = this.taskNavigationGeneration
 		const currentView = this.currentView
+		const deliveryEpoch = this.transcriptDeliveryEpoch
 		const activeTaskId = this.getActiveTaskId()
 		const currentTaskId = currentView.type === "task" ? currentView.taskId : undefined
 		const transcriptRevision =
@@ -4782,7 +4916,13 @@ export class AlphaProvider
 		const taskReasoning = await this.getReasoningProjection(currentTask)
 		// Async projections belong to the selection that requested them. A newer
 		// navigation owns every task-scoped field, including mode and model config.
-		if (navigationGeneration !== this.taskNavigationGeneration || currentView !== this.currentView) return
+		if (
+			navigationGeneration !== this.taskNavigationGeneration ||
+			currentView !== this.currentView ||
+			deliveryEpoch !== this.transcriptDeliveryEpoch
+		) {
+			return
+		}
 
 		const state: Partial<ExtensionState> = {
 			taskReasoning,
@@ -4799,6 +4939,11 @@ export class AlphaProvider
 			liveTasksById: this.getLiveTaskMetadata(),
 			agentLifecycleDegraded: this.getAgentLifecycleDegraded(),
 			alphaMessages: options.includeTranscript === false ? [] : (currentTask?.alphaMessages ?? []),
+			...(transcriptRevision !== undefined &&
+			currentTask &&
+			transcriptRevision === this.taskSessions.getTranscriptRevision(currentTask.taskId)
+				? { alphaMessagesRevision: transcriptRevision }
+				: {}),
 			messageQueue:
 				currentTask?.messageQueueService?.visibleMessages ?? currentTask?.messageQueueService?.messages,
 			alphaMessagesSeq,
@@ -4811,8 +4956,86 @@ export class AlphaProvider
 			state.managedAgentTree = undefined
 		}
 
-		await this.postMessageToWebview({ type: "state", state })
-		this.recordPublishedTaskTranscript(currentTaskId, transcriptRevision)
+		await this.postTranscriptStateToWebview(state)
+	}
+
+	private async postOpeningReadPreview(
+		task: Task,
+		historyItem: HistoryItem,
+		isCurrent: () => boolean,
+		publishOnHydration: boolean,
+	): Promise<void> {
+		const hydration = task.historyHydrationReady
+		if (!hydration || task.taskKind !== "primary" || historyItem.status !== "completed") return
+		const previous = this.openingReadPreview
+		const opening = {
+			task: new WeakRef(task),
+			visible: previous?.task.deref() === task && previous.visible,
+			failed: false,
+		}
+		this.openingReadPreview = opening
+		const generation = this.taskNavigationGeneration
+		const deliveryEpoch = this.transcriptDeliveryEpoch
+		const ownsPreview = () =>
+			isCurrent() &&
+			deliveryEpoch === this.transcriptDeliveryEpoch &&
+			this.isTaskSelected(task.taskId) &&
+			this.getLiveTask(task.taskId) === task &&
+			!this.taskSessions.isHistoryDeleting(task.taskId)
+		const stillOpening = () => ownsPreview() && !task.abort && !task.isInitialized && !task.alphaMessages.length
+		let settled = false
+		const ready = hydration.then(
+			() => {
+				settled = true
+				if (this.openingReadPreview !== opening) return
+				this.openingReadPreview = undefined
+				if (publishOnHydration && ownsPreview() && this.webviewAcceptsTaskMessages) {
+					this.scheduleVisibleTranscript(task.taskId, generation)
+				}
+			},
+			async () => {
+				settled = true
+				opening.failed = true
+				if (this.openingReadPreview === opening && ownsPreview() && opening.visible) {
+					opening.visible = false
+					await this.sendTaskReadPreview(historyItem, [], false)
+				}
+			},
+		)
+		if (!this.webviewAcceptsTaskMessages || !this.view?.webview || opening.visible || !stillOpening()) return ready
+		const location = { taskId: task.taskId, globalStoragePath: this.context.globalStorageUri.fsPath }
+		const read = async () => {
+			const cached = this.taskSessions.getRecentStoredReadPreview(task.taskId)
+			if (cached && (await getTaskReadPreviewFileIdentity(location)) === cached.fileIdentity) return cached.rows
+			if (!settled && stillOpening()) return readTaskReadPreview(location)
+			return undefined
+		}
+		const alphaMessages = await Promise.race([read(), ready.then(() => undefined)])
+		if (!alphaMessages || opening.visible || settled || !stillOpening()) return
+		// The view can read these rows while the canonical Task loads. Only a full
+		// transcript publication can certify a revision for the next navigation.
+		opening.visible = true
+		await this.sendTaskReadPreview(historyItem, alphaMessages, true)
+	}
+
+	private async sendTaskReadPreview(
+		historyItem: HistoryItem,
+		alphaMessages: AlphaMessage[],
+		preview: boolean,
+	): Promise<void> {
+		await this.postMessageToWebview({
+			type: "state",
+			state: {
+				currentView: this.currentView,
+				currentTaskId: historyItem.id,
+				activeTaskId: historyItem.id,
+				currentTaskItem: historyItem,
+				alphaMessages,
+				alphaMessagesPreview: preview,
+				alphaMessagesSeq: ++this.alphaMessagesSeq,
+				taskStateSeq: ++this.taskStateSeq,
+			},
+		})
 	}
 
 	/** Deliver the visible transcript after the lightweight task switch has been posted. */
@@ -4842,17 +5065,53 @@ export class AlphaProvider
 		const alphaMessages = task.alphaMessages
 		const alphaMessagesSeq = ++this.alphaMessagesSeq
 		if (!this.canPublishTranscript(taskId, taskStateSeq, navigationGeneration)) return
-		await this.postMessageToWebview({
-			type: "state",
-			state: {
-				currentTaskId: taskId,
-				currentView: { type: "task", taskId },
-				taskStateSeq,
-				alphaMessages,
-				alphaMessagesSeq,
-			},
+		await this.postTranscriptStateToWebview({
+			currentTaskId: taskId,
+			currentView: { type: "task", taskId },
+			taskStateSeq,
+			alphaMessages,
+			alphaMessagesRevision: transcriptRevision,
+			alphaMessagesSeq,
 		})
-		this.recordPublishedTaskTranscript(taskId, transcriptRevision)
+	}
+
+	private async postTranscriptStateToWebview(
+		state: Partial<ExtensionState>,
+		post?: (message: ExtensionMessage) => Promise<void>,
+	): Promise<void> {
+		const deliveryEpoch = this.transcriptDeliveryEpoch
+		const navigationGeneration = this.taskNavigationGeneration
+		const opening = this.openingReadPreview
+		const restoring = opening?.task.deref()
+		if (
+			opening &&
+			restoring &&
+			restoring.taskId === state.currentTaskId &&
+			state.alphaMessages &&
+			this.getLiveTask(restoring.taskId) === restoring
+		) {
+			// A full UI file can arrive before provider history, tool repair, and file
+			// observations are ready. Keep it read-only across background refreshes.
+			const { alphaMessages, alphaMessagesRevision: _revision, ...metadata } = state
+			const rows = !opening.visible && !opening.failed ? buildTaskReadPreview(alphaMessages) : undefined
+			if (
+				rows &&
+				state.taskStateSeq !== undefined &&
+				state.alphaMessagesSeq !== undefined &&
+				this.isTaskSelected(restoring.taskId)
+			) {
+				opening.visible = true
+				state = { ...metadata, currentView: this.currentView, alphaMessages: rows, alphaMessagesPreview: true }
+			} else {
+				state = metadata
+			}
+		}
+		const message: ExtensionMessage = { type: "state", state }
+		if (post) await post(message)
+		else await this.postMessageToWebview(message)
+		if (deliveryEpoch === this.transcriptDeliveryEpoch && navigationGeneration === this.taskNavigationGeneration) {
+			this.recordPublishedTaskTranscript(state.currentTaskId, state.alphaMessagesRevision)
+		}
 	}
 
 	private recordPublishedTaskTranscript(taskId: string | undefined, revision: number | undefined): void {
@@ -4860,8 +5119,21 @@ export class AlphaProvider
 		this.publishedTaskTranscriptRevisions.set(taskId, revision)
 	}
 
-	public clearPublishedTaskTranscriptRevisions(): void {
+	public clearPublishedTaskTranscriptRevisions(isCurrentWebview?: () => boolean): void {
+		this.transcriptDeliveryEpoch = {}
 		this.publishedTaskTranscriptRevisions.clear()
+		const opening = this.openingReadPreview
+		if (!opening) return
+		opening.visible = false
+		const task = opening.task.deref()
+		if (!isCurrentWebview || !task || !this.isTaskSelected(task.taskId)) return
+		const history = this.taskHistoryStore.get(task.taskId)
+		if (history?.status !== "completed") return
+		const generation = this.taskNavigationGeneration
+		const current = () => !this._disposed && isCurrentWebview() && generation === this.taskNavigationGeneration
+		void this.postOpeningReadPreview(task, history, current, true).catch((error) => {
+			this.log(`[task-navigation] Could not display chat preview: ${String(error)}`)
+		})
 	}
 
 	private canPublishTranscript(taskId: string, taskStateSeq: number, navigationGeneration: number): boolean {
@@ -4961,15 +5233,32 @@ export class AlphaProvider
 	async postStateToWebviewWithoutTaskHistory(): Promise<void> {
 		const navigationGeneration = this.taskNavigationGeneration
 		const currentView = this.currentView
+		const deliveryEpoch = this.transcriptDeliveryEpoch
+		const taskId = currentView.type === "task" ? currentView.taskId : undefined
+		const transcriptRevision = taskId ? this.taskSessions.markTranscriptChanged(taskId) : undefined
 		const alphaMessagesSeq = ++this.alphaMessagesSeq
 		const taskStateSeq = ++this.taskStateSeq
 		const messageQueueSeq = ++this.messageQueueSeq
 		const currentTaskTodosSeq = ++this.currentTaskTodosSeq
 		const state = await this.getStateToPostToWebview({ includeTaskHistory: false })
-		if (navigationGeneration !== this.taskNavigationGeneration || currentView !== this.currentView) return
+		if (
+			navigationGeneration !== this.taskNavigationGeneration ||
+			currentView !== this.currentView ||
+			deliveryEpoch !== this.transcriptDeliveryEpoch
+		) {
+			return
+		}
 		Object.assign(state, { alphaMessagesSeq, taskStateSeq, messageQueueSeq, currentTaskTodosSeq })
+		if (
+			taskId &&
+			state.currentTaskId === taskId &&
+			transcriptRevision !== undefined &&
+			transcriptRevision === this.taskSessions.getTranscriptRevision(taskId)
+		) {
+			state.alphaMessagesRevision = transcriptRevision
+		}
 		const { taskHistory: _omit, ...rest } = state
-		await this.postMessageToWebview({ type: "state", state: rest })
+		await this.postTranscriptStateToWebview(rest)
 		await this.restoreSupersededManagedAgentTree(
 			state.managedAgentTree,
 			taskStateSeq,
@@ -8379,7 +8668,7 @@ export class AlphaProvider
 	public async focusTask(
 		taskId: string,
 		navigationGeneration?: number,
-		options: { underOwnership?: boolean } = {},
+		options: { underOwnership?: boolean; showRecentPreview?: boolean; cachedTranscriptRevision?: number } = {},
 	): Promise<boolean> {
 		if (this.taskSessions.isHistoryDeleting(taskId)) return false
 		const callerPublishesTranscript = navigationGeneration !== undefined
@@ -8398,6 +8687,12 @@ export class AlphaProvider
 			}
 		}
 		if (generation !== this.taskNavigationGeneration || this.taskSessions.isHistoryDeleting(taskId)) return false
+		const retiring = this.getLiveTask(taskId)
+		if (retiring?.isUnloadingCompletedRuntime) {
+			if (!options.underOwnership) await this.getTaskOwner(taskId)?.unloadIdlePrimary(retiring, () => true)
+			if (this.getLiveTask(taskId) === retiring) throw new Error("Completed chat cleanup has not finished")
+			return false
+		}
 		const previous = this.getActiveTask()
 		const task = this.taskSessions.focus(taskId)
 
@@ -8409,9 +8704,29 @@ export class AlphaProvider
 			previous.emit(AlphaCodeEventName.TaskUnfocused)
 		}
 
-		this.currentView = { type: "task", taskId: task.taskId }
+		this.setCurrentView({ type: "task", taskId: task.taskId })
 		this.newTaskDraftMode = defaultModeSlug
 		task.emit(AlphaCodeEventName.TaskFocused)
+		if (task.historyHydrationReady && !task.isInitialized && task.taskKind === "primary") {
+			const history = this.taskHistoryStore.get(taskId)
+			if (history?.status === "completed") {
+				const current = () => !this._disposed && generation === this.taskNavigationGeneration
+				void this.postOpeningReadPreview(task, history, current, !options.showRecentPreview).catch((error) => {
+					this.log(`[task-navigation] Could not display chat preview: ${String(error)}`)
+				})
+			}
+		}
+		if (
+			options.showRecentPreview &&
+			this.view?.webview &&
+			options.cachedTranscriptRevision !== this.taskSessions.getTranscriptRevision(taskId)
+		) {
+			const rows = this.taskSessions.getRecentLiveReadPreview(taskId)
+			const history = rows && this.taskHistoryStore.get(taskId)
+			if (history?.status === "completed" && rows && rows.length < task.alphaMessages.length) {
+				void this.sendTaskReadPreview(history, rows, true)
+			}
+		}
 		if (task.taskKind === "subagent" || previous?.taskKind === "subagent") {
 			for (const provider of this.getHostProviders()) provider.scheduleRetainedSubagentRuntimePrune()
 		}
@@ -8427,6 +8742,42 @@ export class AlphaProvider
 			this.log(`[focusTask] Background state refresh failed: ${String(error)}`)
 		})
 		return true
+	}
+
+	private setCurrentView(view: CurrentTaskView): void {
+		const previous = this.currentView
+		this.currentView = view
+		if (
+			this.openingReadPreview &&
+			(view.type !== "task" || this.openingReadPreview.task.deref()?.taskId !== view.taskId)
+		) {
+			this.openingReadPreview = undefined
+		}
+		if (this._disposed || this.renderContext !== "sidebar" || !this.context?.workspaceState) return
+		if (
+			this.sidebarSelectionInitialized &&
+			previous?.type === "task" &&
+			view.type === "task" &&
+			view.taskId === previous.taskId
+		) {
+			return
+		}
+		this.sidebarSelectionInitialized = true
+		this.pendingSidebarSelection = view
+		// Rapid switches retain only the latest selection behind the write already in flight.
+		this.sidebarSelectionWrite ??= Promise.resolve().then(async () => {
+			while (this.pendingSidebarSelection) {
+				const latest = this.pendingSidebarSelection
+				this.pendingSidebarSelection = undefined
+				const saved = latest.type === "task" ? { version: 1, currentView: latest } : undefined
+				try {
+					await this.context.workspaceState.update(AlphaProvider.sidebarSelectionKey, saved)
+				} catch (error) {
+					this.log(`Failed to save sidebar selection: ${String(error)}`)
+				}
+			}
+			this.sidebarSelectionWrite = undefined
+		})
 	}
 
 	public getNewTaskDraftMode(): Mode {
@@ -8445,7 +8796,7 @@ export class AlphaProvider
 		if (!stillCurrent()) return
 		const previous = this.getActiveTask()
 		this.taskSessions.clearFocus()
-		this.currentView = { type: "newTaskDraft" }
+		this.setCurrentView({ type: "newTaskDraft" })
 		this.resetNewTaskDraftMode()
 		previous?.emit(AlphaCodeEventName.TaskUnfocused)
 		if (!stillCurrent()) return
@@ -15911,6 +16262,78 @@ export class AlphaProvider
 		}
 		void pruning.then(clear, clear)
 		return pruning
+	}
+
+	private async unloadIdlePrimary(task: Task, stillIdle: () => boolean): Promise<void> {
+		const id = task.taskId
+		if (this._disposed || this.subagentResidencyEvictions.has(id)) return
+		const eligible = () => {
+			if (this._disposed || this.getLiveTask(id) !== task) return false
+			if (task.isUnloadingCompletedRuntime) return true
+			if (
+				!stillIdle() ||
+				this.taskHistoryStore.get(id)?.status !== "completed" ||
+				this.taskSessions.isLifecycleDegraded(id) ||
+				this.agentControlRootStatusWrites.has(id)
+			)
+				return false
+			if (
+				this.agentControlStore
+					.listDescendants(id, this.getAgentControlRootTaskId(task))
+					.some((child) => ["pending", "running", "cancelling"].includes(child.status))
+			)
+				return false
+			return !this.getHostProviders().some(
+				(provider) =>
+					provider.taskControlMessageQueues.has(id) ||
+					provider.taskLifecycleHistoryWrites?.has(id) ||
+					provider.independentTaskWaiters.has(id) ||
+					provider.legacyHandoffInputBuffers.has(id) ||
+					provider.hasPendingAgentResultNotifications(task) ||
+					[...provider.subagentDescriptors.values()].some((descriptor) => descriptor.parent === task) ||
+					provider.taskSessions
+						.getOwnedTasks()
+						.some((child) => child !== task && (child.parentTask === task || child.rootTask === task)),
+			)
+		}
+		const eviction = this.taskSessions
+			.runOwnershipOperation(id, async () => {
+				if (!eligible() || !(await task.unloadCompletedRuntime(eligible))) return
+				const peers = this.getHostProviders()
+				for (const provider of peers) {
+					const journal = provider.agentLifecycleJournals.get(id)
+					if (journal) await (await journal).close()
+				}
+				await this.releaseScopedSkillsManager(id)
+				this.taskSessions.unregister(id, task, { preserveReadPreview: true })
+				const location = { taskId: id, globalStoragePath: this.context.globalStorageUri.fsPath }
+				void this.taskSessions
+					.primeRecentStoredReadPreview(id, () => readStoredTaskReadPreview(location))
+					.catch((error) =>
+						this.log(`[task-navigation] Could not cache completed chat preview: ${String(error)}`),
+					)
+				this.taskSessions.clearLifecycleSnapshot(id)
+				this.taskSessions.clearLifecycleDegraded(id)
+				for (const detach of this.taskEventListeners.get(task) ?? []) detach()
+				this.taskEventListeners.delete(task)
+				this.taskStack = this.taskStack.filter((current) => current !== task)
+				for (const provider of peers) {
+					provider.agentLifecycleJournals.delete(id)
+					provider.agentLifecycleProjector.clear(id)
+					provider.agentLifecycleDegradedSignals.delete(id)
+					provider.publishedTaskTranscriptRevisions.delete(id)
+				}
+			})
+			.catch((error) => this.log(`Unable to unload completed task ${id}: ${String(error)}`))
+		this.subagentResidencyEvictions.set(id, eviction)
+		try {
+			await eviction
+			if (!this.getLiveTask(id)) await this.postTaskSessionStateToWebview()
+		} catch (error) {
+			this.log(`Unable to unload completed task ${id}: ${String(error)}`)
+		} finally {
+			if (this.subagentResidencyEvictions.get(id) === eviction) this.subagentResidencyEvictions.delete(id)
+		}
 	}
 
 	private async unloadRetainedSubagentRuntime(candidate: {

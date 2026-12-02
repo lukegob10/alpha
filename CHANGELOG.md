@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.48
+
+### Patch Changes
+
+- Show recent answers while saved chat history loads. Completed background chats release idle resources after a minute.
+- Restore the last sidebar chat after a window reload and keep your reading position when switching between chats.
+- Open long histories around the saved message and load earlier messages in pages as you scroll upward.
+
 ## 3.2.47
 
 ### Patch Changes

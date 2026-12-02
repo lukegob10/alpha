@@ -124,6 +124,11 @@ export function grantTaskSessionApproval(key: string, taskId: string, signal: Ab
 	return true
 }
 
+export function hasTaskSessionApprovalGrants(taskId: string): boolean {
+	for (const owner of grants.values()) if (owner === taskId) return true
+	return false
+}
+
 export function clearTaskSessionApprovalGrants(taskId: string): void {
 	for (const [key, grantTaskId] of grants) {
 		if (grantTaskId === taskId) grants.delete(key)

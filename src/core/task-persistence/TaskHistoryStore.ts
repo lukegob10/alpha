@@ -190,6 +190,28 @@ export class TaskHistoryStore {
 		return this.cache.get(taskId)
 	}
 
+	/** Opening a saved view may race a deletion or read metadata newer than the list cache. */
+	async readExistingTask(
+		taskId: string,
+		getLegacyItem?: () => HistoryItem | undefined,
+	): Promise<{ historyItem: HistoryItem; taskDirPath: string } | undefined> {
+		const taskDirPath = await resolveExistingTaskDirectoryPathReadOnly(this.globalStoragePath, taskId)
+		const current = await this.readValidatedTaskFile(path.join(taskDirPath, GlobalFileNames.historyItem), taskId)
+		if (current) return { historyItem: current.item, taskDirPath }
+		const legacy = getLegacyItem?.()
+		if (!isStoredHistoryItem(legacy) || legacy.id !== taskId) return undefined
+		try {
+			const stats = await fs.lstat(taskDirPath)
+			if (!stats.isDirectory() || stats.isSymbolicLink()) {
+				throw new Error("Task storage is not a regular directory")
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+			throw error
+		}
+		return { historyItem: legacy, taskDirPath }
+	}
+
 	/**
 	 * Get all history items, sorted by timestamp descending (newest first).
 	 */
@@ -304,7 +326,7 @@ export class TaskHistoryStore {
 			if (!guard()) return false
 			const taskDirectory = await resolveExistingTaskDirectoryPathReadOnly(this.globalStoragePath, taskId)
 			const filePath = path.join(taskDirectory, GlobalFileNames.historyItem)
-			if (!(await this.readHistoryForMutation(filePath, taskId))) {
+			if (!(await this.readValidatedTaskFile(filePath, taskId))) {
 				throw new Error("Task history disappeared during model route recovery")
 			}
 			const selection = (item: HistoryItem) => ({
@@ -321,7 +343,7 @@ export class TaskHistoryStore {
 				atomicReplace: true,
 				prepareData: async () => {
 					if (!guard()) throw new Error("Task model route recovery no longer owns the task")
-					const current = await this.readHistoryForMutation(filePath, taskId)
+					const current = await this.readValidatedTaskFile(filePath, taskId)
 					if (!current) throw new Error("Task history disappeared during model route recovery")
 					expectedContent = current.content
 					updated = current.item
@@ -363,13 +385,13 @@ export class TaskHistoryStore {
 			}
 			const filePath = path.join(taskDirectory, GlobalFileNames.historyItem)
 			// Do not create storage directories for an unknown task. Ownership is rechecked under the lease below.
-			if (!(await this.readHistoryForMutation(filePath, taskId))) throw new TaskRenameError("notFound")
+			if (!(await this.readValidatedTaskFile(filePath, taskId))) throw new TaskRenameError("notFound")
 			let renamed: HistoryItem | undefined
 			let expectedContent: string | undefined
 			await safeWriteJson(filePath, null, {
 				atomicReplace: true,
 				prepareData: async () => {
-					const current = await this.readHistoryForMutation(filePath, taskId)
+					const current = await this.readValidatedTaskFile(filePath, taskId)
 					if (!current) throw new TaskRenameError("notFound")
 					if (!this.isForWorkspace(current.item, workspace)) throw new TaskRenameError("wrongWorkspace")
 					expectedContent = current.content
@@ -406,14 +428,14 @@ export class TaskHistoryStore {
 				return undefined
 			}
 			const filePath = path.join(taskDirectory, GlobalFileNames.historyItem)
-			if (!(await this.readHistoryForMutation(filePath, taskId))) return undefined
+			if (!(await this.readValidatedTaskFile(filePath, taskId))) return undefined
 			let updated: HistoryItem | undefined
 			let expectedContent: string | undefined
 			let changed = false
 			await safeWriteJson(filePath, null, {
 				atomicReplace: true,
 				prepareData: async () => {
-					const current = await this.readHistoryForMutation(filePath, taskId)
+					const current = await this.readValidatedTaskFile(filePath, taskId)
 					if (!current) throw new Error("Task history disappeared during title generation")
 					expectedContent = current.content
 					updated = current.item
@@ -854,7 +876,7 @@ export class TaskHistoryStore {
 		await safeWriteJson(filePath, item, {
 			atomicReplace: true,
 			prepareData: async () => {
-				const current = await this.readHistoryForMutation(filePath, item.id)
+				const current = await this.readValidatedTaskFile(filePath, item.id)
 				expectedContent = current?.content
 				merged = mutate(current?.item)
 				return merged
@@ -865,7 +887,7 @@ export class TaskHistoryStore {
 		return merged
 	}
 
-	private async readHistoryForMutation(
+	private async readValidatedTaskFile(
 		filePath: string,
 		taskId: string,
 	): Promise<{ content: string; item: HistoryItem } | undefined> {

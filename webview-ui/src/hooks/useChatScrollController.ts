@@ -11,7 +11,9 @@
  * and reattaches when native scrolling reaches the real bottom.
  */
 
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+
+import { readChatReadingPosition, saveChatReadingPosition, type ChatReadingPosition } from "./chatReadingPosition"
 
 export const CHAT_BOTTOM_EPSILON_PX = 1
 export const CHAT_USER_RELEASE_DISTANCE_PX = 24
@@ -34,7 +36,7 @@ interface ScrollGeometry {
 }
 
 interface ReadingAnchor {
-	attribute: "data-chat-message-ts" | "data-activity-trace-id"
+	attribute: "data-chat-message-ts" | "data-chat-prompt-ts" | "data-activity-trace-id"
 	identity: string
 	viewportOffset: number
 }
@@ -45,14 +47,23 @@ interface PendingReadingAnchor {
 	anchors: ReadingAnchor[]
 }
 
+const readingRowSelector = (ts: number) => `[data-chat-message-ts="${ts}"], [data-chat-prompt-ts="${ts}"]`
+
 const captureReadingAnchors = (scroller: HTMLElement): ReadingAnchor[] => {
-	const viewportTop = scroller.getBoundingClientRect().top
-	let nearest: HTMLElement | undefined
-	for (const element of scroller.querySelectorAll<HTMLElement>("[data-chat-message-ts], [data-activity-trace-id]")) {
-		const bounds = element.getBoundingClientRect()
-		if (bounds.height <= 0) continue
-		nearest = element
-		if (bounds.bottom > viewportTop) break
+	const viewport = scroller.getBoundingClientRect()
+	const viewportTop = viewport.top
+	const atTop = document.elementFromPoint?.(viewport.left + viewport.width / 2, viewport.top + 1)
+	let nearest = atTop?.closest<HTMLElement>("[data-chat-message-ts], [data-chat-prompt-ts]") ?? undefined
+	if (!nearest || !scroller.contains(nearest)) {
+		nearest = undefined
+		for (const element of scroller.querySelectorAll<HTMLElement>(
+			"[data-chat-message-ts], [data-chat-prompt-ts], [data-activity-trace-id]",
+		)) {
+			const bounds = element.getBoundingClientRect()
+			if (bounds.height <= 0) continue
+			nearest = element
+			if (bounds.bottom > viewportTop) break
+		}
 	}
 	if (!nearest) return []
 
@@ -66,7 +77,9 @@ const captureReadingAnchors = (scroller: HTMLElement): ReadingAnchor[] => {
 	return elements.map((element) => {
 		const attribute = element.hasAttribute("data-chat-message-ts")
 			? "data-chat-message-ts"
-			: "data-activity-trace-id"
+			: element.hasAttribute("data-chat-prompt-ts")
+				? "data-chat-prompt-ts"
+				: "data-activity-trace-id"
 		return {
 			attribute,
 			identity: element.getAttribute(attribute)!,
@@ -90,12 +103,15 @@ const dimensionsChanged = (previous: ScrollGeometry, current: ScrollGeometry): b
 
 export interface UseChatScrollControllerOptions {
 	taskKey?: string
+	readingTaskId?: string
+	preview?: boolean
 	taskTs: number | undefined
 	itemCount: number
 }
 
 export interface UseChatScrollControllerReturn {
 	scrollMode: ChatScrollMode
+	readingMessageTs?: number
 	showScrollToBottom: boolean
 	handleScrollToBottomClick: () => void
 	releaseFollow: (reason: ChatScrollReleaseReason) => void
@@ -111,11 +127,24 @@ export interface UseChatScrollControllerReturn {
 
 export function useChatScrollController({
 	taskKey,
+	readingTaskId,
+	preview = false,
 	taskTs,
 	itemCount,
 }: UseChatScrollControllerOptions): UseChatScrollControllerReturn {
 	const hasTask = taskTs !== undefined
 	const taskIdentity = hasTask ? (taskKey ?? taskTs) : undefined
+	const previewReading = useRef<ChatReadingPosition | undefined>(undefined)
+	// Include the preview boundary: a user can scroll or return to the bottom while
+	// the full transcript is loading. Read their latest intent before the full commit.
+	const openingPosition = useMemo(() => {
+		if (!readingTaskId || !hasTask) return undefined
+		if (!preview && previewReading.current?.taskId === readingTaskId) return previewReading.current
+		const saved = readChatReadingPosition(readingTaskId)
+		// VS Code may return the same state object between the preview and full
+		// transcript commits. Each newly mounted row window must apply its anchor.
+		return saved ? { ...saved } : undefined
+	}, [readingTaskId, hasTask, preview])
 	const [scrollMode, setScrollMode] = useState<ChatScrollMode>(hasTask ? "FOLLOWING" : "BROWSING")
 	const scrollModeRef = useRef<ChatScrollMode>(hasTask ? "FOLLOWING" : "BROWSING")
 	const transcriptRef = useRef<{ taskIdentity: typeof taskIdentity; itemCount: number }>({
@@ -129,6 +158,30 @@ export function useChatScrollController({
 	const resizeObserverRef = useRef<ResizeObserver | null>(null)
 	const bottomPinFrameRef = useRef<number | null>(null)
 	const pendingReadingAnchorRef = useRef<PendingReadingAnchor | null>(null)
+	const readingOwnerRef = useRef<string | undefined>(undefined)
+	const openingPositionRef = useRef<ChatReadingPosition | undefined>(undefined)
+	const appliedPositionRef = useRef<ChatReadingPosition | undefined>(undefined)
+	const saveTimer = useRef<number | undefined>(undefined)
+	const capturePosition = useCallback((): ChatReadingPosition | undefined => {
+		const taskId = readingOwnerRef.current
+		const scroller = scrollerRef.current
+		if (!taskId || !scroller || scrollModeRef.current !== "BROWSING" || openingPositionRef.current) return
+		const row = captureReadingAnchors(scroller).find((anchor) => anchor.attribute !== "data-activity-trace-id")
+		if (!row) return
+		const messageTs = Number(row.identity)
+		if (Number.isFinite(messageTs)) return { taskId, messageTs, viewportOffset: row.viewportOffset }
+	}, [])
+	const flushReadingPosition = useCallback(() => {
+		window.clearTimeout(saveTimer.current)
+		saveTimer.current = undefined
+		const position = previewReading.current ?? capturePosition()
+		if (position && position.taskId === readingOwnerRef.current) saveChatReadingPosition(position.taskId, position)
+	}, [capturePosition])
+	const scheduleSave = useCallback(() => {
+		if (readingOwnerRef.current && saveTimer.current === undefined) {
+			saveTimer.current = window.setTimeout(flushReadingPosition, 200)
+		}
+	}, [flushReadingPosition])
 
 	const cancelBottomPin = useCallback(() => {
 		if (bottomPinFrameRef.current === null) {
@@ -160,6 +213,32 @@ export function useChatScrollController({
 			geometry.scrollTop = scroller.scrollTop
 		}
 		previousGeometryRef.current = geometry
+	}, [])
+	const restoreOpeningPosition = useCallback(() => {
+		const opening = openingPositionRef.current
+		const scroller = scrollerRef.current
+		if (!opening || !scroller || opening.taskId !== readingOwnerRef.current) return
+		const element = scroller.querySelector<HTMLElement>(readingRowSelector(opening.messageTs))
+		if (!element) return
+		let bounds = element.getBoundingClientRect()
+		let offset = opening.viewportOffset
+		if (bounds.height <= 0) {
+			// A details group can reopen collapsed. Show its disclosure in the same
+			// reading window instead of expanding old activity or losing the reader.
+			const hidden = element.querySelector<HTMLElement>("[hidden][id]")
+			if (!hidden) return
+			const control = Array.from(
+				scroller.querySelectorAll<HTMLElement>('[aria-expanded="false"][aria-controls]'),
+			).find((button) => button.getAttribute("aria-controls")?.split(" ").includes(hidden.id))
+			if (!control) return
+			bounds = control.getBoundingClientRect()
+			if (bounds.height <= 0) return
+			offset = 0
+		}
+		const delta = bounds.top - scroller.getBoundingClientRect().top - offset
+		if (Math.abs(delta) > GEOMETRY_EPSILON_PX) scroller.scrollTop = Math.max(0, scroller.scrollTop + delta)
+		previousGeometryRef.current = readGeometry(scroller)
+		appliedPositionRef.current = opening
 	}, [])
 
 	const scheduleBottomPin = useCallback(() => {
@@ -195,7 +274,10 @@ export function useChatScrollController({
 
 		// Resize delivery follows animation callbacks. Pin here so a resized final row
 		// cannot paint at the previous scroll position for a frame.
-		const observer = new ResizeObserver(pinToBottom)
+		const observer = new ResizeObserver(() => {
+			if (openingPositionRef.current) restoreOpeningPosition()
+			else pinToBottom()
+		})
 		if (scroller) {
 			observer.observe(scroller)
 		}
@@ -203,10 +285,11 @@ export function useChatScrollController({
 			observer.observe(content)
 		}
 		resizeObserverRef.current = observer
-	}, [pinToBottom])
+	}, [pinToBottom, restoreOpeningPosition])
 
 	const releaseFollow = useCallback(
 		(_reason: ChatScrollReleaseReason) => {
+			openingPositionRef.current = undefined
 			pendingReadingAnchorRef.current = null
 			cancelBottomPin()
 			transitionTo("BROWSING")
@@ -233,19 +316,25 @@ export function useChatScrollController({
 
 	const enterFollowMode = useCallback(() => {
 		pendingReadingAnchorRef.current = null
+		openingPositionRef.current = undefined
+		previewReading.current = undefined
+		if (readingOwnerRef.current) saveChatReadingPosition(readingOwnerRef.current)
 		transitionTo("FOLLOWING")
 		scheduleBottomPin()
 	}, [scheduleBottomPin, transitionTo])
 
 	const setScrollerRef = useCallback(
 		(element: HTMLElement | null) => {
-			if (scrollerRef.current !== element) pendingReadingAnchorRef.current = null
+			if (scrollerRef.current !== element) {
+				if (scrollerRef.current && saveTimer.current !== undefined) flushReadingPosition()
+				pendingReadingAnchorRef.current = null
+			}
 			scrollerRef.current = element
 			previousGeometryRef.current = element ? readGeometry(element) : null
 			reconnectResizeObserver()
 			scheduleBottomPin()
 		},
-		[reconnectResizeObserver, scheduleBottomPin],
+		[reconnectResizeObserver, scheduleBottomPin, flushReadingPosition],
 	)
 
 	const setContentRef = useCallback(
@@ -259,16 +348,29 @@ export function useChatScrollController({
 
 	useEffect(() => {
 		if (!resizeObserverRef.current) reconnectResizeObserver()
+		const flushPending = () => {
+			if (saveTimer.current !== undefined) flushReadingPosition()
+		}
+		window.addEventListener("pagehide", flushPending)
 		return () => {
+			window.removeEventListener("pagehide", flushPending)
+			flushPending()
 			pendingReadingAnchorRef.current = null
 			cancelBottomPin()
 			resizeObserverRef.current?.disconnect()
 			resizeObserverRef.current = null
 		}
-	}, [cancelBottomPin, reconnectResizeObserver])
+	}, [cancelBottomPin, reconnectResizeObserver, flushReadingPosition])
 
 	// A new task starts attached to its output. Appending to the same task never
 	// overrides an explicit browsing decision.
+	useLayoutEffect(() => {
+		if (previewReading.current) saveChatReadingPosition(previewReading.current.taskId, previewReading.current)
+		readingOwnerRef.current = hasTask ? readingTaskId : undefined
+		openingPositionRef.current = openingPosition
+		previewReading.current = undefined
+	}, [taskIdentity, readingTaskId, openingPosition, hasTask])
+
 	useLayoutEffect(() => {
 		const previous = transcriptRef.current
 		const taskChanged = previous.taskIdentity !== taskIdentity
@@ -277,7 +379,7 @@ export function useChatScrollController({
 			pendingReadingAnchorRef.current = null
 			pointerScrollingRef.current = false
 			previousGeometryRef.current = null
-			transitionTo(taskIdentity === undefined ? "BROWSING" : "FOLLOWING")
+			transitionTo(taskIdentity === undefined || openingPositionRef.current ? "BROWSING" : "FOLLOWING")
 		}
 		if (taskChanged || previous.itemCount === 0) {
 			cancelBottomPin()
@@ -286,6 +388,23 @@ export function useChatScrollController({
 			scheduleBottomPin()
 		}
 	}, [taskIdentity, itemCount, cancelBottomPin, pinToBottom, scheduleBottomPin, transitionTo])
+
+	useLayoutEffect(() => {
+		restoreOpeningPosition()
+		const scroller = scrollerRef.current
+		// A rewind can remove a saved row. Only fall back after authoritative rows mount;
+		// the preview can legitimately omit the saved position.
+		if (
+			!preview &&
+			openingPositionRef.current &&
+			scroller?.clientHeight &&
+			scroller.querySelector("[data-chat-message-ts]") &&
+			!scroller.querySelector(readingRowSelector(openingPositionRef.current.messageTs))
+		) {
+			enterFollowMode()
+			pinToBottom()
+		}
+	}, [openingPosition, itemCount, preview, restoreOpeningPosition, enterFollowMode, pinToBottom])
 
 	// History prepends may leave itemCount unchanged. Restore once after their commit,
 	// using a surviving row rather than total height, which can also include new output.
@@ -338,11 +457,21 @@ export function useChatScrollController({
 			const layoutChanged = dimensionsChanged(previous, current)
 
 			if (scrollModeRef.current === "BROWSING") {
+				if (current.scrollTop !== previous.scrollTop && !layoutChanged) openingPositionRef.current = undefined
 				// A nearby scrollIntoView position can still be a deliberate reading anchor.
 				// Reattach only at the real bottom, allowing fractional scrollTop rounding;
 				// a simultaneous row resize cannot veto reaching that boundary.
-				if (remaining <= CHAT_BOTTOM_EPSILON_PX) {
+				if (
+					remaining <= CHAT_BOTTOM_EPSILON_PX &&
+					!event.currentTarget.hasAttribute("data-chat-has-newer") &&
+					!openingPositionRef.current
+				) {
 					enterFollowMode()
+				} else {
+					// A preview can be replaced on the next event. Keep its small anchor
+					// available for that commit without writing VS Code state on every scroll.
+					if (preview) previewReading.current = capturePosition() ?? previewReading.current
+					scheduleSave()
 				}
 				return
 			}
@@ -353,6 +482,8 @@ export function useChatScrollController({
 				(pointerScrollingRef.current || remaining >= CHAT_USER_RELEASE_DISTANCE_PX)
 			) {
 				releaseFollow("user-scroll")
+				if (preview) previewReading.current = capturePosition()
+				scheduleSave()
 				return
 			}
 
@@ -360,12 +491,13 @@ export function useChatScrollController({
 				scheduleBottomPin()
 			}
 		},
-		[enterFollowMode, releaseFollow, scheduleBottomPin],
+		[enterFollowMode, releaseFollow, scheduleBottomPin, scheduleSave, preview, capturePosition],
 	)
 
 	const handleScrollerWheel = useCallback(
 		(event: React.WheelEvent<HTMLElement>) => {
 			pendingReadingAnchorRef.current = null
+			openingPositionRef.current = undefined
 			if (event.deltaY < 0 && scrollModeRef.current === "FOLLOWING") {
 				releaseFollow("user-scroll")
 			}
@@ -375,6 +507,7 @@ export function useChatScrollController({
 
 	const handleScrollerPointerDown = useCallback(() => {
 		pendingReadingAnchorRef.current = null
+		openingPositionRef.current = undefined
 		pointerScrollingRef.current = true
 	}, [])
 
@@ -395,6 +528,7 @@ export function useChatScrollController({
 
 	return {
 		scrollMode,
+		readingMessageTs: appliedPositionRef.current === openingPosition ? undefined : openingPosition?.messageTs,
 		showScrollToBottom: hasTask && itemCount > 0 && scrollMode === "BROWSING",
 		handleScrollToBottomClick,
 		releaseFollow,

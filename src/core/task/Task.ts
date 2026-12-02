@@ -437,7 +437,10 @@ import {
 	getFollowupAutoApprovalTimeoutMs,
 } from "../auto-approval"
 import { getInheritedSubagentToolNames } from "../agent/SubagentPermissions"
-import { clearTaskSessionApprovalGrants } from "../auto-approval/taskSessionApprovalGrants"
+import {
+	clearTaskSessionApprovalGrants,
+	hasTaskSessionApprovalGrants,
+} from "../auto-approval/taskSessionApprovalGrants"
 import { collectArtifactExecutionIds, MessageManager } from "../message-manager"
 import { validateAndFixToolResultIds } from "./validateToolResultIds"
 import { mergeConsecutiveApiMessages } from "./mergeConsecutiveApiMessages"
@@ -1124,11 +1127,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private abortTaskPromise?: Promise<void>
 	private taskCancellationReceipt?: TaskCancellationReceipt
 	private retryTaskCancellationFinalization?: () => TaskCancellationReceipt
-	private subagentRuntimeUnloadStarted = false
+	private runtimeUnloadStarted = false
 	private subagentRuntimeUnloadPromise?: Promise<void>
 	private ownedLifecyclePromise?: Promise<void>
 	private queuedInputWakePromise?: Promise<void>
 	/** Holds queued input until the rehydrated task has installed its next input boundary. */
+	private initialHistoryHydration?: Promise<void>
 	private initialHistoryResumePending = false
 	private resumeRequiresExplicitInput = false
 	private taskTerminationPromise?: Promise<void>
@@ -2307,17 +2311,40 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if (task || images) {
 				this.ownBackgroundLifecycle("start", this.startTask(task, images))
 			} else if (historyItem) {
-				this.initialHistoryResumePending = true
-				const lifecycle = this.resumeTaskFromHistory(undefined, undefined, undefined, {
-					requireExplicitResume,
-				}).finally(() => {
-					this.initialHistoryResumePending = false
-				})
-				this.ownBackgroundLifecycle("resume", lifecycle)
+				this.beginInitialHistoryResume(requireExplicitResume)
 			} else {
 				throw new Error("Either historyItem or task/images must be provided")
 			}
 		}
+	}
+
+	/** Initial recovery ends before a resume ask can wait for user input. */
+	public get historyHydrationReady(): Promise<void> | undefined {
+		return this.initialHistoryHydration
+	}
+
+	private beginInitialHistoryResume(requireExplicitResume = false): Promise<void> {
+		this.initialHistoryResumePending = true
+		let resolveHydration!: () => void
+		let rejectHydration!: (error: unknown) => void
+		const hydration = new Promise<void>((resolve, reject) => {
+			resolveHydration = resolve
+			rejectHydration = reject
+		})
+		const ready = this.waitForRequestControl(hydration, this.getTaskLifetimeCancellationSignal())
+		this.initialHistoryHydration = ready
+		void ready.catch(() => undefined)
+		const lifecycle = this.resumeTaskFromHistory(undefined, undefined, undefined, {
+			requireExplicitResume,
+			onHistoryHydrated: resolveHydration,
+		}).finally(() => {
+			this.initialHistoryResumePending = false
+		})
+		void lifecycle.then(
+			() => rejectHydration(new Error("Task history recovery ended before initialization")),
+			rejectHydration,
+		)
+		return this.ownBackgroundLifecycle("resume", lifecycle)
 	}
 
 	private ownBackgroundLifecycle(operation: "start" | "resume", lifecycle: Promise<void>): Promise<void> {
@@ -2856,21 +2883,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	static create(options: TaskOptions): [Task, Promise<void>] {
 		const instance = new Task({ ...options, startTask: false })
 		const { images, task, historyItem } = options
-		let promise: Promise<void>
-		let operation: "start" | "resume"
 
 		if (images || task) {
-			promise = instance.startTask(task, images)
-			operation = "start"
-		} else if (historyItem) {
-			promise = instance.resumeTaskFromHistory()
-			operation = "resume"
-		} else {
-			throw new Error("Either historyItem or task/images must be provided")
+			return [instance, instance.ownBackgroundLifecycle("start", instance.startTask(task, images))]
 		}
-
-		instance.ownBackgroundLifecycle(operation, promise)
-		return [instance, promise]
+		if (historyItem) return [instance, instance.beginInitialHistoryResume(options.requireExplicitResume)]
+		throw new Error("Either historyItem or task/images must be provided")
 	}
 
 	// API Messages
@@ -14944,6 +14962,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			queuedMessageIds?: string[]
 			inputOrigin?: "human" | "agent"
 			goalAdmission?: GoalInputAdmission
+			onHistoryHydrated?: () => void
 		} = {},
 	) {
 		const hasDirectFollowup = followupText !== undefined || Boolean(followupImages?.length)
@@ -15036,6 +15055,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				this.isInitialized = true
 				this.markCompleted()
 				this.didEmitTaskCompleted = true
+				options.onHistoryHydrated?.()
 				this.emit(AlphaCodeEventName.TaskIdle, this.taskId)
 				await this.publishResumedUiPreview()
 				return
@@ -15047,6 +15067,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const savedApiHistory = await savedApiHistoryPromise
 			if (this.abort || this.abandoned) return
 			this.apiConversationHistory = savedApiHistory
+			if (options.onHistoryHydrated && this.taskKind === "primary") {
+				await this.fileContextTracker.restoreColdFileContext()
+				if (this.abort || this.abandoned) return
+			}
 			await this.reconcileGoalUsageFromHistory()
 			await this.recoverIncompleteCanonicalToolCallsForResume()
 			const lifecycleSnapshot = this.getCanonicalLifecycleSnapshot()
@@ -15098,6 +15122,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 			if (this.taskKind === "subagent" && !hasDirectFollowup) {
 				this.isInitialized = true
+				options.onHistoryHydrated?.()
 				await this.finalizeTaskCompletion()
 				await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
 				return
@@ -15108,14 +15133,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				.reverse()
 				.find((m) => !(m.ask === "resume_task" || m.ask === "resume_completed_task")) // Could be multiple resume tasks.
 
-			this.isInitialized = true
-
 			let responseText: string | undefined
 			let responseImages: string[] | undefined
 			let responseQueuedMessageIds: string[] | undefined
 			let responseGoalAdmission: GoalInputAdmission | undefined
 			let openingMessageTs: number | undefined
 			if (hasDirectFollowup) {
+				this.isInitialized = true
 				responseText = followupText
 				responseImages = followupImages
 				responseQueuedMessageIds = options.queuedMessageIds
@@ -15142,6 +15166,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					if (this.abort || this.abandoned) return
 				}
 				const askType: AlphaAsk = completedHistory ? "resume_completed_task" : "resume_task"
+				this.isInitialized = true
+				options.onHistoryHydrated?.()
 				const { response, text, images, queuedMessageIds } = await this.ask(askType) // Calls `postStateToWebview`.
 				this.resumeRequiresExplicitInput = false
 				responseGoalAdmission = this.consumeGoalAskAdmission(text)
@@ -15444,8 +15470,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			commandCleanupFailed: false,
 			commandCleanupFailure: undefined,
 			disposalAttempted: false,
-			wasAlreadyCompleted: this.didComplete || this.subagentRuntimeUnloadStarted,
-			preserveCommandOutputArtifacts: this.subagentRuntimeUnloadStarted,
+			wasAlreadyCompleted: this.didComplete || this.runtimeUnloadStarted,
+			preserveCommandOutputArtifacts: this.runtimeUnloadStarted,
 		}
 	}
 
@@ -15910,7 +15936,23 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	/** No user input, tool effect, or uncommitted transaction may be lost to residency eviction. */
 	public canUnloadSubagentRuntime(): boolean {
-		if (this.pendingModelRequestObservers?.size || this.pendingHookCleanupFailures?.size) return false
+		return (
+			this.taskKind === "subagent" &&
+			["completed", "blocked", "failed", "cancelled", "timed_out", "interrupted"].includes(
+				this.initialStatus ?? "",
+			) &&
+			this.hasIdleRuntimeResources(false)
+		)
+	}
+
+	private hasIdleRuntimeResources(passiveResumeAsk: boolean): boolean {
+		if (
+			this.pendingModelRequestObservers?.size ||
+			this.pendingHookCleanupFailures?.size ||
+			this.asyncLifecycleHooks?.hasUnsettledResources()
+		) {
+			return false
+		}
 		const ownsEligibility = this.captureAgentStepOwnership()
 		if (!ownsEligibility()) return false
 		const hasUnsettledOutput = (process: AlphaTerminalProcess | undefined): boolean =>
@@ -15935,12 +15977,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			for (const process of outputProcesses) processes.add(process)
 		}
 		const eligible =
-			this.taskKind === "subagent" &&
-			["completed", "blocked", "failed", "cancelled", "timed_out", "interrupted"].includes(
-				this.initialStatus ?? "",
-			) &&
 			!this.isTurnActive() &&
-			!this.hasPendingAsk() &&
+			(!this.hasPendingAsk() || passiveResumeAsk) &&
 			!this.hasPendingToolApprovalRequest() &&
 			!this.hasPendingSteerMessage() &&
 			!this.hasActiveCommandExecutions() &&
@@ -15955,6 +15993,61 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			.capturePendingTaskOutput(this)
 			.some((output) => !output.isCleanupSafe())
 		return ownsEligibility() && !hasUnsafePendingOutput
+	}
+
+	public get isUnloadingCompletedRuntime(): boolean {
+		return this.taskKind === "primary" && this.runtimeUnloadStarted
+	}
+
+	public async unloadCompletedRuntime(stillIdle: () => boolean): Promise<boolean> {
+		const eligible = () => {
+			const passiveResume =
+				this.activeAsk?.type === "resume_completed_task" &&
+				this.activeAsk.published &&
+				this.askResponse === undefined
+			return (
+				this.taskKind === "primary" &&
+				!this.abort &&
+				!this.abandoned &&
+				((this.didComplete && !this.ownedLifecyclePromise) || passiveResume) &&
+				!this.isTaskLoopActive &&
+				!this.isAgentTurnEngineActive &&
+				!this.isStreaming &&
+				!this.isWaitingForFirstChunk &&
+				!this.queuedInputWakePromise &&
+				!this.backgroundUsageDrainAbortController &&
+				!this.pendingTurnSuspension &&
+				!this.externalMutationLease &&
+				!this.contextCondenseAbortController &&
+				!this.postTurnCompactionAbortController &&
+				!this.goalWakePromise &&
+				!this.goalAskAdmission &&
+				!hasTaskSessionApprovalGrants(this.taskId) &&
+				!this.hasPendingAgentMessages() &&
+				!this.hasPendingAsyncLifecycleHookContext() &&
+				this.hasIdleRuntimeResources(passiveResume === true) &&
+				stillIdle()
+			)
+		}
+		if (!this.isUnloadingCompletedRuntime) {
+			if (!eligible() || (await this.getGoal())?.status === "active") return false
+			await this.canonicalLifecycleQueue
+			await this.flushApiConversationHistoryPersistence()
+			await this.alphaMessagesSaveQueue
+			// No await between the last admission check and revoking the runtime. A cold-open
+			// resume prompt is passive: disposal wakes it without starting another model turn.
+			if (!eligible()) return false
+			this.runtimeUnloadStarted = true
+			this.abandoned = true
+			this.abort = true
+		}
+		try {
+			this.dispose({ preserveCommandOutputArtifacts: true })
+		} finally {
+			await this.fileContextDisposal
+			await this.waitForTermination()
+		}
+		return true
 	}
 
 	/** Release a durably stopped child without publishing cancellation or rewriting its saved status. */
@@ -15992,7 +16085,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const finallyEligible = this.canUnloadSubagentRuntime()
 			assertUnloadOwnership()
 			if (!finallyEligible) throw new Error("Managed-agent runtime changed before unloading")
-			this.subagentRuntimeUnloadStarted = true
+			this.runtimeUnloadStarted = true
 			this.abandoned = true
 			this.abort = true
 			disposalAttempted = true

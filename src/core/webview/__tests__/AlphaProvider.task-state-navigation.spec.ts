@@ -46,6 +46,7 @@ const createProvider = () => {
 	const post = vi.fn(async (_message: ExtensionMessage) => undefined)
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskSessions,
+		htmlDocumentAutoOpen: { handle: vi.fn(async () => undefined) },
 		taskNavigationGeneration: 0,
 		alphaMessagesSeq: 0,
 		taskStateSeq: 0,
@@ -83,6 +84,140 @@ const createProvider = () => {
 }
 
 describe("task state navigation ownership", () => {
+	it("settles superseded history opens with their request identity", async () => {
+		const { provider, taskSessions, post, select } = createProvider()
+		const other = createTask("other")
+		const saved = createTask("saved")
+		select(other)
+		taskSessions.register(saved, { focus: false })
+		const focusTask = provider.focusTask.bind(provider)
+		const firstStarted = barrier()
+		const releaseFirst = barrier()
+		const secondStarted = barrier()
+		const releaseSecond = barrier()
+		const focus = vi.spyOn(provider, "focusTask").mockImplementationOnce(async (...args) => {
+			firstStarted.resolve()
+			await releaseFirst.promise
+			return focusTask(...args)
+		})
+
+		const oldOpen = provider.showTaskWithId(saved.taskId, undefined, { requestId: "old-open" })
+		await firstStarted.promise
+		await provider.showTaskWithId(other.taskId)
+		focus.mockImplementationOnce(async (...args) => {
+			secondStarted.resolve()
+			await releaseSecond.promise
+			return focusTask(...args)
+		})
+		const reopen = provider.showTaskWithId(saved.taskId, undefined, { requestId: "new-open" })
+		await secondStarted.promise
+		try {
+			releaseFirst.resolve()
+			await expect(oldOpen).resolves.toBe(false)
+			expect(post).toHaveBeenCalledWith({
+				type: "taskOpenResult",
+				taskId: saved.taskId,
+				requestId: "old-open",
+				success: false,
+			})
+			expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ requestId: "new-open" }))
+		} finally {
+			releaseSecond.resolve()
+			await reopen
+		}
+		expect(post).toHaveBeenCalledWith({
+			type: "taskOpenResult",
+			taskId: saved.taskId,
+			requestId: "new-open",
+			success: true,
+		})
+	})
+
+	it("resends the complete transcript after an interrupted open received only a newer row", async () => {
+		const { provider, taskSessions, post, select } = createProvider()
+		const acknowledgement = barrier()
+		const release = barrier()
+		const first = createTask("first")
+		const next = createTask("next")
+		select(first)
+		taskSessions.register(next, { focus: false })
+		Object.assign(provider, { postStateToWebviewWithoutAlphaMessages: vi.fn(async () => undefined) })
+		await provider.postTaskStateToWebview()
+		const cachedRevision = taskSessions.getTranscriptRevision(first.taskId)
+		await provider.showTaskWithId(next.taskId)
+
+		const background: AlphaMessage = { ts: 2, type: "say", say: "text", text: "background row" }
+		first.alphaMessages = [...first.alphaMessages, background]
+		await provider.postTaskMessageToWebview("messageCreated", first.taskId, background)
+
+		let held = false
+		post.mockImplementation(async (message) => {
+			if (held || message.type !== "taskOpenResult" || message.taskId !== first.taskId || !message.success) return
+			held = true
+			acknowledgement.resolve()
+			await release.promise
+		})
+		const interrupted = provider.showTaskWithId(first.taskId, cachedRevision)
+		await acknowledgement.promise
+		try {
+			const foreground: AlphaMessage = { ts: 3, type: "say", say: "text", text: "foreground row" }
+			first.alphaMessages = [...first.alphaMessages, foreground]
+			await provider.postTaskMessageToWebview("messageCreated", first.taskId, foreground)
+			await provider.showTaskWithId(next.taskId)
+		} finally {
+			release.resolve()
+			await interrupted
+		}
+
+		post.mockClear()
+		const incompleteRevision = taskSessions.getTranscriptRevision(first.taskId)
+		await provider.showTaskWithId(first.taskId, incompleteRevision)
+		expect(post).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "state",
+				state: expect.objectContaining({
+					currentTaskId: first.taskId,
+					alphaMessages: first.alphaMessages,
+					alphaMessagesRevision: incompleteRevision,
+				}),
+			}),
+		)
+	})
+
+	it("discards a transcript publication that finishes after a webview relaunch", async () => {
+		const { provider, taskSessions, post, select } = createProvider()
+		const delivery = barrier()
+		const first = createTask("first")
+		const next = createTask("next")
+		select(first)
+		taskSessions.register(next, { focus: false })
+		Object.assign(provider, { postStateToWebviewWithoutAlphaMessages: vi.fn(async () => undefined) })
+		const entered = barrier()
+		post.mockImplementationOnce(async () => {
+			entered.resolve()
+			await delivery.promise
+		})
+		const publication = provider.postTaskStateToWebview()
+		await entered.promise
+		try {
+			provider.clearPublishedTaskTranscriptRevisions()
+		} finally {
+			delivery.resolve()
+			await publication
+		}
+
+		const obsoleteRevision = taskSessions.getTranscriptRevision(first.taskId)
+		await provider.showTaskWithId(next.taskId)
+		post.mockClear()
+		await provider.showTaskWithId(first.taskId, obsoleteRevision)
+		expect(post).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "state",
+				state: expect.objectContaining({ currentTaskId: first.taskId, alphaMessages: first.alphaMessages }),
+			}),
+		)
+	})
+
 	it("lets a repeated open of the selected task finish the superseded state publication", async () => {
 		const { provider, taskSessions, post, select } = createProvider()
 		const entered = barrier()

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
 	agentLifecycleSnapshotSchema,
@@ -52,7 +52,151 @@ const hostViews = () => {
 	}
 }
 
+describe("recent primary chat read previews", () => {
+	const addText = (primary: Task, text: string) =>
+		primary.alphaMessages.push({ ts: primary.alphaMessages.length + 1, type: "say", say: "text", text })
+
+	it("keeps the completed answer across idle eviction without retaining the runtime or promoting background work", async () => {
+		const { owner, borrower } = hostViews()
+		const first = task("first", "primary")
+		const second = task("second", "primary")
+		const third = task("third", "primary")
+		const unvisited = task("unvisited", "primary")
+		owner.register(first)
+		addText(first, "Original question")
+		borrower.register(second)
+		owner.clearFocus()
+		owner.register(unvisited, { focus: false })
+		addText(unvisited, "Unseen question")
+		addText(unvisited, "Unseen answer")
+		owner.markLifecycle(unvisited.taskId, TaskLifecycleState.Completed)
+		expect(owner.getRecentLiveReadPreview(unvisited.taskId)).toBeUndefined()
+		addText(first, "Final answer written while viewing second")
+		owner.markLifecycle(first.taskId, TaskLifecycleState.Completed)
+		expect(borrower.getRecentLiveReadPreview(first.taskId)?.at(-1)?.text).toBe(
+			"Final answer written while viewing second",
+		)
+		addText(first, "Last durable row")
+		owner.unregister(first.taskId, first, { preserveReadPreview: true })
+		await owner.primeRecentStoredReadPreview(first.taskId, async () => ({
+			rows: [...first.alphaMessages],
+			fileIdentity: "final",
+		}))
+		expect(borrower.getTask(first.taskId)).toBeUndefined()
+		expect(borrower.getRecentStoredReadPreview(first.taskId)?.rows.at(-1)?.text).toBe("Last durable row")
+		borrower.register(third)
+		expect(owner.getRecentStoredReadPreview(first.taskId)).toBeUndefined()
+		const read = vi.fn()
+		await owner.primeRecentStoredReadPreview(first.taskId, read)
+		expect(read).not.toHaveBeenCalled()
+		owner.disposeView()
+		borrower.disposeView()
+	})
+
+	it("forgets previews on replacement, deletion, and disposal of the last view", async () => {
+		const { owner, borrower } = hostViews()
+		const original = task("reused", "primary")
+		owner.register(original)
+		addText(original, "Prompt")
+		addText(original, "Obsolete answer")
+		owner.markLifecycle(original.taskId, TaskLifecycleState.Completed)
+		const replacement = task(original.taskId, "primary")
+		owner.replaceTask(original, replacement)
+		expect(borrower.getRecentLiveReadPreview(original.taskId)).toBeUndefined()
+		addText(replacement, "Updated prompt")
+		addText(replacement, "Updated answer")
+		owner.markLifecycle(replacement.taskId, TaskLifecycleState.Completed)
+		await borrower.runHistoryDeletion([replacement.taskId], async () => {
+			expect(owner.getRecentLiveReadPreview(replacement.taskId)).toBeUndefined()
+			owner.markLifecycle(replacement.taskId, TaskLifecycleState.Completed)
+			expect(owner.getRecentLiveReadPreview(replacement.taskId)).toBeUndefined()
+		})
+		owner.focus(replacement.taskId)
+		owner.markLifecycle(replacement.taskId, TaskLifecycleState.Completed)
+		owner.disposeView()
+		expect(borrower.getRecentLiveReadPreview(replacement.taskId)?.at(-1)?.text).toBe("Updated answer")
+		borrower.disposeView()
+		expect(owner.getRecentLiveReadPreview(replacement.taskId)).toBeUndefined()
+	})
+
+	it("discards a disk read if another view reopened the same identity during idle cleanup", async () => {
+		const { owner, borrower } = hostViews()
+		const primary = task("reopening", "primary")
+		owner.register(primary)
+		owner.unregister(primary.taskId, primary, { preserveReadPreview: true })
+		const release = deferred()
+		const prime = owner.primeRecentStoredReadPreview(primary.taskId, async () => {
+			await release.promise
+			return { rows: [], fileIdentity: "old snapshot" }
+		})
+		borrower.register(task(primary.taskId, "primary"))
+		release.resolve()
+		await prime
+		expect(borrower.getRecentStoredReadPreview(primary.taskId)).toBeUndefined()
+		owner.disposeView()
+		borrower.disposeView()
+	})
+})
+
 describe("terminal managed task residency", () => {
+	it("starts a fresh minute when the last view leaves a completed primary and invalidates stale timers", async () => {
+		vi.useFakeTimers()
+		const { owner, borrower } = hostViews()
+		const primary = task("cold-primary", "primary")
+		const unload = vi.fn(async (_task: Task, eligible: () => boolean) => {
+			expect(eligible()).toBe(true)
+			owner.unregister(primary.taskId, primary)
+		})
+		try {
+			owner.onIdleCompletedTask = unload
+			registerTerminal(owner, primary)
+			borrower.focus(primary.taskId)
+			await vi.advanceTimersByTimeAsync(65_000)
+			borrower.clearFocus()
+			await vi.advanceTimersByTimeAsync(59_999)
+			expect(unload).not.toHaveBeenCalled()
+			owner.focus(primary.taskId)
+			owner.clearFocus()
+			await vi.advanceTimersByTimeAsync(59_999)
+			expect(unload).not.toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(1)
+			expect(unload).toHaveBeenCalledTimes(1)
+			expect(owner.getTask(primary.taskId)).toBeUndefined()
+		} finally {
+			owner.disposeView()
+			borrower.disposeView()
+			vi.useRealTimers()
+		}
+	})
+
+	it("unpins a disconnected sidebar and cancels its old unload on reattachment", async () => {
+		vi.useFakeTimers()
+		const owner = new TaskSessionRegistry()
+		const primary = task("sidebar", "primary")
+		const pending = deferred()
+		let eligible: (() => boolean) | undefined
+		owner.onIdleCompletedTask = vi.fn(async (_task, stillIdle) => {
+			eligible = stillIdle
+			await pending.promise
+		})
+		try {
+			registerTerminal(owner, primary)
+			owner.focus(primary.taskId)
+			owner.setSelectionSubscribed(false)
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(eligible?.()).toBe(true)
+			owner.setSelectionSubscribed(true)
+			expect(eligible?.()).toBe(false)
+			expect(owner.getActiveTask()).toBe(primary)
+			pending.resolve()
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(owner.onIdleCompletedTask).toHaveBeenCalledTimes(1)
+		} finally {
+			pending.resolve()
+			owner.disposeView()
+			vi.useRealTimers()
+		}
+	})
 	it("enumerates only terminal managed tasks owned by this view", () => {
 		const { owner, borrower } = hostViews()
 		const first = task("first")

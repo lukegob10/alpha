@@ -2,6 +2,8 @@ import React from "react"
 import { act, render, renderHook } from "@/utils/test-utils"
 
 import { useChatScrollController, type UseChatScrollControllerOptions } from "../useChatScrollController"
+import { readChatReadingPosition, saveChatReadingPosition } from "../chatReadingPosition"
+import { vscode } from "@src/utils/vscode"
 
 let nextFrameId = 1
 let frameCallbacks = new Map<number, FrameRequestCallback>()
@@ -140,6 +142,91 @@ describe("useChatScrollController", () => {
 		rerender({ ...initialProps, itemCount: 4 })
 
 		expect(scroller.scrollTop).toBe(1_450)
+	})
+
+	it("saves a browsing anchor on departure and restores it after a remount and transcript hydration", () => {
+		const taskId = "reading-a"
+		const existingState = { alphaEditorChat: { version: 1 } }
+		vscode.setState(existingState)
+		const first = createHarness({ taskKey: taskId, readingTaskId: taskId })
+		flushFrame()
+		createReadingAnchor(first.scroller, "data-chat-message-ts", "321", { top: 430, height: 200 })
+		act(() => first.result.current.releaseFollow("user-scroll"))
+		first.scroller.scrollTop = 475
+		emitScroll(first.result, first.scroller)
+		act(() => first.result.current.setScrollerRef(null))
+		first.unmount()
+		expect(readChatReadingPosition(taskId)).toEqual({ taskId, messageTs: 321, viewportOffset: -45 })
+		expect(vscode.getState()).toMatchObject(existingState)
+
+		const next = createHarness({ taskKey: taskId, readingTaskId: taskId, preview: true })
+		expect(next.result.current.scrollMode).toBe("BROWSING")
+		expect(next.result.current.readingMessageTs).toBe(321)
+		setScrollGeometry(next.scroller, { scrollHeight: 1800, clientHeight: 400, scrollTop: 0 })
+		const rowGeometry = { top: 670, height: 200 }
+		createReadingAnchor(next.scroller, "data-chat-message-ts", "321", rowGeometry)
+		next.rerender({ ...next.initialProps, itemCount: 400, preview: false })
+		expect(next.scroller.scrollTop).toBe(715)
+		// A diagram above the restored row finishes laying out after the first paint.
+		rowGeometry.top += 320
+		act(() => resizeObserverCallback?.([], {} as ResizeObserver))
+		expect(next.scroller.scrollTop).toBe(1035)
+
+		act(() => next.result.current.handleScrollToBottomClick())
+		expect(readChatReadingPosition(taskId)).toBeUndefined()
+		next.rerender({ ...next.initialProps, taskKey: "reading-b", readingTaskId: "reading-b" })
+		expect(next.result.current.scrollMode).toBe("FOLLOWING")
+	})
+
+	it("bounds persisted positions and ignores malformed input", () => {
+		vscode.setState({ alphaChatReadingPositions: [null, {}, { taskId: "x", messageTs: "1" }] })
+		expect(readChatReadingPosition("x")).toBeUndefined()
+		for (let i = 0; i < 14; i++) {
+			saveChatReadingPosition(String(i), { taskId: String(i), messageTs: i + 100, viewportOffset: -i })
+		}
+		expect(readChatReadingPosition("3")).toBeUndefined()
+		expect(readChatReadingPosition("4")?.messageTs).toBe(104)
+		expect(readChatReadingPosition("13")?.viewportOffset).toBe(-13)
+	})
+
+	it("coalesces native scroll events into a single durable reading-position update", () => {
+		vi.useFakeTimers()
+		const taskId = "scroll-burst"
+		const { result, scroller, unmount } = createHarness({ taskKey: taskId, readingTaskId: taskId })
+		const spy = vi.spyOn(vscode, "setState")
+		try {
+			flushFrame()
+			createReadingAnchor(scroller, "data-chat-message-ts", "350", { top: 430, height: 200 })
+			act(() => result.current.releaseFollow("user-scroll"))
+			for (let i = 0; i < 25; i++) {
+				scroller.scrollTop = 470 + i
+				emitScroll(result, scroller)
+			}
+			expect(spy).not.toHaveBeenCalled()
+			act(() => vi.advanceTimersByTime(200))
+			expect(spy).toHaveBeenCalledTimes(1)
+			expect(readChatReadingPosition(taskId)?.viewportOffset).toBe(-64)
+		} finally {
+			unmount()
+			spy.mockRestore()
+			vi.useRealTimers()
+		}
+	})
+
+	it("returns to the latest output when the full restored transcript no longer contains the saved row", () => {
+		const taskId = "rewound"
+		saveChatReadingPosition(taskId, { taskId, messageTs: 99, viewportOffset: -35 })
+		const { result, scroller, rerender, initialProps } = createHarness({
+			taskKey: taskId,
+			readingTaskId: taskId,
+			preview: true,
+		})
+		createReadingAnchor(scroller, "data-chat-message-ts", "110", { top: 600, height: 100 })
+		rerender({ ...initialProps, preview: false })
+		flushFrame()
+		expect(result.current.scrollMode).toBe("FOLLOWING")
+		expect(scroller.scrollTop).toBe(600)
+		expect(readChatReadingPosition(taskId)).toBeUndefined()
 	})
 
 	it("cancels a pending bottom pin while the selected task has no transcript", () => {

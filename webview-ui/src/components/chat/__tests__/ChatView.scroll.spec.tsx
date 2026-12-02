@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { AlphaMessage } from "@alpha-code/types"
 
 import { ExtensionStateContextProvider } from "@src/context/ExtensionStateContext"
+import { vscode } from "@src/utils/vscode"
 
 import ChatView, { type ChatViewProps } from "../ChatView"
 
@@ -32,7 +33,7 @@ function nullDefaultModule() {
 	return { default: () => null }
 }
 
-vi.mock("@src/utils/vscode", () => ({ vscode: { postMessage: vi.fn() } }))
+vi.mock("@src/utils/vscode", () => ({ vscode: { postMessage: vi.fn(), getState: vi.fn(), setState: vi.fn() } }))
 vi.mock("use-sound", () => ({ default: vi.fn().mockImplementation(() => [vi.fn()]) }))
 vi.mock("@src/components/cloud/CloudUpsellDialog", () => ({ CloudUpsellDialog: () => null }))
 vi.mock("@src/hooks/useCloudUpsell", () => ({
@@ -339,6 +340,94 @@ describe("ChatView native scroll behavior", () => {
 		expect(document.querySelector("[data-testid='chat-load-older']")).toBeTruthy()
 	})
 
+	it.each([
+		{ messageTs: 2345, selector: '[data-chat-message-ts="2345"]' },
+		{ messageTs: 2000, selector: '[data-chat-prompt-ts="2000"]' },
+		{ messageTs: 2994, selector: '[data-chat-message-ts="2994"]' },
+	])(
+		"restores saved row $messageTs through the empty shell, recent preview and full transcript",
+		async ({ messageTs, selector }) => {
+			const id = "restore-position"
+			const bookmark = { taskId: id, messageTs, viewportOffset: -25 }
+			let state: unknown = { alphaChatReadingPositions: [bookmark] }
+			vi.mocked(vscode.getState).mockImplementation(() => state)
+			vi.mocked(vscode.setState).mockImplementation((next) => {
+				state = next
+				return next
+			})
+			try {
+				renderView()
+				await act(async () => postState([], id))
+				const scroller = getScrollable()
+				setScrollGeometry(scroller, { scrollHeight: 1_200, clientHeight: 400, scrollTop: 0 })
+				const rowBounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+					this: HTMLElement,
+				) {
+					return this.matches(selector)
+						? new DOMRect(0, 430 - scroller.scrollTop, 300, 60)
+						: new DOMRect(0, 0, 300, 40)
+				})
+				try {
+					// Match the host reproduction, including a saved row already in the 23-row
+					// preview and all 1,001 display groups in the authoritative transcript.
+					const rows: AlphaMessage[] = [
+						{ type: "say", say: "text", ts: 2000, text: "Opening prompt" },
+						...Array.from(
+							{ length: 1_000 },
+							(_, i): AlphaMessage => ({
+								type: "say",
+								say: i % 2 ? "text" : "user_feedback",
+								text: `Evidence ${i}`,
+								ts: 2001 + i,
+							}),
+						),
+						{ type: "say", say: "completion_result", ts: 3001, text: "Completed review" },
+						{ type: "ask", ask: "resume_completed_task", ts: 3002 },
+					]
+					const publish = (alphaMessages: AlphaMessage[], seq: number, isPreview = false) =>
+						act(async () =>
+							window.dispatchEvent(
+								new MessageEvent("message", {
+									data: {
+										type: "state",
+										state: {
+											currentTaskId: id,
+											currentView: { type: "task", taskId: id },
+											alphaMessages,
+											alphaMessagesSeq: seq,
+											taskStateSeq: seq,
+											...(isPreview ? { alphaMessagesPreview: true } : {}),
+										},
+									},
+								}),
+							),
+						)
+					await publish([rows[0], ...rows.slice(-24, -1)], 10, true)
+					expect(document.querySelector('[data-chat-message-ts="3001"]')).toBeInTheDocument()
+					expect(state).toMatchObject({ alphaChatReadingPositions: [bookmark] })
+					await publish(rows, 11)
+					expect(getScrollable()).toBe(scroller)
+					expect(scroller.querySelector("[data-count]")).toHaveAttribute("data-count", "1001")
+					expect(scroller.querySelectorAll("[data-chat-message-ts]")).toHaveLength(80)
+					expect(scroller.querySelector(selector)?.getBoundingClientRect().top).toBe(-25)
+					if (messageTs === 2994) {
+						expect(scroller.querySelector("[data-chat-message-index]")).toHaveAttribute(
+							"data-chat-message-index",
+							"921",
+						)
+					} else {
+						expect(scroller).toHaveAttribute("data-chat-has-newer")
+					}
+				} finally {
+					rowBounds.mockRestore()
+				}
+			} finally {
+				vi.mocked(vscode.getState).mockReset()
+				vi.mocked(vscode.setState).mockReset()
+			}
+		},
+	)
+
 	it("gives different saved chats their own scroller when their opening timestamps coincide", async () => {
 		const first = buildMessages(1000)
 		const second = [...first.slice(0, 1), { ...first[1], text: "A separate saved reply" }]
@@ -436,6 +525,35 @@ describe("ChatView native scroll behavior", () => {
 		expect(scroller).toHaveAttribute("data-chat-transcript-scroller", "true")
 		expect(content).toContainElement(document.querySelector("[data-testid='chat-message-0']"))
 		expect(document.querySelector("[data-testid='virtuoso-scroller']")).toBeNull()
+	})
+
+	it("loads one earlier page only on deliberate upward input at the history boundary", async () => {
+		const rows: AlphaMessage[] = Array.from({ length: 1001 }, (_, i) => ({
+			type: "say",
+			say: "text",
+			text: String(i),
+			ts: i + 1,
+		}))
+		await hydrate(rows)
+		const scroller = getScrollable()
+		const rendered = () => scroller.querySelectorAll("[data-chat-message-ts]").length
+		setScrollGeometry(scroller, { scrollHeight: 1200, clientHeight: 400, scrollTop: 0 })
+		fireEvent.scroll(scroller)
+		fireEvent.wheel(scroller, { deltaY: 50 })
+		fireEvent.wheel(scroller, { deltaY: -50, ctrlKey: true })
+		fireEvent.wheel(scroller, { deltaY: -5, deltaX: 100 })
+		const nested = scroller.querySelector<HTMLElement>("[data-chat-message-ts]")!
+		nested.scrollTop = 20
+		fireEvent.wheel(nested, { deltaY: -50 })
+		expect(rendered()).toBe(80)
+		fireEvent.wheel(scroller, { deltaY: -60 })
+		expect(rendered()).toBe(180)
+		scroller.scrollTop = 200
+		fireEvent.keyDown(scroller, { key: "PageUp" })
+		expect(rendered()).toBe(180)
+		scroller.scrollTop = 0
+		fireEvent.keyDown(scroller, { key: "ArrowUp" })
+		expect(rendered()).toBe(280)
 	})
 
 	it("keeps the input dock outside the bounded transcript scroller", async () => {

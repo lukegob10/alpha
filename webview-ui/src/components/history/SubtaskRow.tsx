@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils"
 import { useAppTranslation } from "@/i18n/TranslationContext"
 import type { SubtaskTreeNode } from "./types"
 import { countAllSubtasks } from "./types"
-import { useTaskOpeningFeedback } from "./useTaskOpeningFeedback"
+import { useTaskOpeningFeedback, type OpenHistoryTask } from "./useTaskOpeningFeedback"
 import { Checkbox, StandardTooltip } from "../ui"
 import TaskItemActionsMenu, { type TaskItemActionsMenuHandle } from "./TaskItemActionsMenu"
 
@@ -20,7 +20,7 @@ interface SubtaskRowProps {
 	selectedTaskIds?: ReadonlySet<string>
 	onToggleSelection?: (taskId: string, selected: boolean) => void
 	onDelete?: (taskId: string) => void
-	onOpenTask?: (taskId: string) => void
+	onOpenTask?: OpenHistoryTask
 	/** Optional className for styling */
 	className?: string
 }

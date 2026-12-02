@@ -23,15 +23,21 @@ interface NavigationHost {
 	getTaskWithId(taskId: string): Promise<{ uiMessagesFilePath: string }>
 	showTaskWithId(taskId: string): Promise<void>
 	startBlankTask(): Promise<void>
+	closeTask(taskId: string): Promise<void>
 }
 
 class NavigationProbeAI {
 	readonly id = "navigation-probe"
 	removeFromCache?: () => void
 	requests = 0
+	expectFollowup = false
 
 	async *createMessage() {
 		const request = this.requests++
+		if (request === 13 && this.expectFollowup) {
+			yield { type: "text" as const, text: "The follow-up after idle unloading is complete." }
+			return
+		}
 		if (request < 12) {
 			yield {
 				type: "tool_call" as const,
@@ -103,13 +109,16 @@ suite("Task navigation latency on a completed multi-step task", function () {
 			const messageCount = task.alphaMessages.length
 
 			const beganNewChat = performance.now()
-			await vscode.commands.executeCommand("alpha.plusButtonClicked")
+			await vscode.commands.executeCommand("alpha.plusButtonClicked", "sidebar")
 			const titlebarNewChatMs = performance.now() - beganNewChat
-			assert.equal(host.getActiveTaskId(), undefined)
+			await waitFor(() => host.getActiveTaskId() === undefined, {
+				description: "the webview to acknowledge New Chat and show a draft",
+				timeout: 10_000,
+			})
 			await waitFor(() => task.didComplete, { description: "completion accepted by New Chat", timeout: 10_000 })
 			await task.waitForTermination()
 
-			await api.clearCurrentTask()
+			await host.closeTask(taskId)
 			assert.equal(host.getLiveTask(taskId), undefined, "Cold reopen must not reuse a live Task instance")
 			const beganColdReopen = performance.now()
 			await host.showTaskWithId(taskId)
@@ -170,6 +179,27 @@ suite("Task navigation latency on a completed multi-step task", function () {
 				},
 			)
 			console.log(`[task-navigation-latency] ${JSON.stringify(report)}`)
+			await host.startBlankTask()
+			await waitFor(() => host.getLiveTask(taskId) === undefined, {
+				description: "the unselected completed chat to unload after its idle grace period",
+				timeout: 80_000,
+			})
+			await host.showTaskWithId(taskId)
+			await waitFor(() => host.getLiveTask(taskId)?.taskAsk?.ask === "resume_completed_task", {
+				description: "the saved chat to accept a follow-up",
+				timeout: 10_000,
+			})
+			assert.equal(scripted.requests, 13)
+			scripted.expectFollowup = true
+			await api.sendMessage("Continue the same navigation fixture.")
+			await waitFor(() => host.getLiveTask(taskId)?.didComplete === true, {
+				description: "the reopened chat to finish its new turn",
+				timeout: 30_000,
+			})
+			assert.equal(scripted.requests, 14)
+			const completions = host.getLiveTask(taskId)?.alphaMessages.filter((row) => row.say === "completion_result")
+			assert.ok(completions?.some((row) => row.text?.includes("multi-step navigation fixture")))
+			assert.ok(completions?.some((row) => row.text?.includes("follow-up after idle unloading")))
 		}, [
 			() => api.clearCurrentTask(),
 			() => scripted.removeFromCache?.(),

@@ -75,7 +75,7 @@ describe("ChatHistorySwitcher", () => {
 		await user.click(screen.getByRole("button", { name: "Switch chat" }))
 		expect(screen.getAllByTestId(/^task-item-task-/)).toHaveLength(4)
 		await user.click(screen.getByTestId("task-item-task-2"))
-		expect(onOpenTask).toHaveBeenCalledWith("task-2")
+		expect(onOpenTask).toHaveBeenCalledWith("task-2", expect.any(String))
 		expect(vscode.postMessage).not.toHaveBeenCalled()
 		expect(screen.queryByTestId("history-preview-list")).not.toBeInTheDocument()
 	})

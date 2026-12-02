@@ -219,7 +219,7 @@ describe("TaskGroupItem", () => {
 				}),
 			)
 			expect(onOpenTask).toHaveBeenCalledTimes(1)
-			expect(onOpenTask).toHaveBeenCalledWith("leaf-0-0")
+			expect(onOpenTask).toHaveBeenCalledWith("leaf-0-0", expect.any(String))
 		})
 
 		it("keeps compact child history expandable", () => {

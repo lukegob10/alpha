@@ -256,7 +256,11 @@ describe("TaskItem", () => {
 			fireEvent.click(taskItem)
 			fireEvent.click(taskItem)
 
-			expect(vscode.postMessage).toHaveBeenCalledWith({ type: "showTaskWithId", text: "1" })
+			expect(vscode.postMessage).toHaveBeenCalledWith({
+				type: "showTaskWithId",
+				text: "1",
+				requestId: expect.any(String),
+			})
 			expect(vscode.postMessage).toHaveBeenCalledTimes(1)
 			expect(taskItem).toHaveAttribute("aria-busy", "true")
 			expect(screen.getByTestId("task-opening-indicator")).toBeInTheDocument()
@@ -286,11 +290,14 @@ describe("TaskItem", () => {
 
 		const taskItem = screen.getByTestId("task-item-1")
 		fireEvent.click(taskItem)
+		const requestId = vi.mocked(vscode.postMessage).mock.calls.at(-1)?.[0].requestId
 		expect(taskItem).toHaveAttribute("aria-busy", "true")
 
 		await act(async () => {
 			window.dispatchEvent(
-				new MessageEvent("message", { data: { type: "taskOpenResult", taskId: "1", success: true } }),
+				new MessageEvent("message", {
+					data: { type: "taskOpenResult", taskId: "1", requestId, success: true },
+				}),
 			)
 		})
 

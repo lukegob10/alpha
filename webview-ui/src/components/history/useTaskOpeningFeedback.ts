@@ -7,14 +7,16 @@ import { vscode } from "@/utils/vscode"
 
 export const TASK_OPENING_FEEDBACK_TIMEOUT_MS = 30_000
 
+export type OpenHistoryTask = (taskId: string, requestId: string) => void
+
 /**
  * Provides immediate selection feedback while the extension restores a task.
  * The host acknowledges with taskOpenResult; the timeout is only a failure escape.
  */
-export function useTaskOpeningFeedback(taskId: string, onOpenTask?: (taskId: string) => void) {
+export function useTaskOpeningFeedback(taskId: string, onOpenTask?: OpenHistoryTask) {
 	const getCachedTranscriptRevision = useCachedTranscriptRevisionReader()
 	const [isOpening, setIsOpening] = useState(false)
-	const isOpeningRef = useRef(false)
+	const requestIdRef = useRef<string>()
 	const resetTimeoutRef = useRef<number | undefined>(undefined)
 
 	const clearOpening = useCallback(() => {
@@ -22,7 +24,7 @@ export function useTaskOpeningFeedback(taskId: string, onOpenTask?: (taskId: str
 			window.clearTimeout(resetTimeoutRef.current)
 			resetTimeoutRef.current = undefined
 		}
-		isOpeningRef.current = false
+		requestIdRef.current = undefined
 		setIsOpening(false)
 	}, [])
 
@@ -38,7 +40,14 @@ export function useTaskOpeningFeedback(taskId: string, onOpenTask?: (taskId: str
 	useEffect(() => {
 		const onMessage = (event: MessageEvent<ExtensionMessage>) => {
 			const message = event.data
-			if (message?.type !== "taskOpenResult" || message.taskId !== taskId) {
+			const requestId = requestIdRef.current
+			if (
+				!requestId ||
+				message?.type !== "taskOpenResult" ||
+				message.taskId !== taskId ||
+				message.requestId !== requestId ||
+				typeof message.success !== "boolean"
+			) {
 				return
 			}
 			clearOpening()
@@ -48,24 +57,26 @@ export function useTaskOpeningFeedback(taskId: string, onOpenTask?: (taskId: str
 	}, [clearOpening, taskId])
 
 	const openTask = useCallback(() => {
-		if (isOpeningRef.current) {
+		if (requestIdRef.current) {
 			return
 		}
 
-		isOpeningRef.current = true
+		const requestId = crypto.randomUUID()
+		requestIdRef.current = requestId
 		setIsOpening(true)
-		if (onOpenTask) onOpenTask(taskId)
+		if (onOpenTask) onOpenTask(taskId, requestId)
 		else {
 			const cachedTranscriptRevision = getCachedTranscriptRevision?.(taskId)
 			vscode.postMessage({
 				type: "showTaskWithId",
 				text: taskId,
+				requestId,
 				...(cachedTranscriptRevision === undefined ? {} : { values: { cachedTranscriptRevision } }),
 			})
 		}
 		resetTimeoutRef.current = window.setTimeout(() => {
 			resetTimeoutRef.current = undefined
-			isOpeningRef.current = false
+			requestIdRef.current = undefined
 			setIsOpening(false)
 		}, TASK_OPENING_FEEDBACK_TIMEOUT_MS)
 	}, [getCachedTranscriptRevision, onOpenTask, taskId])
