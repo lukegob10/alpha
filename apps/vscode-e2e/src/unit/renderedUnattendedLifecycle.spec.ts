@@ -39,13 +39,26 @@ async function fixture(queueApplicationFrames: boolean, deferApplicationFrame = 
 			nativeFrames.delete(id)
 		},
 	}
+	const paragraph = (textContent: string, hidden = false) => ({ textContent, closest: () => (hidden ? {} : null) })
+	const retainedParagraph = paragraph("Lifecycle fixture row 2.")
+	const paragraphs = [
+		paragraph("Lifecycle fixture row 1."),
+		retainedParagraph,
+		paragraph("Lifecycle fixture row 3.", true),
+		paragraph("Streaming output"),
+	]
 	const document = {
 		defaultView: view,
 		visibilityState: "visible",
 		getSelection: () => selection,
-		createRange: () => ({ selectNodeContents() {} }),
+		createRange: () => ({
+			selectNodeContents(element: unknown) {
+				assert.equal(element, retainedParagraph, "Selection needs a recent visible completed paragraph")
+			},
+		}),
 		addEventListener() {},
 		removeEventListener() {},
+		querySelectorAll: (selector: string) => (selector === "[data-chat-message-index] p" ? paragraphs : []),
 		querySelector: () => ({
 			getBoundingClientRect: () => ({ width: 100, height: 100 }),
 			getAttribute: () => "80",
