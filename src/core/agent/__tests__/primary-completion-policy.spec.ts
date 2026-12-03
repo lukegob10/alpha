@@ -21,8 +21,13 @@ describe("proportionate primary completion", () => {
 		expect(
 			formatParentVerificationContext(projectParentCompletionObligations(obligations, ["live-process"])),
 		).toBeUndefined()
+		const historicalUnknown = { ...obligations[0]!, scopeUnresolved: true }
+		expect(decideParentCompletion([historicalUnknown], ["live-process"]).allowed).toBe(true)
+		expect(decideParentCompletion([historicalUnknown]).message).toContain("admitted mutation")
+		const settled = projectParentCompletionObligations([historicalUnknown], ["live-process"])
+		expect(formatParentVerificationContext(settled)).toBeUndefined()
+		expect(summarizeParentVerification(settled)).toBeUndefined()
 		for (const blocked of [
-			{ ...obligations[0]!, scopeUnresolved: true },
 			{ ...obligations[0]!, mutationReservations: ["live-process", "other-write"] },
 			{ ...obligations[0]!, origin: "worker" as const },
 		]) {
@@ -32,7 +37,7 @@ describe("proportionate primary completion", () => {
 		expect(store.getVerificationObligations({ parentTaskId: "root" })).toEqual(before)
 	})
 
-	it("invalidates earlier Worker evidence when a completed command's diff is unavailable", async () => {
+	it.each(["incomplete diff", "unknown outcome"])("invalidates Worker evidence after %s", async (outcome) => {
 		const store = new AgentControlStore(new InMemoryAgentControlPersistence())
 		await store.initialize()
 		await store.ensureRoot({ taskId: "root", objective: "Integrate changes", status: "running" })
@@ -63,15 +68,24 @@ describe("proportionate primary completion", () => {
 				exitCode: 0,
 			},
 		])
-		expect(store.getParentCompletionDecision("root").allowed).toBe(true)
+		const worker = () => store.getVerificationObligations().find((item) => item.changeSetId === "worker-change")
+		expect(worker()).toMatchObject({ status: "satisfied", verification: { status: "passed" } })
 		await store.reservePrimaryMutation("root", "root", "/workspace", "command")
-		await store.releasePrimaryMutation("root", "root", "command", true)
-		const decision = store.getParentCompletionDecision("root")
-		expect(decision.allowed).toBe(true)
-		expect(decision.blockingObligations).toEqual([])
-		const worker = store.getVerificationObligations().find((item) => item.changeSetId === "worker-change")
-		expect(worker).toMatchObject({ changeSetId: "worker-change", status: "pending" })
-		expect(worker?.verification).toBeUndefined()
+		if (outcome === "incomplete diff") {
+			await store.releasePrimaryMutation("root", "root", "command", true)
+		} else {
+			await store.recordPrimaryMutation({
+				rootTaskId: "root",
+				parentTaskId: "root",
+				workspacePath: "/workspace",
+				reservationToken: "command",
+				scopeUnresolved: true,
+				fileVersions: { __unobserved_command_scope__: "execution" },
+			})
+		}
+		expect(worker()).toMatchObject({ status: "pending" })
+		expect(worker()?.verification).toBeUndefined()
+		expect(store.getParentCompletionDecision("root")).toEqual({ allowed: true, blockingObligations: [] })
 	})
 
 	it("persists incomplete observation without inventing an unfinished command", async () => {
@@ -132,9 +146,7 @@ describe("proportionate primary completion", () => {
 		expect(summarizeParentVerification(obligations)?.blocking ?? false).toBe(false)
 		// The same historical status still gates reviewed Worker changes.
 		expect(decideParentCompletion([{ ...obligations[0], origin: "worker" }]).allowed).toBe(false)
-		for (const pending of [{ mutationReservations: ["running"] }, { scopeUnresolved: true }]) {
-			expect(decideParentCompletion([{ ...obligations[0], ...pending }]).allowed).toBe(false)
-		}
+		expect(decideParentCompletion([{ ...obligations[0], mutationReservations: ["running"] }]).allowed).toBe(false)
 	})
 
 	it("does not block approved Worker changes when optional process evidence is missing or failed", () => {
@@ -157,6 +169,7 @@ describe("proportionate primary completion", () => {
 		for (const status of ["pending", "failed"] as const) {
 			const obligation = { ...base, status }
 			expect(decideParentCompletion([obligation])).toMatchObject({ allowed: true, blockingObligations: [] })
+			expect(decideParentCompletion([{ ...obligation, scopeUnresolved: true }]).allowed).toBe(false)
 			expect(summarizeParentVerification([obligation])).toMatchObject({
 				status,
 				blocking: false,

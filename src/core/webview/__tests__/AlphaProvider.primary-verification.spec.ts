@@ -914,7 +914,7 @@ describe("AlphaProvider primary verification", () => {
 		},
 	)
 
-	it("retains canonical reserved debt if an aliased workspace disappears during a command", async () => {
+	it("retains the unverified receipt without blocking completion when an aliased workspace disappears", async () => {
 		const alias = path.join(outside, "workspace-alias")
 		await fs.symlink(workspace, alias, "junction")
 		parent.cwd = alias
@@ -929,12 +929,15 @@ describe("AlphaProvider primary verification", () => {
 			scopeUnresolved: true,
 			mutationReservations: [],
 		})
-		expect(store.getParentCompletionDecision(parent.taskId).allowed).toBe(false)
+		expect(primaryObligation().verification).toBeUndefined()
+		expect(store.getParentCompletionDecision(parent.taskId)).toEqual({ allowed: true, blockingObligations: [] })
+		expect(Reflect.get(provider, "publishParentVerificationTransition")).not.toHaveBeenCalled()
 	})
 
-	it("does not strand an unresolved receipt when its mailbox projection fails", async () => {
+	it("settles only the completed reservation when the pending operation's mailbox projection fails", async () => {
 		const token = "workspace-command"
 		await provider.reservePrimaryMutation(parent, token)
+		await provider.reservePrimaryMutation(parent, "pending-command")
 		await fs.writeFile(path.join(workspace, "src", "a.ts"), "export const value = 2\n")
 		const fileVersions = await captureVerificationContent(workspace, ["src/a.ts"])
 		const projectionError = new Error("verification projection unavailable")
@@ -956,15 +959,19 @@ describe("AlphaProvider primary verification", () => {
 		expect(publish).toHaveBeenCalledOnce()
 		expect(primaryObligation()).toMatchObject({
 			changedFiles: ["src/a.ts"],
-			mutationReservations: [],
+			scopeUnresolved: true,
+			mutationReservations: ["pending-command"],
 			status: "pending",
 		})
-		expect(store.getParentCompletionDecision(parent.taskId).blockingObligations).toHaveLength(1)
+		expect(store.getParentCompletionDecision(parent.taskId).allowed).toBe(false)
+		await provider.releasePrimaryMutation(parent, "pending-command")
+		expect(store.getParentCompletionDecision(parent.taskId).allowed).toBe(true)
 	})
 
-	it("returns an affirmed unresolved receipt when the projection boundary rejects", async () => {
+	it("affirms a completed receipt when publishing another pending reservation rejects", async () => {
 		const token = "workspace-command"
 		await provider.reservePrimaryMutation(parent, token)
+		await provider.reservePrimaryMutation(parent, "pending-command")
 		await fs.writeFile(path.join(workspace, "src", "a.ts"), "export const value = 2\n")
 		const fileVersions = await captureVerificationContent(workspace, ["src/a.ts"])
 		const projectionError = new Error("verification projection crashed")
@@ -985,10 +992,13 @@ describe("AlphaProvider primary verification", () => {
 		expect(publish).toHaveBeenCalledOnce()
 		expect(primaryObligation()).toMatchObject({
 			changedFiles: ["src/a.ts"],
-			mutationReservations: [],
+			scopeUnresolved: true,
+			mutationReservations: ["pending-command"],
 			status: "pending",
 		})
-		expect(store.getParentCompletionDecision(parent.taskId).blockingObligations).toHaveLength(1)
+		expect(store.getParentCompletionDecision(parent.taskId).allowed).toBe(false)
+		await provider.releasePrimaryMutation(parent, "pending-command")
+		expect(store.getParentCompletionDecision(parent.taskId).allowed).toBe(true)
 	})
 
 	it("rejects a receipt for the wrong reservation token without mutating or settling the active reservation", async () => {

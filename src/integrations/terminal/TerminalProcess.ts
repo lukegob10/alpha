@@ -208,27 +208,12 @@ export class TerminalProcess extends BaseTerminalProcess {
 		const cancellation = this.completeCancellationBeforeLaunch()
 		if (cancellation) return cancellation
 
-		const terminal = this.terminal.terminal
-
-		const isShellIntegrationAvailable = terminal.shellIntegration && terminal.shellIntegration.executeCommand
-
-		if (!isShellIntegrationAvailable) {
-			this.commandSubmitted = true
-			terminal.sendText(command, true)
-
-			console.warn(
-				"[TerminalProcess] Shell integration not available. Command sent without knowledge of response.",
+		const integration = this.terminal.terminal.shellIntegration
+		if (!integration?.executeCommand) {
+			// Readiness can change before submission. Preserve the caller's safe pre-launch fallback.
+			return this.completeShellIntegrationFailure(
+				t("common:errors.command_shell_integration_unavailable_before_submission"),
 			)
-
-			this.emit(
-				"no_shell_integration",
-				"Command was submitted; output is not available, as shell integration is inactive.",
-			)
-
-			await this.finishCompletion(
-				"<shell integration is not available, so terminal output and command execution status is unknown>",
-			)
-			return
 		}
 		// Create a promise that resolves when the stream becomes available
 		let streamTimeoutId: NodeJS.Timeout | undefined
@@ -277,7 +262,7 @@ export class TerminalProcess extends BaseTerminalProcess {
 		try {
 			this.commandSubmitted = true
 			// VS Code reports PowerShell's last statement status. Keep the approved command intact.
-			this.shellExecution = terminal.shellIntegration.executeCommand(command)
+			this.shellExecution = integration.executeCommand(command)
 			// Once the host has accepted the command, a missing stream
 			// cannot release the shell for reuse. Only its end or close can.
 			if (this.shellExecution && this.terminal.process === this) this.terminal.running = true

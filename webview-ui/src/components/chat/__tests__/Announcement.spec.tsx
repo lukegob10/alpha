@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Return to a recent chat to read its final answer while the full history loads. Alpha also remembers your reading position and restores your last sidebar chat when VS Code restarts."
+		"You can keep working in the same chat after Alpha reports an edit or command whose changes it could not verify. The original warning stays with that operation."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

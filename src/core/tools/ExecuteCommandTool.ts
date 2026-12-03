@@ -7,6 +7,7 @@ import {
 	CommandExecutionStatus,
 	DEFAULT_TERMINAL_OUTPUT_PREVIEW_SIZE,
 	PersistedCommandOutput,
+	type AlphaMessageTurn,
 	type CommandToolResult,
 } from "@alpha-code/types"
 
@@ -72,6 +73,12 @@ const PREPARED_COMMAND_CLEANUP_OBSERVATION_MS = 15_000
 
 const MAX_TURN_FILE_CHANGE_MESSAGE_BYTES = 2 * 1_024 * 1_024
 const fileChangeMessageBytesByTask = new WeakMap<Task, Map<number, number>>()
+
+function markCommandTurnFailed(task: Task, turn: AlphaMessageTurn | null, reason?: string): void {
+	if (turn && !task.isMessageTurnOpen(turn)) return
+	task.didToolFailInCurrentTurn = true
+	if (reason) task.suspendAfterCurrentTurn(reason, "error", turn ?? undefined)
+}
 
 function reserveFileChangeMessageBytes(task: Task, turnKey: number, bytes: number): boolean {
 	let byTurn = fileChangeMessageBytesByTask.get(task)
@@ -371,6 +378,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 		const externalSignal = callbacks.signal ? AbortSignal.any([callbacks.signal, lifetime]) : lifetime
 		const signal = AbortSignal.any([externalSignal, cancellation.signal])
 		const originalTaskId = task.taskId
+		const commandTurn = task.captureMessageTurn?.() ?? null
 		let markReady!: () => void
 		const ready = new Promise<void>((resolve) => {
 			markReady = resolve
@@ -669,8 +677,11 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 						if (ownsBackgroundPresentation()) {
 							if (callbacks.toolCallId)
 								task.failCommandExecution?.(callbacks.toolCallId, "failed", physicalExecutionId)
-							task.didToolFailInCurrentTurn = true
-							task.suspendAfterCurrentTurn(t("common:errors.command_output_bookkeeping_incomplete"))
+							markCommandTurnFailed(
+								task,
+								commandTurn,
+								t("common:errors.command_output_bookkeeping_incomplete"),
+							)
 						}
 						console.error("[ExecuteCommandTool] Background command projection failed", error)
 					},
@@ -1427,15 +1438,19 @@ export async function executeCommandInTerminal(
 					// terminal callback must not try to settle the same token a second time.
 					mutationReceiptCompletion = Promise.resolve([])
 				} catch (recoveryFailure) {
-					recoveryError = recoveryFailure
+					recoveryError =
+						recoveryFailure instanceof Error
+							? recoveryFailure
+							: new Error("Could not persist the unresolved command receipt", { cause: recoveryFailure })
 				}
 			}
 
 			await project("failure", () => {
 				if (toolCallId) task.failCommandExecution?.(toolCallId, "failed", physicalExecutionId)
-				task.didToolFailInCurrentTurn = true
-				task.suspendAfterCurrentTurn(
-					receiptError.observationUnknown
+				markCommandTurnFailed(
+					task,
+					commandTurn,
+					receiptError.observationUnknown && !recoveryError
 						? t("common:errors.command_mutation_observation_incomplete")
 						: t("common:errors.command_mutation_receipt_incomplete"),
 				)
@@ -1620,8 +1635,7 @@ export async function executeCommandInTerminal(
 				await commandMutationCompletion.catch(() => undefined)
 				await project("failure", () => {
 					if (toolCallId) task.failCommandExecution?.(toolCallId, "failed", physicalExecutionId)
-					task.didToolFailInCurrentTurn = true
-					task.suspendAfterCurrentTurn(t("common:errors.command_output_bookkeeping_incomplete"))
+					markCommandTurnFailed(task, commandTurn, t("common:errors.command_output_bookkeeping_incomplete"))
 				})
 				console.error(`[ExecuteCommandTool] ${redactTaskPrivatePaths(task, failure.message)}`, failure)
 			})()
@@ -2080,9 +2094,13 @@ export async function executeCommandInTerminal(
 			if (!commandMutationFailureHandling) {
 				await project("failure", () => {
 					if (toolCallId) task.failCommandExecution?.(toolCallId, "failed", physicalExecutionId)
-					task.didToolFailInCurrentTurn = true
-					if (exitDetails && backgroundResultReturned)
-						task.suspendAfterCurrentTurn(t("common:errors.command_output_bookkeeping_incomplete"))
+					markCommandTurnFailed(
+						task,
+						commandTurn,
+						exitDetails && backgroundResultReturned
+							? t("common:errors.command_output_bookkeeping_incomplete")
+							: undefined,
+					)
 				})
 			}
 		})()
@@ -2232,7 +2250,7 @@ export async function executeCommandInTerminal(
 						if (runInBackground) {
 							void project("failure", async (assertOwnership) => {
 								assertOwnership?.()
-								task.didToolFailInCurrentTurn = true
+								markCommandTurnFailed(task, commandTurn)
 								await task.say(
 									"error",
 									t("common:errors:command_timeout", { seconds: commandExecutionTimeoutSeconds }),
@@ -2276,7 +2294,7 @@ export async function executeCommandInTerminal(
 					{ turn: commandTurn },
 				)
 				assertOwnership?.()
-				task.didToolFailInCurrentTurn = true
+				markCommandTurnFailed(task, commandTurn)
 			})
 			if (task.terminalProcess === process) task.terminalProcess = undefined
 

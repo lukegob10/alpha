@@ -15,6 +15,7 @@ import type { AgentTurnEvent } from "../../agent/AgentTurnEvents"
 import { ToolScheduler } from "../../agent/ToolScheduler"
 import { MessageQueueService } from "../../message-queue/MessageQueueService"
 import { getLegacyFileToolSchemas } from "../../prompts/tools/native-tools"
+import { createAttemptCompletionTool } from "../../prompts/tools/native-tools/attempt_completion"
 import { fingerprintContent } from "../../tools/contentVersion"
 import { ToolRegistry } from "../../tools/ToolRegistry"
 import { ToolRepetitionDetector } from "../../tools/ToolRepetitionDetector"
@@ -693,33 +694,79 @@ describe("Stage Three durable completion integration", () => {
 		expect(harness.store.getParentCompletionDecision(TASK_ID).allowed).toBe(true)
 	})
 
-	it("reports an unverified workspace operation after a README edit and a passing check", async () => {
-		const harness = await setup()
-		const readmePath = path.join(harness.storagePath, "README.md")
-		await harness.addAppliedObligation("primary", ["README.md"])
-		const readme = await fs.readFile(readmePath, "utf8")
-		const executionId = "unknown-command"
-		await harness.store.reservePrimaryMutation(TASK_ID, TASK_ID, harness.storagePath, executionId)
-		await harness.store.recordPrimaryMutation({
-			rootTaskId: TASK_ID,
-			parentTaskId: TASK_ID,
-			workspacePath: harness.storagePath,
-			fileVersions: { __unobserved_command_scope__: executionId },
-			scopeUnresolved: true,
-			reservationToken: executionId,
-		})
-		harness.task.beginCommandExecution("diff-check", "physical-diff-check", "git diff --check")
-		harness.task.completeCommandExecution("diff-check", { exitCode: 0 }, "physical-diff-check")
+	it.each(["known", "unknown"] as const)(
+		"completes this turn and a follow-up after a settled operation with %s workspace scope",
+		async (scope) => {
+			const harness = await setup()
+			// A retained primary accepts composer input once the preceding request has returned.
+			harness.task["isTaskLoopActive"] = false
+			const readmePath = path.join(harness.storagePath, "README.md")
+			await harness.addAppliedObligation("primary", ["README.md"])
+			const readme = await fs.readFile(readmePath, "utf8")
+			const executionId = "earlier-command"
+			await harness.store.reservePrimaryMutation(TASK_ID, TASK_ID, harness.storagePath, executionId)
+			await harness.store.recordPrimaryMutation({
+				rootTaskId: TASK_ID,
+				parentTaskId: TASK_ID,
+				workspacePath: harness.storagePath,
+				fileVersions:
+					scope === "unknown"
+						? { __unobserved_command_scope__: executionId }
+						: { "README.md": fingerprintContent(readme) },
+				scopeUnresolved: scope === "unknown",
+				reservationToken: executionId,
+			})
+			harness.task.beginCommandExecution("diff-check", "physical-diff-check", "git diff --check")
+			harness.task.completeCommandExecution("diff-check", { exitCode: 0 }, "physical-diff-check")
 
-		await harness.run()
+			await harness.run()
 
-		harness.assertRecoverableStop()
-		expect(harness.requests).toHaveLength(1)
-		expect(harness.presentCompletionResult).not.toHaveBeenCalled()
-		expect(harness.task.getCompletionStageMetrics()).toMatchObject({ lastReasonCode: "scope_unavailable" })
-		expect(await fs.readFile(readmePath, "utf8")).toBe(readme)
-		expect(harness.task.say).toHaveBeenCalledWith("error", "errors.completion_mutation_scope_unavailable")
-	})
+			expect(harness.completed).toHaveBeenCalledOnce()
+			expect(harness.requests).toHaveLength(1)
+			const followup = "Explain the README change."
+			const explanation = "The README documents the requested change."
+			vi.mocked(harness.task.runAgentRequests).mockImplementationOnce(
+				async (input, _includeFileDetails, onPersisted) => {
+					harness.requests.push(structuredClone(input))
+					await onPersisted?.()
+					const response = createAgentResponse([
+						{
+							type: "tool_call",
+							id: "finish-followup",
+							name: "attempt_completion",
+							arguments: { result: explanation },
+						},
+					])
+					const outcome = await new ToolScheduler({
+						task: harness.task,
+						// Historical surfaces can still execute the legacy completion action.
+						registry: new ToolRegistry({ nativeTools: [createAttemptCompletionTool("primary")] }),
+						mode: "code",
+					}).run(response)
+					expect(outcome.results).toMatchObject([{ callId: "finish-followup", status: "success" }])
+					return { status: "completed", response }
+				},
+			)
+			await harness.task.resumeCompletedTaskFollowup(followup)
+			await harness.task.waitForTermination()
+
+			expect(harness.completed).toHaveBeenCalledTimes(2)
+			expect(harness.requests).toHaveLength(2)
+			expect(JSON.stringify(harness.requests[1])).toContain(followup)
+			expect(harness.presentCompletionResult).toHaveBeenCalledTimes(2)
+			expect(harness.presentCompletionResult).toHaveBeenLastCalledWith(explanation, undefined, false)
+			expect(harness.ask).not.toHaveBeenCalledWith("resume_task")
+			expect(harness.task.say).not.toHaveBeenCalledWith("error", expect.any(String))
+			expect(harness.store.getVerificationObligations({ parentTaskId: TASK_ID })).toEqual([
+				expect.objectContaining({
+					status: "pending",
+					...(scope === "unknown" ? { scopeUnresolved: true } : {}),
+					mutationReservations: [],
+				}),
+			])
+			expect(await fs.readFile(readmePath, "utf8")).toBe(readme)
+		},
+	)
 
 	it("finishes text once after a passing acceptance check is reworded without rerunning it", async () => {
 		const harness = await setup()

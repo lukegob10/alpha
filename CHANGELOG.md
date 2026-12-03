@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.49
+
+### Patch Changes
+
+- Fix a recurring workspace verification warning that prevented later replies in the same chat from completing. The original operation still records that its changes could not be verified.
+- Keep late command errors attached to the turn that started the command. A background command finishing during a follow-up no longer interrupts that follow-up.
+
 ## 3.2.48
 
 ### Patch Changes

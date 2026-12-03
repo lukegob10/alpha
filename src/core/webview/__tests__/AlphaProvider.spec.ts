@@ -757,7 +757,7 @@ describe("AlphaProvider", () => {
 	})
 
 	test("shows the current release announcement once per installation without a reporting consent gate", async () => {
-		const announcementId = "december-2026-v3.2.48-recent-chats"
+		const announcementId = "december-2026-v3.2.49-turn-completion"
 
 		expect(provider.latestAnnouncementId).toBe(announcementId)
 

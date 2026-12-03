@@ -874,7 +874,7 @@ describe("Stage Three command outcome integration", () => {
 					expect.any(String),
 				)
 				expect(harness.provider.releasePrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledWith(mutationReceiptSuspension)
+				expect(suspend).toHaveBeenCalledWith(mutationReceiptSuspension, "error", undefined)
 				expect(harness.task.getCommandExecutionEvidence()).toEqual([
 					expect.objectContaining({ toolCallId: "receipt-persistence", status: "failed" }),
 				])
@@ -910,7 +910,7 @@ describe("Stage Three command outcome integration", () => {
 				)
 				expect(harness.provider.recordPrimaryMutation).toHaveBeenCalledOnce()
 				expect(harness.provider.releasePrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledWith(mutationReceiptSuspension)
+				expect(suspend).toHaveBeenCalledWith(mutationReceiptSuspension, "error", undefined)
 			} finally {
 				errorSpy.mockRestore()
 			}
@@ -1005,7 +1005,7 @@ describe("Stage Three command outcome integration", () => {
 					reservation,
 				)
 				expect(harness.provider.releasePrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledWith(mutationObservationSuspension)
+				expect(suspend).toHaveBeenCalledWith(mutationObservationSuspension, "error", undefined)
 			} finally {
 				errorSpy.mockRestore()
 			}
@@ -1036,7 +1036,7 @@ describe("Stage Three command outcome integration", () => {
 					reservation,
 				)
 				expect(harness.provider.releasePrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledWith(mutationObservationSuspension)
+				expect(suspend).toHaveBeenCalledWith(mutationObservationSuspension, "error", undefined)
 			} finally {
 				errorSpy.mockRestore()
 			}
@@ -1076,7 +1076,7 @@ describe("Stage Three command outcome integration", () => {
 					reservation,
 				)
 				expect(harness.provider.releasePrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledExactlyOnceWith(mutationObservationSuspension)
+				expect(suspend).toHaveBeenCalledExactlyOnceWith(mutationObservationSuspension, "error", undefined)
 				expect(harness.task.getCommandExecutionEvidence()).toEqual([
 					expect.objectContaining({
 						toolCallId: "timed-out-without-terminal-outcome",
@@ -1432,7 +1432,7 @@ describe("Stage Three command outcome integration", () => {
 				expect(terminal.runCommand).not.toHaveBeenCalled()
 				expect(harness.provider.releasePrimaryMutation).toHaveBeenCalledOnce()
 				expect(harness.provider.recordPrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledWith(mutationReceiptSuspension)
+				expect(suspend).toHaveBeenCalledWith(mutationReceiptSuspension, "error", undefined)
 			} finally {
 				errorSpy.mockRestore()
 			}
@@ -1472,7 +1472,7 @@ describe("Stage Three command outcome integration", () => {
 					expect.any(String),
 				)
 				expect(terminal.runCommand).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledExactlyOnceWith(mutationReceiptSuspension)
+				expect(suspend).toHaveBeenCalledExactlyOnceWith(mutationReceiptSuspension, "error", undefined)
 			} finally {
 				errorSpy.mockRestore()
 			}
@@ -1574,7 +1574,7 @@ describe("Stage Three command outcome integration", () => {
 
 				expect(harness.provider.releasePrimaryMutation).toHaveBeenCalledOnce()
 				expect(harness.provider.recordPrimaryMutation).not.toHaveBeenCalled()
-				expect(suspend).toHaveBeenCalledExactlyOnceWith(outputBookkeepingSuspension)
+				expect(suspend).toHaveBeenCalledExactlyOnceWith(outputBookkeepingSuspension, "error", undefined)
 				expect(harness.task.getCommandExecutionEvidence()).toEqual([
 					expect.objectContaining({ toolCallId: "background-output-failure", status: "failed" }),
 				])

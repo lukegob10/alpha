@@ -327,6 +327,7 @@ import { AgentControlTransactionError } from "../agent/AgentControlTransaction"
 import type { CommandVerificationDiagnostic } from "../agent/VerificationScope"
 import { formatBackgroundCommandContext } from "../agent/CommandOutcomeContext"
 import { CompletionRecovery } from "../agent/CompletionRecovery"
+import { hasUnresolvedWorkerScope } from "../agent/ParentVerification"
 import {
 	isWorkerWritePathAllowed as isScopedWorkerWritePathAllowed,
 	redactTaskPrivatePaths,
@@ -1217,7 +1218,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private isTaskLoopActive = false
 	private didComplete = false
 	private didEmitTaskCompleted = false
-	private pendingTurnSuspension?: { reason: string; kind: "error" | "blocked" }
+	private turnSuspension?: { reason: string; kind: "error" | "blocked"; turn?: AlphaMessageTurn }
+
+	private get pendingTurnSuspension() {
+		if (this.turnSuspension?.turn && !this.isMessageTurnOpen(this.turnSuspension.turn)) {
+			this.turnSuspension = undefined
+		}
+		return this.turnSuspension
+	}
 	private currentAssistantResponseMessageTs: number | undefined
 	/** Transcript boundary used only to avoid repeating the current attempt's visible error. */
 	private recoveryAttemptMessageStart = 0
@@ -3423,6 +3431,27 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	/** Capture at producer admission; late callbacks must pass this snapshot back to say(). */
 	public captureMessageTurn(): AlphaMessageTurn | undefined {
 		return this.agentRunId && this.agentTurnId ? { runId: this.agentRunId, turnId: this.agentTurnId } : undefined
+	}
+
+	/** A background producer may publish its own receipts after it loses authority to interrupt a turn. */
+	public isMessageTurnOpen(turn: AlphaMessageTurn): boolean {
+		if (
+			this.abort ||
+			this.abandoned ||
+			this.didComplete ||
+			!this.isAgentTurnEngineActive ||
+			this.agentRunId !== turn.runId ||
+			this.agentTurnId !== turn.turnId
+		)
+			return false
+		const lifecycle = this.getCanonicalLifecycleSnapshot()
+		return (
+			!lifecycle ||
+			(lifecycle.runId === turn.runId &&
+				lifecycle.turnId === turn.turnId &&
+				lifecycle.status === "in_progress" &&
+				lifecycle.phase !== "finalizing")
+		)
 	}
 
 	private async annotateMessageTurn(
@@ -9599,10 +9628,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	/** Stop after the current tool protocol boundary instead of spending another model turn. */
-	public suspendAfterCurrentTurn(reason: string, kind: "error" | "blocked" = "error"): void {
+	public suspendAfterCurrentTurn(reason: string, kind: "error" | "blocked" = "error", turn?: AlphaMessageTurn): void {
 		// A model's handoff cannot replace a runtime failure already awaiting settlement.
-		if (kind === "blocked" && this.pendingTurnSuspension?.kind === "error") return
-		this.pendingTurnSuspension = { reason, kind }
+		const pending = this.pendingTurnSuspension
+		if ((kind === "blocked" && pending?.kind === "error") || (turn && pending && !pending.turn)) return
+		this.turnSuspension = { reason, kind, turn }
 	}
 
 	/** Remove a staged native tool result when its terminal transaction fails. */
@@ -10687,30 +10717,20 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if (decision.allowed)
 				return { ...decision, classification: "ready", reasonCode: "ready", modelCanResolveRejection: true }
 			const obligations = decision.blockingObligations ?? []
-			const unavailable = obligations.some((item) => item.scopeUnresolved)
 			const receiptPending = obligations.some((item) => item.mutationReservations?.length)
 			const resultsPending = (decision.unconsumedResultCount ?? 0) > 0
 			const descendantsPending = (decision.activeDescendantCount ?? 0) > 0 && (receiptPending || !resultsPending)
 			// A shared-workspace child can settle a receipt in its parent's ledger.
 			// Give active descendants time to finish before starting the orphan deadline.
-			const waitReason = !unavailable
-				? descendantsPending
-					? "descendants_running"
-					: receiptPending
-						? "receipt_pending"
-						: undefined
-				: undefined
-			// Earlier command diagnostics cannot override a current receipt/child wait.
-			// In particular, orphan-receipt deadlines depend on this runtime reason.
-			if (waitReason) {
+			if (descendantsPending || receiptPending) {
 				return {
 					...decision,
 					classification: "waiting",
-					reasonCode: waitReason,
+					reasonCode: descendantsPending ? "descendants_running" : "receipt_pending",
 					modelCanResolveRejection: false,
 				}
 			}
-			if (!unavailable && resultsPending) {
+			if (resultsPending) {
 				return {
 					...decision,
 					classification: "repairable",
@@ -10720,6 +10740,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 			// Optional command evidence cannot repair a missing review or effect receipt.
 			// Preserve the ledger's actual blocker instead of prompting unrelated checks.
+			const unavailable = obligations.some(hasUnresolvedWorkerScope)
 			return {
 				...decision,
 				classification: unavailable ? "blocked" : "repairable",
@@ -16747,7 +16768,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						? { reason: t("common:errors.task_recovery_blocked_retries"), kind: "blocked" as const }
 						: undefined)
 				if (suspension) {
-					this.pendingTurnSuspension = undefined
+					this.turnSuspension = undefined
 					const persisted = await this.flushPendingToolResultsToHistory()
 					if (!ownsCompletedStep()) return ownershipLostResult
 					if (retrySuspension && persisted && hasRetryRecoveryInput()) {
@@ -17396,7 +17417,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if (this.didComplete || userInputPending() || activeGoal) return
 			if (rejection) return continueAfterCompletionRejection(rejection)
 			const message = this.pendingTurnSuspension?.reason ?? t("common:errors.task_recovery_incomplete")
-			this.pendingTurnSuspension = undefined
+			this.turnSuspension = undefined
 			await this.retractCompletionResult()
 			return continueAfterCompletionRejection({ allowed: false, modelCanResolveRejection: false, message })
 		}

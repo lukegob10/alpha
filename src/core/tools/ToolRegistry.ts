@@ -961,13 +961,13 @@ function executeBaseTool<TName extends BuiltInToolName>(tool: BaseTool<TName>, n
 					executionFailed = true
 					executionError = error
 				}
+				let unresolvedReceiptSettled = false
 				try {
 					if (before && paths) {
 						let after: Record<string, string>
 						try {
 							after = await captureVerificationContent(task.cwd, paths)
 						} catch (observationError) {
-							let recoveryError: unknown
 							try {
 								const receiptSettled = await mutationOwner!.recordPrimaryMutation(
 									task,
@@ -978,10 +978,8 @@ function executeBaseTool<TName extends BuiltInToolName>(tool: BaseTool<TName>, n
 								if (!receiptSettled) {
 									throw new Error("Primary mutation ledger did not affirm the unresolved receipt")
 								}
-							} catch (error) {
-								recoveryError = error
-							}
-							if (recoveryError) {
+								unresolvedReceiptSettled = true
+							} catch (recoveryError) {
 								throw new AggregateError(
 									[observationError, recoveryError],
 									"Mutation observation failed and unresolved debt could not be persisted",
@@ -1007,12 +1005,15 @@ function executeBaseTool<TName extends BuiltInToolName>(tool: BaseTool<TName>, n
 						}
 					}
 				} catch (error) {
-					// The filesystem may already have changed. A failed durable receipt is
-					// runtime debt, not a repairable model/tool error. Stop before another
-					// effect can hide it behind a later completion timeout; retain the token.
+					// Stop this turn after an unobserved write. Its token remains outstanding
+					// only if publishing the final receipt also failed.
 					task.didToolFailInCurrentTurn = true
 					callbacks.setResultMetadata?.({ status: "error" })
-					task.suspendAfterCurrentTurn(t("common:errors.mutation_receipt_incomplete"))
+					task.suspendAfterCurrentTurn(
+						unresolvedReceiptSettled
+							? t("common:errors.file_mutation_observation_incomplete")
+							: t("common:errors.mutation_receipt_incomplete"),
+					)
 					if (executionFailed)
 						throw new AggregateError(
 							[executionError, error],

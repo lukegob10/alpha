@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events"
 import type { CommandToolResult, TerminalOutputPreviewSize } from "@alpha-code/types"
 
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
-import type { Task } from "../../task/Task"
+import { Task } from "../../task/Task"
 import { ExecaTerminal } from "../../../integrations/terminal/ExecaTerminal"
 import { ExecaTerminalProcess } from "../../../integrations/terminal/ExecaTerminalProcess"
 import { OutputInterceptor } from "../../../integrations/terminal/OutputInterceptor"
@@ -14,6 +14,7 @@ import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistr
 import type { AlphaTerminalCallbacks, AlphaTerminalProcess } from "../../../integrations/terminal/types"
 import { executeCommandInTerminal } from "../ExecuteCommandTool"
 import { getTaskDirectoryPath } from "../../../utils/storage"
+import { t } from "../../../i18n"
 
 const directories: string[] = []
 
@@ -114,6 +115,11 @@ async function createFixture(
 	}
 	const task = {
 		cwd,
+		agentRunId: "original-run",
+		agentTurnId: "original-turn",
+		isAgentTurnEngineActive: true,
+		isMessageTurnOpen: Task.prototype.isMessageTurnOpen,
+		getCanonicalLifecycleSnapshot: () => undefined,
 		taskId: "timeout-root",
 		taskKind: "primary",
 		abort: false,
@@ -299,8 +305,9 @@ describe("command launch failure ownership", () => {
 		expect(fixture.store.getVerificationObligations()).toEqual([])
 	})
 
-	it("retains unresolved mutation debt when the transport cannot prove non-submission", async () => {
+	it.each([true, false])("reports unknown launch outcome with durable receipt = %s", async (receiptPersisted) => {
 		const fixture = await createFixture()
+		if (!receiptPersisted) fixture.provider.recordPrimaryMutation.mockRejectedValueOnce(new Error("storage failed"))
 		const launchFailure = new Error("transport lost the launch response")
 		vi.spyOn(fixture.terminal, "runCommand").mockImplementation(() => {
 			throw launchFailure
@@ -312,7 +319,9 @@ describe("command launch failure ownership", () => {
 				command: "command with an effect",
 				onExecutionState,
 			}),
-		).rejects.toMatchObject({ phase: "launch-command", cause: launchFailure })
+		).rejects.toMatchObject(
+			receiptPersisted ? { phase: "launch-command", cause: launchFailure } : { name: "AggregateError" },
+		)
 		expect(onExecutionState).toHaveBeenLastCalledWith("unknown")
 		expect(fixture.provider.releasePrimaryMutation).not.toHaveBeenCalled()
 		expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledExactlyOnceWith(
@@ -321,11 +330,42 @@ describe("command launch failure ownership", () => {
 			true,
 			expect.any(String),
 		)
-		expect(fixture.task.suspendAfterCurrentTurn).toHaveBeenCalledOnce()
+		expect(fixture.task.suspendAfterCurrentTurn).toHaveBeenCalledExactlyOnceWith(
+			t(
+				receiptPersisted
+					? "common:errors.command_mutation_observation_incomplete"
+					: "common:errors.command_mutation_receipt_incomplete",
+			),
+			"error",
+			undefined,
+		)
+		const obligation = fixture.store.getVerificationObligations()[0]
+		expect(obligation.mutationReservations).toHaveLength(receiptPersisted ? 0 : 1)
+		expect(obligation.scopeUnresolved === true).toBe(receiptPersisted)
 	})
 })
 
 describe("primary command timeout mutation receipts", () => {
+	it("drops an unconsumed command suspension when its turn closes and preserves a task-wide failure", () => {
+		const turn = { runId: "original-run", turnId: "original-turn" }
+		let phase = "working"
+		const task: Task = Object.assign(Object.create(Task.prototype), {
+			agentRunId: turn.runId,
+			agentTurnId: turn.turnId,
+			isAgentTurnEngineActive: true,
+			getCanonicalLifecycleSnapshot: () => ({ ...turn, phase, status: "in_progress" }),
+		})
+		task.suspendAfterCurrentTurn("Original command failed", "error", turn)
+		expect(task.shouldStopRepeatedToolCall("exec_command", {})).toBe(true)
+		phase = "finalizing"
+		expect(task.shouldStopRepeatedToolCall("exec_command", {})).toBe(false)
+		phase = "working"
+		task.suspendAfterCurrentTurn("Persistence unavailable")
+		task.suspendAfterCurrentTurn("Original command failed", "error", turn)
+		phase = "finalizing"
+		expect(task.shouldStopRepeatedToolCall("exec_command", {})).toBe(true)
+	})
+
 	it.each([false, true, undefined])(
 		"preserves shell observation failure ownership (submitted: %s)",
 		async (submitted) => {
@@ -794,8 +834,11 @@ describe("primary command timeout mutation receipts", () => {
 		expect(fixture.provider.releasePrimaryMutation).toHaveBeenCalledTimes(submitted ? 0 : 1)
 		expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledTimes(submitted ? 1 : 0)
 		expect(fixture.task.suspendAfterCurrentTurn).toHaveBeenCalledTimes(submitted ? 1 : 0)
-		expect(fixture.store.getVerificationObligations().flatMap((item) => item.mutationReservations)).toEqual([])
-		expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(!submitted)
+		expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
+		expect(fixture.store.getVerificationObligations()).toMatchObject(
+			submitted ? [{ scopeUnresolved: true, status: "pending", mutationReservations: [] }] : [],
+		)
+		expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(true)
 		expect(onExecutionState).toHaveBeenLastCalledWith(submitted ? "yes" : "no")
 	})
 
@@ -924,37 +967,47 @@ describe("primary command timeout mutation receipts", () => {
 		).toEqual([])
 	})
 
-	it("preserves unresolved mutation debt when a yielded command loses its terminal", async () => {
-		const fixture = await createFixture()
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
-		const execution = executeCommandInTerminal(fixture.task, {
-			executionId: "closed-background",
-			toolCallId: "closed-background-call",
-			command: "long-running-command",
-			terminalShellIntegrationDisabled: true,
-			agentTimeout: 1_000,
-			commandExecutionTimeout: 0,
-		})
-		await fixture.launch
-		await vi.advanceTimersByTimeAsync(1_100)
-		await execution
-		fixture.process.on("error", () => {})
-		fixture.process.isSettled = true
-		fixture.process.emit("error", new Error("command terminal closed"))
-		await vi.advanceTimersByTimeAsync(0)
-		expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce()
-		expect(fixture.store.getVerificationObligations()[0]?.mutationReservations).toEqual([])
-		expect(fixture.store.getParentCompletionDecision("timeout-root").allowed).toBe(false)
-		expect(fixture.task.failCommandExecution).toHaveBeenCalledExactlyOnceWith(
-			"closed-background-call",
-			"failed",
-			expect.stringMatching(/^closed-background:/),
-		)
-		fixture.reportShellExit()
-		await vi.advanceTimersByTimeAsync(0)
-		expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
-		expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce()
-	})
+	it.each(["open", "closed", "replaced"] as const)(
+		"preserves the unknown outcome when a yielded command's turn is %s",
+		async (state) => {
+			const fixture = await createFixture()
+			fixture.task.captureMessageTurn = Task.prototype.captureMessageTurn
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+			const execution = executeCommandInTerminal(fixture.task, {
+				executionId: "closed-background",
+				toolCallId: "closed-background-call",
+				command: "long-running-command",
+				terminalShellIntegrationDisabled: true,
+				agentTimeout: 1_000,
+				commandExecutionTimeout: 0,
+			})
+			await fixture.launch
+			await vi.advanceTimersByTimeAsync(1_100)
+			await execution
+			if (state === "closed") Reflect.set(fixture.task, "isAgentTurnEngineActive", false)
+			if (state === "replaced") Reflect.set(fixture.task, "agentTurnId", "next-turn")
+			fixture.process.on("error", () => {})
+			fixture.process.isSettled = true
+			fixture.process.emit("error", new Error("command terminal closed"))
+			await vi.advanceTimersByTimeAsync(0)
+			expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce()
+			expect(fixture.task.suspendAfterCurrentTurn).toHaveBeenCalledTimes(state === "open" ? 1 : 0)
+			expect(Boolean(fixture.task.didToolFailInCurrentTurn)).toBe(state === "open")
+			expect(fixture.task.failCommandExecution).toHaveBeenCalledExactlyOnceWith(
+				"closed-background-call",
+				"failed",
+				expect.stringMatching(/^closed-background:/),
+			)
+			fixture.reportShellExit()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
+			expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce()
+			expect(fixture.store.getVerificationObligations()).toMatchObject([
+				{ scopeUnresolved: true, status: "pending", mutationReservations: [] },
+			])
+			expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(true)
+		},
+	)
 
 	it("settles the physical reservation when the hard timeout fires after the command yielded", async () => {
 		const fixture = await createFixture()
@@ -1127,11 +1180,13 @@ describe("primary command timeout mutation receipts", () => {
 		await vi.advanceTimersByTimeAsync(1_100)
 		await execution
 		turn = { runId: "later-run", turnId: "later-turn" }
+		Reflect.set(fixture.task, "agentTurnId", turn.turnId)
 		await vi.advanceTimersByTimeAsync(1_000)
 		const notices = vi.mocked(fixture.task.say).mock.calls.filter(([type]) => type === "error")
 		expect(notices).toHaveLength(1)
 		expect(notices[0][6]).toEqual({ turn: { runId: "original-run", turnId: "original-turn" } })
 		expect(fixture.task.captureMessageTurn).toHaveBeenCalledOnce()
+		expect(fixture.task.didToolFailInCurrentTurn).not.toBe(true)
 	})
 
 	it("settles the same no-op receipt when the hard timeout occurs before foreground return", async () => {
@@ -1237,7 +1292,7 @@ describe("primary command timeout mutation receipts", () => {
 	})
 
 	it.each(["unknown", "reject"] as const)(
-		"persists unresolved debt after a background timeout with %s process outcome",
+		"retains the unknown workspace outcome after a background timeout with %s process outcome",
 		async (abortOutcome) => {
 			const fixture = await createFixture(abortOutcome)
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
@@ -1257,6 +1312,7 @@ describe("primary command timeout mutation receipts", () => {
 				// An adapter's successful abort return is not physical-exit evidence.
 				expect(fixture.provider.recordPrimaryMutation).not.toHaveBeenCalled()
 				expect(fixture.store.getVerificationObligations()[0]?.mutationReservations).toHaveLength(1)
+				expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(false)
 				await vi.advanceTimersByTimeAsync(11_000)
 			}
 			await vi.waitFor(() => expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce())
@@ -1268,8 +1324,16 @@ describe("primary command timeout mutation receipts", () => {
 				true,
 				expect.stringMatching(/^unknown-timeout:/),
 			)
-			expect(fixture.store.getVerificationObligations()[0]?.mutationReservations).toEqual([])
-			expect(fixture.store.getParentCompletionDecision("timeout-root").allowed).toBe(false)
+			expect(fixture.store.getVerificationObligations()).toMatchObject([
+				{ scopeUnresolved: true, status: "pending", mutationReservations: [] },
+			])
+			expect(fixture.store.getParentCompletionDecision(fixture.task.taskId).allowed).toBe(true)
+			expect(fixture.task.failCommandExecution).toHaveBeenCalledWith(
+				"unknown-timeout-call",
+				"timed_out",
+				expect.stringMatching(/^unknown-timeout:/),
+			)
+			expect(fixture.task.suspendAfterCurrentTurn).toHaveBeenCalledOnce()
 			expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
 		},
 	)

@@ -667,11 +667,11 @@ describe("AgentControlStore primary verification", () => {
 		expect(reloaded.getVerificationObligations()[0]?.mutationReservations).toEqual([])
 	})
 
-	it("settles an unresolved final receipt while retaining explicit unknown-scope debt", async () => {
+	it("allows completion without crediting a settled unknown mutation before and after reload", async () => {
 		const { store, persistence } = await setup()
 
 		await store.reservePrimaryMutation("root-1", "root-1", workspacePath, "mutation-1")
-		const primary = await store.recordPrimaryMutation({
+		const primary = (await store.recordPrimaryMutation({
 			rootTaskId: "root-1",
 			parentTaskId: "root-1",
 			workspacePath,
@@ -679,16 +679,17 @@ describe("AgentControlStore primary verification", () => {
 			scopeUnresolved: true,
 			reservationToken: "mutation-1",
 			at: 2_000,
-		})
+		}))!
 
 		expect(primary).toMatchObject({
 			scopeUnresolved: true,
 			mutationReservations: [],
 			status: "pending",
 		})
-		expect(store.getParentCompletionDecision("root-1")).toMatchObject({
-			allowed: false,
-			blockingObligations: [expect.objectContaining({ scopeUnresolved: true, mutationReservations: [] })],
+		await store.recordParentVerificationEvidence("root-1", [verificationEvidence(primary.changeSetId, primary)])
+		expect(store.getParentCompletionDecision("root-1")).toEqual({
+			allowed: true,
+			blockingObligations: [],
 		})
 
 		const reloaded = new AgentControlStore(persistence)
@@ -696,7 +697,10 @@ describe("AgentControlStore primary verification", () => {
 		expect(reloaded.getVerificationObligations()[0]).toMatchObject({
 			scopeUnresolved: true,
 			mutationReservations: [],
+			status: "pending",
 		})
+		expect(reloaded.getVerificationObligations()[0].verification).toBeUndefined()
+		expect(reloaded.getParentCompletionDecision("root-1").allowed).toBe(true)
 	})
 
 	it("settles only the matching concurrent reservation and rejects a mismatched receipt across reload", async () => {
@@ -753,7 +757,7 @@ describe("AgentControlStore primary verification", () => {
 		const reloadedAgain = new AgentControlStore(persistence)
 		await reloadedAgain.initialize()
 		expect(reloadedAgain.getVerificationObligations()).toEqual(reloaded.getVerificationObligations())
-		expect(reloadedAgain.getParentCompletionDecision("root-1").allowed).toBe(false)
+		expect(reloadedAgain.getParentCompletionDecision("root-1").allowed).toBe(true)
 	})
 
 	it("does not infer a safe repair for a non-atomic reserved receipt after reload", async () => {

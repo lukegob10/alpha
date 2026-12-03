@@ -1537,14 +1537,22 @@ describe("prepared commands through the shared collector", () => {
 		}
 	})
 
-	it.each(["owned", "revoked"] as const)(
-		"observes an after-ack background I/O failure with %s captured lifetime without mutating an unrelated owner",
+	it.each(["owned", "revoked", "successor"] as const)(
+		"observes an after-ack background I/O failure with %s ownership without mutating an unrelated turn",
 		async (ownership) => {
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 			const terminal = new HeldOwnerTerminal(root, await getRipgrepPathOverlay(), undefined)
 			provideHeldTerminal(terminal)
 			const process = terminal.ownedProcess
 			const current = await owner(`prepared-background-failure-${ownership}`)
+			Object.assign(current.task, {
+				agentRunId: "original-run",
+				agentTurnId: "original-turn",
+				isAgentTurnEngineActive: true,
+				captureMessageTurn: Task.prototype.captureMessageTurn,
+				isMessageTurnOpen: Task.prototype.isMessageTurnOpen,
+				getCanonicalLifecycleSnapshot: () => undefined,
+			})
 			const run = current.run("background-failure", "rg -n needle src/sample.txt", 1)
 			const entered = deferred<void>()
 			const failPublication = deferred<void>()
@@ -1595,20 +1603,20 @@ describe("prepared commands through the shared collector", () => {
 					expect(fresh.aborted).toBe(false)
 					expect(current.task.getTaskLifetimeCancellationSignal()).toBe(fresh)
 					expect(current.task.abort).toBe(false)
+				} else if (ownership === "successor") {
+					Reflect.set(current.task, "agentTurnId", "new-turn")
 				}
 				failPublication.reject(failure)
 				await failureObserved.promise
-				if (ownership === "owned") {
+				if (ownership !== "revoked") {
 					expect(current.task.getCommandExecutionEvidence()).toEqual([
 						expect.objectContaining({ toolCallId: "background-failure", status: "failed" }),
 					])
-					expect(current.task.didToolFailInCurrentTurn).toBe(true)
-					expect(current.task.suspendAfterCurrentTurn).toHaveBeenCalledOnce()
 				} else {
 					expect(current.task.getCommandExecutionEvidence()).toEqual(evidenceBefore)
-					expect(current.task.didToolFailInCurrentTurn).not.toBe(true)
-					expect(current.task.suspendAfterCurrentTurn).not.toHaveBeenCalled()
 				}
+				expect(Boolean(current.task.didToolFailInCurrentTurn)).toBe(ownership === "owned")
+				expect(current.task.suspendAfterCurrentTurn).toHaveBeenCalledTimes(ownership === "owned" ? 1 : 0)
 				const statuses = current.provider.postMessageToWebview.mock.calls.length
 				await process.write("3:needle raw output still has its original owner\n")
 				expect(current.provider.postMessageToWebview.mock.calls).toHaveLength(statuses)

@@ -99,6 +99,12 @@ async function fixture() {
 	return { directory, persistence, store, owner, task, callbacks, execute }
 }
 
+function writeBeyondFingerprintLimit(directory: string) {
+	vi.mocked(applyPatchTool.handle).mockImplementationOnce(async () => {
+		await writeFile(path.join(directory, "index.html"), Buffer.alloc(4 * 1024 * 1024 + 1, "x"))
+	})
+}
+
 describe("file mutation receipt settlement", () => {
 	it.each(["explore", "review"] as const)(
 		"observes an inherited-permission %s's shared-workspace edit",
@@ -127,6 +133,45 @@ describe("file mutation receipt settlement", () => {
 		expect(f.task.suspendAfterCurrentTurn).not.toHaveBeenCalled()
 	})
 
+	it("reports an unavailable post-write fingerprint once and keeps its settled receipt unverified", async () => {
+		const f = await fixture()
+		writeBeyondFingerprintLimit(f.directory)
+		await expect(f.execute()).rejects.toThrow("Verification content is not a bounded regular file")
+		expect(f.callbacks.setResultMetadata).toHaveBeenCalledWith({ status: "error" })
+		expect(f.task.suspendAfterCurrentTurn).toHaveBeenCalledExactlyOnceWith(
+			common.errors.file_mutation_observation_incomplete,
+		)
+		expect(f.store.getParentCompletionDecision(f.task.taskId, f.task.taskId).allowed).toBe(true)
+		const [receipt] = f.store.getVerificationObligations()
+		expect(receipt).toMatchObject({
+			changedFiles: ["index.html"],
+			fileVersions: { "index.html": "unavailable" },
+			mutationReservations: [],
+			scopeUnresolved: true,
+			status: "pending",
+		})
+		expect(receipt?.verification).toBeUndefined()
+	})
+
+	it("preserves both failures and the reservation when the unresolved receipt cannot be affirmed", async () => {
+		const f = await fixture()
+		writeBeyondFingerprintLimit(f.directory)
+		vi.spyOn(f.owner, "recordPrimaryMutation").mockResolvedValueOnce(false)
+		await expect(f.execute()).rejects.toMatchObject({
+			errors: [
+				expect.objectContaining({ message: "Verification content is not a bounded regular file" }),
+				expect.objectContaining({ message: "Primary mutation ledger did not affirm the unresolved receipt" }),
+			],
+		})
+		expect(f.task.suspendAfterCurrentTurn).toHaveBeenCalledExactlyOnceWith(
+			common.errors.mutation_receipt_incomplete,
+		)
+		expect(f.store.getParentCompletionDecision(f.task.taskId, f.task.taskId)).toMatchObject({
+			allowed: false,
+			blockingObligations: [expect.objectContaining({ mutationReservations: ["html-edit"] })],
+		})
+	})
+
 	it("stops at a failed receipt write instead of leaving the model to discover an orphan at completion", async () => {
 		const f = await fixture()
 		const original = f.owner.recordPrimaryMutation
@@ -143,7 +188,9 @@ describe("file mutation receipt settlement", () => {
 		expect(decision.allowed).toBe(false)
 		expect(decision.blockingObligations?.[0].mutationReservations).toEqual(["html-edit"])
 		expect(decision.message).toContain("admitted mutation still needs its final content receipt")
-		expect(f.task.suspendAfterCurrentTurn).toHaveBeenCalledOnce()
+		expect(f.task.suspendAfterCurrentTurn).toHaveBeenCalledExactlyOnceWith(
+			common.errors.mutation_receipt_incomplete,
+		)
 		expect(f.task.shouldStopRepeatedToolCall("exec_command", { cmd: "node --version" })).toBe(true)
 		expect(f.callbacks.setResultMetadata).toHaveBeenCalledWith(expect.objectContaining({ status: "error" }))
 	})

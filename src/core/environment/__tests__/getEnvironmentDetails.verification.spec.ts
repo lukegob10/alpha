@@ -120,20 +120,28 @@ describe("environment workspace verification context", () => {
 		full.release()
 	})
 
-	it("restores an unresolved primary mutation in a full snapshot after a context reset", async () => {
+	it("does not present a settled unknown primary operation as pending work after a context reset", async () => {
+		await store.reservePrimaryMutation(taskId, taskId, workspacePath, "mutation")
+		const live = await capture()
+		expect(live.details).toContain("an admitted mutation still needs its final content receipt")
+		live.commit()
 		await store.recordPrimaryMutation({
 			rootTaskId: taskId,
 			parentTaskId: taskId,
 			workspacePath,
 			fileVersions: { "src/changed.ts": "content-v1" },
 			scopeUnresolved: true,
+			reservationToken: "mutation",
 			at: 2_000,
 		})
 
+		const settled = await capture()
+		expect(settled.details).toContain("# Workspace Verification\n(none; previous value no longer applies)")
+		settled.commit()
+		context.reset()
 		const restored = await capture()
 		expect(restored.details).toContain("# Environment Snapshot")
-		expect(restored.details).toContain("# Workspace Verification")
-		expect(restored.details).toContain("mutation scope could not be observed")
+		expect(restored.details).not.toContain("# Workspace Verification")
 		restored.commit()
 		const unchanged = await capture()
 		expect(unchanged.details).toBe("")

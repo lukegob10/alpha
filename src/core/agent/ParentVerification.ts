@@ -27,6 +27,10 @@ export const parentVerificationObligationId = (changeSetId: string): string => `
 
 const isPrimaryObligation = (obligation: ParentVerificationObligation): boolean => obligation.origin === "primary"
 
+export function hasUnresolvedWorkerScope(obligation: ParentVerificationObligation): boolean {
+	return !isPrimaryObligation(obligation) && obligation.scopeUnresolved === true
+}
+
 /**
  * A yielded primary process may outlive its turn. Only current runtime ownership
  * can defer its receipt from the completion gate; the durable reservation remains
@@ -48,12 +52,13 @@ export function projectParentCompletionObligations(
 }
 
 /**
- * Review and effect settlement are completion gates. An approved Worker change
- * may have missing or failed optional process evidence without blocking the
- * parent; malformed applied records still fail closed.
+ * Codex c32c14c4 can close a turn with an unavailable diff. Alpha retains the
+ * primary tool's unknown outcome in the chat ledger. Only its outstanding
+ * reservations can block another turn. Worker review and effect settlement
+ * remain independent completion gates.
  */
 export function isBlockingParentVerification(obligation: ParentVerificationObligation): boolean {
-	if (obligation.scopeUnresolved || obligation.mutationReservations?.length) return true
+	if (obligation.mutationReservations?.length || hasUnresolvedWorkerScope(obligation)) return true
 	if (isPrimaryObligation(obligation)) return false
 	if (
 		obligation.status === "required" ||
@@ -70,7 +75,7 @@ function requiresVerificationProjection(obligation: ParentVerificationObligation
 
 function missingVerification(obligation: ParentVerificationObligation): string {
 	if (obligation.mutationReservations?.length) return "an admitted mutation still needs its final content receipt"
-	if (obligation.scopeUnresolved) return "mutation scope could not be observed; report an explicit unverified outcome"
+	if (hasUnresolvedWorkerScope(obligation)) return "a record of which files the Worker operation affected"
 	if (!isPrimaryObligation(obligation)) {
 		const missing: string[] = []
 		if (obligation.review?.decision !== "approved") missing.push("an approved review decision")
@@ -159,7 +164,8 @@ export function decideParentCompletion(
 		.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
 		.map((item) => structuredClone(item))
 	if (blockingObligations.length === 0) return { allowed: true, blockingObligations: [] }
-	if (blockingObligations.some((item) => item.scopeUnresolved)) {
+	const receiptPending = blockingObligations.some((item) => item.mutationReservations?.length)
+	if (!receiptPending && blockingObligations.some(hasUnresolvedWorkerScope)) {
 		return {
 			allowed: false,
 			blockingObligations,
@@ -179,7 +185,7 @@ export function decideParentCompletion(
 		message:
 			`Cannot complete while ${count} applied change set${count === 1 ? "" : "s"} ` +
 			`await${count === 1 ? "s" : ""} review or effect settlement. ` +
-			(blockingObligations.some((item) => item.mutationReservations?.length)
+			(receiptPending
 				? "An admitted mutation still needs its durable content receipt. Let the runtime settle that receipt before completing. "
 				: "An applied Worker record lacks an approved review or durable effect receipt. Resolve that ledger state before completing. ") +
 			`Needs attention: ${details.join("; ")}.`,

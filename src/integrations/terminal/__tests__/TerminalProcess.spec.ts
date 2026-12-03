@@ -68,7 +68,6 @@ describe("TerminalProcess", () => {
 
 	describe("run", () => {
 		it.each([
-			{ failure: "unavailable", expectedOutput: "shell integration is not available" },
 			{ failure: "stream timeout", expectedOutput: "shell integration stream did not start" },
 			{ failure: "missing markers", expectedOutput: "shell integration markers not found" },
 		] as const)("settles a submitted command once after $failure", async ({ failure, expectedOutput }) => {
@@ -84,7 +83,6 @@ describe("TerminalProcess", () => {
 				process.on("completed", completed)
 				process.on("continue", continued)
 				process.on("no_shell_integration", integrationFailure)
-				if (failure === "unavailable") mockTerminal.shellIntegration = undefined
 
 				const running = process.run("echo test")
 				if (failure === "stream timeout") {
@@ -101,6 +99,7 @@ describe("TerminalProcess", () => {
 				await running
 
 				expect(integrationFailure).toHaveBeenCalledOnce()
+				expect(process.hasSubmittedCommand).toBe(true)
 				expect(completed).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(expectedOutput))
 				expect(continued).toHaveBeenCalledOnce()
 				expect(process.isSettled).toBe(true)
@@ -249,50 +248,18 @@ describe("TerminalProcess", () => {
 			expect(lines).toEqual(["Initial output", "More output", "Final output"])
 		})
 
-		it("handles terminals without shell integration", async () => {
-			// Temporarily suppress the expected console.warn for this test
-			const consoleWarnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+		it("reports a pre-submission failure if the terminal has no shell integration", async () => {
+			mockTerminal.shellIntegration = undefined
+			const process = new TerminalProcess(mockTerminalInfo)
+			const integrationFailure = vi.fn()
+			process.on("no_shell_integration", integrationFailure)
 
-			// Create a terminal without shell integration
-			const noShellTerminal = {
-				sendText: vi.fn(),
-				shellIntegration: undefined,
-				name: "No Shell Terminal",
-				processId: Promise.resolve(456),
-				creationOptions: {},
-				exitStatus: undefined,
-				state: { isInteractedWith: true },
-				dispose: vi.fn(),
-				hide: vi.fn(),
-				show: vi.fn(),
-			} as unknown as vscode.Terminal
+			await process.run("test command")
 
-			// Create new terminal info with the no-shell terminal
-			const noShellTerminalInfo = new Terminal(2, noShellTerminal, "./")
-
-			// Create new process with the no-shell terminal
-			const noShellProcess = new TerminalProcess(noShellTerminalInfo)
-			expect(noShellProcess.hasSubmittedCommand).toBe(false)
-
-			// Set up event listeners to verify events are emitted
-			const eventPromises = Promise.all([
-				new Promise<void>((resolve) =>
-					noShellProcess.once("no_shell_integration", (_message: string) => resolve()),
-				),
-				new Promise<void>((resolve) => noShellProcess.once("completed", (_output?: string) => resolve())),
-				new Promise<void>((resolve) => noShellProcess.once("continue", resolve)),
-			])
-
-			// Run command and wait for all events
-			await noShellProcess.run("test command")
-			await eventPromises
-
-			// Verify sendText was called with the command
-			expect(noShellTerminal.sendText).toHaveBeenCalledWith("test command", true)
-			expect(noShellProcess.hasSubmittedCommand).toBe(true)
-
-			// Restore the original console.warn
-			consoleWarnSpy.mockRestore()
+			expect(integrationFailure).toHaveBeenCalledOnce()
+			expect(mockTerminal.sendText).not.toHaveBeenCalled()
+			expect(process.hasSubmittedCommand).toBe(false)
+			expect(process.isSettled).toBe(true)
 		})
 
 		it("streams a burst of output without scheduling timeouts for the chunks", async () => {

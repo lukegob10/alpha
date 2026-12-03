@@ -172,6 +172,25 @@ describe("terminal shell integration startup", () => {
 		expect(vi.getTimerCount()).toBe(0)
 	})
 
+	it("keeps the command unsubmitted when integration disappears after readiness", async () => {
+		const { terminal, callbacks, activate, executeCommand, host } = createTerminal()
+		const running = terminal.runCommand("echo ready", callbacks)
+		activate()
+		host.shellIntegration = undefined
+		await running
+		await running.waitForOutputFinalization?.()
+
+		expect(host.sendText).not.toHaveBeenCalled()
+		expect(executeCommand).not.toHaveBeenCalled()
+		expect(running.hasSubmittedCommand).toBe(false)
+		expect(callbacks.onNoShellIntegration).toHaveBeenCalledOnce()
+		expect(callbacks.onCompleted).toHaveBeenCalledOnce()
+		expect(callbacks.onShellExecutionComplete).not.toHaveBeenCalled()
+		expect(terminal.busy).toBe(false)
+		expect(integrationListeners.size).toBe(0)
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
 	it("cleans up startup when the terminal closes without reporting an integration timeout", async () => {
 		const { terminal, callbacks, activate, executeCommand } = createTerminal()
 		const running = terminal.runCommand("echo closed", callbacks)

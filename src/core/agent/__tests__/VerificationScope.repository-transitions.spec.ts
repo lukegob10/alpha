@@ -123,7 +123,7 @@ describe("workspace verification across repository transitions", () => {
 		})
 	})
 
-	it("preserves historical unknown-scope debt across reload after a later proven init no-op", async () => {
+	it("lets a reloaded chat finish a later Git initialization while preserving an earlier unknown outcome", async () => {
 		const { AgentControlStore, InMemoryAgentControlPersistence } = await import("../AgentControlStore")
 		const persistence = new InMemoryAgentControlPersistence()
 		const store = new AgentControlStore(persistence)
@@ -140,7 +140,12 @@ describe("workspace verification across repository transitions", () => {
 		})
 		const reloaded = new AgentControlStore(persistence)
 		await reloaded.initialize()
+		expect(reloaded.getParentCompletionDecision("root-1").allowed).toBe(true)
 		await reloaded.reservePrimaryMutation("root-1", "root-1", root, "initialization-command")
+		expect(reloaded.getParentCompletionDecision("root-1")).toMatchObject({
+			allowed: false,
+			message: expect.stringContaining("admitted mutation"),
+		})
 		await write("source.ts", "original\n")
 		const before = await captureWorkspaceMutationState(root)
 		await git(["init", "-b", "main"])
@@ -161,7 +166,7 @@ describe("workspace verification across repository transitions", () => {
 				status: "pending",
 			},
 		])
-		expect(finalStore.getParentCompletionDecision("root-1").allowed).toBe(false)
+		expect(finalStore.getParentCompletionDecision("root-1").allowed).toBe(true)
 	})
 
 	it("observes files hidden by Git ignore rules during initialization", async () => {

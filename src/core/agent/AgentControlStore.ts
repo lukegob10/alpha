@@ -2260,22 +2260,7 @@ export class AgentControlStore {
 				obligation.contentVersion = (obligation.contentVersion ?? 0) + 1
 				delete obligation.verification
 				delete obligation.verifiedChecks
-				// Unknown changes cannot preserve an earlier Worker verification receipt.
-				for (const worker of draft.verificationObligations) {
-					if (
-						worker.origin === "primary" ||
-						worker.parentTaskId !== parentTaskId ||
-						worker.appliedAt === undefined
-					)
-						continue
-					worker.status = "pending"
-					worker.contentVersion = (worker.contentVersion ?? 0) + 1
-					worker.updatedAt = this.now()
-					worker.reason =
-						"A command completed without a full workspace diff; revalidate applied Worker changes."
-					delete worker.verification
-					delete worker.verifiedChecks
-				}
+				this.invalidateAppliedWorkerEvidence(draft, parentTaskId, this.now())
 			}
 			if (!this.settlePrimaryMutationReservation(draft, parentTaskId, token)) {
 				throw new Error("Primary mutation release did not match an active reservation")
@@ -2332,28 +2317,16 @@ export class AgentControlStore {
 			if (input.scopeUnresolved) {
 				obligation.scopeUnresolved = true
 				obligation.status = "pending"
-				obligation.reason = "Mutation scope could not be fully observed; completion remains unverified."
+				obligation.reason = "The workspace effects of an earlier operation could not be verified."
 				delete obligation.verification
 				delete obligation.verifiedChecks
 			}
-			// Parent edits also invalidate previously verified applied Worker changes.
-			for (const worker of draft.verificationObligations) {
-				if (
-					worker === obligation ||
-					worker.parentTaskId !== input.parentTaskId ||
-					worker.appliedAt === undefined
-				)
-					continue
-				if (!worker.changedFiles.some((file) => Object.hasOwn(input.fileVersions, file))) continue
-				worker.status = "pending"
-				worker.contentVersion = (worker.contentVersion ?? 0) + 1
-				worker.appliedAt = at
-				worker.updatedAt = at
-				worker.reason =
-					"Parent edits changed this applied change set; earlier command evidence is no longer current."
-				delete worker.verification
-				delete worker.verifiedChecks
-			}
+			this.invalidateAppliedWorkerEvidence(
+				draft,
+				input.parentTaskId,
+				at,
+				input.scopeUnresolved ? undefined : input.fileVersions,
+			)
 			// A final content receipt and its admitted reservation must share one
 			// durable transaction. Otherwise a projection failure after this write can
 			// strand a reservation even though the receipt is already complete.
@@ -2392,6 +2365,29 @@ export class AgentControlStore {
 			}
 			return clone(obligation)
 		})
+	}
+
+	/** Without a complete set of changed paths, any applied Worker's earlier checks may be stale. */
+	private invalidateAppliedWorkerEvidence(
+		draft: AgentControlState,
+		parentTaskId: string,
+		at: number,
+		changedFiles?: Record<string, string>,
+	): void {
+		for (const worker of draft.verificationObligations) {
+			if (worker.origin === "primary" || worker.parentTaskId !== parentTaskId || worker.appliedAt === undefined)
+				continue
+			if (changedFiles && !worker.changedFiles.some((file) => Object.hasOwn(changedFiles, file))) continue
+			if (changedFiles) worker.appliedAt = at
+			worker.status = "pending"
+			worker.contentVersion = (worker.contentVersion ?? 0) + 1
+			worker.updatedAt = at
+			worker.reason = changedFiles
+				? "Parent edits changed this applied change set; earlier command evidence is no longer current."
+				: "A later workspace operation had unknown effects. Earlier Worker command evidence is no longer current."
+			delete worker.verification
+			delete worker.verifiedChecks
+		}
 	}
 
 	/** Settle one reservation after its final receipt has been added to the draft. */

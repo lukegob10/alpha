@@ -196,7 +196,7 @@ describe("completion verification diagnostics", () => {
 		})
 	})
 
-	it("keeps unavailable mutation scope blocked", async () => {
+	it("keeps an unobservable Worker change set blocked", async () => {
 		const task = taskWith([], false, { blockingObligations: [{ ...obligation, scopeUnresolved: true }] })
 		expect(await task.getCompletionGateDecision()).toMatchObject({
 			allowed: false,
@@ -205,6 +205,31 @@ describe("completion verification diagnostics", () => {
 			modelCanResolveRejection: false,
 		})
 	})
+
+	it.each([
+		{ activeDescendantCount: 0, reasonCode: "receipt_pending" },
+		{ activeDescendantCount: 1, reasonCode: "descendants_running" },
+	])(
+		"waits for $reasonCode after a previous unobservable operation",
+		async ({ activeDescendantCount, reasonCode }) => {
+			const task = taskWith([], false, {
+				activeDescendantCount,
+				blockingObligations: [
+					{
+						...obligation,
+						origin: "primary",
+						scopeUnresolved: true,
+						mutationReservations: ["new-operation"],
+					},
+				],
+			})
+			expect(await task.getCompletionGateDecision()).toMatchObject({
+				classification: "waiting",
+				reasonCode,
+				message: expect.stringContaining("admitted mutation"),
+			})
+		},
+	)
 
 	it.each(["pending", "failed"] as const)(
 		"accepts settled reviewed work with %s optional evidence",

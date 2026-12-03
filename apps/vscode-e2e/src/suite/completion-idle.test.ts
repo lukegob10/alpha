@@ -3,11 +3,14 @@ import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import * as vscode from "vscode"
-import { TaskLifecycleState } from "@alpha-code/types"
+import { agentControlStateSchema, TaskLifecycleState, type AgentLifecycleSnapshot } from "@alpha-code/types"
 
-import { ExtensionWorkflowHost } from "../scenarios/extensionWorkflowHost"
+import { ExtensionWorkflowHost, readBoundedJson } from "../scenarios/extensionWorkflowHost"
+import { FeatureScriptedAI } from "../scenarios/featureWorkflowFixture"
 import { WorkflowRequestBudget } from "../scenarios/requestBudget"
 import { createRepositoryFixture, runFixtureTests, verifyRepositoryFixture } from "../scenarios/repositoryFixture"
+import { withBoundedFixtureCleanup } from "./proportional-context-support"
+import { waitFor } from "./utils"
 
 suite("Completed task after an implementation thread", function () {
 	this.timeout(630_000)
@@ -101,3 +104,94 @@ suite("Completed task after an implementation thread", function () {
 		}
 	})
 })
+
+if (process.env.ALPHA_E2E_PROVIDER_MODE === "scripted") {
+	suite("Completion after a settled unknown workspace mutation", function () {
+		this.timeout(120_000)
+		test("answers two more messages in the same chat while retaining the unverified receipt", async () => {
+			const api = globalThis.api
+			const configuration = api.getConfiguration()
+			const provider = (
+				api as unknown as {
+					sidebarProvider: {
+						getLiveTask(id: string): { waitForTermination(): Promise<void> } | undefined
+						getAgentLifecycleSnapshot(id: string): AgentLifecycleSnapshot | undefined
+						reservePrimaryMutation(task: object, token: string): Promise<void>
+						recordPrimaryMutation(
+							task: object,
+							files: Record<string, string>,
+							scopeUnresolved: boolean,
+							token: string,
+						): Promise<boolean>
+						agentControlStore: { persistence: { filePath: string } }
+					}
+				}
+			).sidebarProvider
+			const model = new FeatureScriptedAI(() => undefined)
+			await withBoundedFixtureCleanup(async () => {
+				const prompts = [
+					"Acknowledge the first message.",
+					"Acknowledge the second message.",
+					"Acknowledge the third message.",
+				]
+				const id = await api.startNewTask({
+					configuration: {
+						...configuration,
+						apiProvider: "fake-ai",
+						fakeAi: model,
+						mode: "code",
+						enableCheckpoints: false,
+						requestDelaySeconds: 0,
+					},
+					text: prompts[0]!,
+				})
+				const turnIds = new Set<string>()
+				const token = "previous-command-execution"
+				for (const [index, prompt] of prompts.entries()) {
+					if (index > 0) await api.sendMessage(prompt)
+					await waitFor(
+						() => {
+							const snapshot = provider.getAgentLifecycleSnapshot(id)
+							return snapshot?.status === "completed" && !turnIds.has(snapshot.turnId)
+						},
+						{ description: `completed turn ${index + 1} in the original chat` },
+					)
+					const completed = provider.getAgentLifecycleSnapshot(id)
+					assert.ok(completed)
+					turnIds.add(completed.turnId)
+					assert.ok(completed.items.some((item) => item.type === "assistant_text" && item.text.trim()))
+					const task = provider.getLiveTask(id)
+					assert.ok(task)
+					await task.waitForTermination()
+					model.assertHealthy()
+					assert.equal(model.requests.length, index + 1)
+					assert.equal(model.requests[index]!.taskId, id)
+					assert.ok(JSON.stringify(model.requests[index]!.messages).includes(prompt))
+					if (index === 0) {
+						// Seed the persisted form of a command whose terminal workspace effects were unobservable.
+						await provider.reservePrimaryMutation(task, token)
+						assert.ok(
+							await provider.recordPrimaryMutation(
+								task,
+								{ __unobserved_command_scope__: token },
+								true,
+								token,
+							),
+						)
+					}
+				}
+				const saved = agentControlStateSchema.parse(
+					await readBoundedJson(provider.agentControlStore.persistence.filePath),
+				)
+				const receipt = saved.verificationObligations.find(
+					(item) => item.parentTaskId === id && item.origin === "primary",
+				)
+				assert.equal(receipt?.scopeUnresolved, true)
+				assert.equal(receipt?.fileVersions?.__unobserved_command_scope__, token)
+				assert.equal(receipt?.status, "pending")
+				assert.equal(receipt?.verification, undefined)
+				assert.deepEqual(receipt?.mutationReservations, [])
+			}, [() => api.clearCurrentTask(), () => model.dispose(), () => api.setConfiguration(configuration)])
+		})
+	})
+}
