@@ -104,6 +104,7 @@ const dimensionsChanged = (previous: ScrollGeometry, current: ScrollGeometry): b
 export interface UseChatScrollControllerOptions {
 	taskKey?: string
 	readingTaskId?: string
+	resolveReadingRow?: (messageTs: number, previousIndex?: number) => { index: number; messageTs: number } | undefined
 	preview?: boolean
 	taskTs: number | undefined
 	itemCount: number
@@ -111,7 +112,7 @@ export interface UseChatScrollControllerOptions {
 
 export interface UseChatScrollControllerReturn {
 	scrollMode: ChatScrollMode
-	readingMessageTs?: number
+	readingIndex: number
 	showScrollToBottom: boolean
 	handleScrollToBottomClick: () => void
 	releaseFollow: (reason: ChatScrollReleaseReason) => void
@@ -128,6 +129,7 @@ export interface UseChatScrollControllerReturn {
 export function useChatScrollController({
 	taskKey,
 	readingTaskId,
+	resolveReadingRow,
 	preview = false,
 	taskTs,
 	itemCount,
@@ -145,6 +147,23 @@ export function useChatScrollController({
 		// transcript commits. Each newly mounted row window must apply its anchor.
 		return saved ? { ...saved } : undefined
 	}, [readingTaskId, hasTask, preview])
+	const openingPositionRef = useRef<ChatReadingPosition | undefined>(undefined)
+	const appliedPositionRef = useRef<{ position: ChatReadingPosition; messageTs: number; index?: number }>()
+	const applied = appliedPositionRef.current
+	const restored = applied && applied.position === openingPosition ? applied : undefined
+	// A still-open bookmark can fold when a later snapshot delivers its turn result.
+	// Once the reader moves, subsequent updates must leave their new position alone.
+	const trackSavedRow =
+		!restored ||
+		(openingPositionRef.current === openingPosition && restored.messageTs === openingPosition?.messageTs)
+	const pendingMessageTs = trackSavedRow ? openingPosition?.messageTs : undefined
+	const previousIndex = restored?.index
+	const openingRow = useMemo(
+		() => (pendingMessageTs === undefined ? undefined : resolveReadingRow?.(pendingMessageTs, previousIndex)),
+		[pendingMessageTs, previousIndex, resolveReadingRow],
+	)
+	const openingMessageTs = openingRow?.messageTs ?? restored?.messageTs ?? pendingMessageTs
+	const openingIndex = openingRow?.index ?? previousIndex
 	const [scrollMode, setScrollMode] = useState<ChatScrollMode>(hasTask ? "FOLLOWING" : "BROWSING")
 	const scrollModeRef = useRef<ChatScrollMode>(hasTask ? "FOLLOWING" : "BROWSING")
 	const transcriptRef = useRef<{ taskIdentity: typeof taskIdentity; itemCount: number }>({
@@ -159,8 +178,6 @@ export function useChatScrollController({
 	const bottomPinFrameRef = useRef<number | null>(null)
 	const pendingReadingAnchorRef = useRef<PendingReadingAnchor | null>(null)
 	const readingOwnerRef = useRef<string | undefined>(undefined)
-	const openingPositionRef = useRef<ChatReadingPosition | undefined>(undefined)
-	const appliedPositionRef = useRef<ChatReadingPosition | undefined>(undefined)
 	const saveTimer = useRef<number | undefined>(undefined)
 	const capturePosition = useCallback((): ChatReadingPosition | undefined => {
 		const taskId = readingOwnerRef.current
@@ -217,11 +234,12 @@ export function useChatScrollController({
 	const restoreOpeningPosition = useCallback(() => {
 		const opening = openingPositionRef.current
 		const scroller = scrollerRef.current
-		if (!opening || !scroller || opening.taskId !== readingOwnerRef.current) return
-		const element = scroller.querySelector<HTMLElement>(readingRowSelector(opening.messageTs))
+		if (!opening || !scroller || openingMessageTs === undefined || opening.taskId !== readingOwnerRef.current)
+			return
+		const element = scroller.querySelector<HTMLElement>(readingRowSelector(openingMessageTs))
 		if (!element) return
 		let bounds = element.getBoundingClientRect()
-		let offset = opening.viewportOffset
+		let offset = openingMessageTs === opening.messageTs ? opening.viewportOffset : 0
 		if (bounds.height <= 0) {
 			// A details group can reopen collapsed. Show its disclosure in the same
 			// reading window instead of expanding old activity or losing the reader.
@@ -238,8 +256,8 @@ export function useChatScrollController({
 		const delta = bounds.top - scroller.getBoundingClientRect().top - offset
 		if (Math.abs(delta) > GEOMETRY_EPSILON_PX) scroller.scrollTop = Math.max(0, scroller.scrollTop + delta)
 		previousGeometryRef.current = readGeometry(scroller)
-		appliedPositionRef.current = opening
-	}, [])
+		appliedPositionRef.current = { position: opening, messageTs: openingMessageTs, index: openingIndex }
+	}, [openingMessageTs, openingIndex])
 
 	const scheduleBottomPin = useCallback(() => {
 		const { taskIdentity, itemCount } = transcriptRef.current
@@ -397,14 +415,15 @@ export function useChatScrollController({
 		if (
 			!preview &&
 			openingPositionRef.current &&
+			openingMessageTs !== undefined &&
 			scroller?.clientHeight &&
 			scroller.querySelector("[data-chat-message-ts]") &&
-			!scroller.querySelector(readingRowSelector(openingPositionRef.current.messageTs))
+			!scroller.querySelector(readingRowSelector(openingMessageTs))
 		) {
 			enterFollowMode()
 			pinToBottom()
 		}
-	}, [openingPosition, itemCount, preview, restoreOpeningPosition, enterFollowMode, pinToBottom])
+	}, [openingPosition, openingMessageTs, itemCount, preview, restoreOpeningPosition, enterFollowMode, pinToBottom])
 
 	// History prepends may leave itemCount unchanged. Restore once after their commit,
 	// using a surviving row rather than total height, which can also include new output.
@@ -528,7 +547,10 @@ export function useChatScrollController({
 
 	return {
 		scrollMode,
-		readingMessageTs: appliedPositionRef.current === openingPosition ? undefined : openingPosition?.messageTs,
+		readingIndex:
+			restored && restored.messageTs === openingMessageTs && restored.index === openingIndex
+				? -1
+				: (openingRow?.index ?? -1),
 		showScrollToBottom: hasTask && itemCount > 0 && scrollMode === "BROWSING",
 		handleScrollToBottomClick,
 		releaseFollow,

@@ -12,7 +12,12 @@ import ChatView, { type ChatViewProps } from "../ChatView"
 
 vi.mock("@/i18n/TranslationContext", async () => {
 	const { default: i18n } = await import("@/i18n/setup")
-	return { useAppTranslation: () => ({ t: (key: string) => key, i18n }) }
+	return {
+		useAppTranslation: () => ({
+			t: (key: string) => (key.startsWith("chat:transcript.") ? i18n.t(key, { lng: "en" }) : key),
+			i18n,
+		}),
+	}
 })
 
 interface ExtensionStateMessage {
@@ -417,6 +422,7 @@ describe("ChatView native scroll behavior", () => {
 						)
 					} else {
 						expect(scroller).toHaveAttribute("data-chat-has-newer")
+						expect(scroller).toHaveTextContent("Load newer messages")
 					}
 				} finally {
 					rowBounds.mockRestore()
@@ -424,6 +430,88 @@ describe("ChatView native scroll behavior", () => {
 			} finally {
 				vi.mocked(vscode.getState).mockReset()
 				vi.mocked(vscode.setState).mockReset()
+			}
+		},
+	)
+
+	it.each([
+		{ scenario: "the last turn", laterTurn: false, separateCompletion: false },
+		{ scenario: "a turn followed by more work", laterTurn: true, separateCompletion: false },
+		{ scenario: "a completion delivered after the initial rows", laterTurn: false, separateCompletion: true },
+	])(
+		"opens a saved position in folded work at its own answer for $scenario",
+		async ({ laterTurn, separateCompletion }) => {
+			const taskId = "long-completed-run"
+			const completedTs = 1 + 80 * 60_000
+			vi.mocked(vscode.getState).mockReturnValue({
+				alphaChatReadingPositions: [{ taskId, messageTs: 160, viewportOffset: -25 }],
+			})
+			try {
+				const messages: AlphaMessage[] = [
+					{ type: "say", say: "text", ts: 1, text: "Opening prompt" },
+					...Array.from(
+						{ length: 300 },
+						(_, i): AlphaMessage => ({
+							type: "say",
+							say: "text",
+							ts: i + 2,
+							text: `Progress update ${i}`,
+						}),
+					),
+					{ type: "say", say: "completion_result", ts: completedTs, text: "Finished the original request" },
+				]
+				if (laterTurn) {
+					messages.push(
+						{ type: "say", say: "user_feedback", ts: completedTs + 1, text: "Another request" },
+						...Array.from(
+							{ length: 150 },
+							(_, i): AlphaMessage => ({
+								type: "say",
+								say: "text",
+								ts: completedTs + i + 2,
+								text: "Later work",
+							}),
+						),
+						{
+							type: "say",
+							say: "completion_result",
+							ts: completedTs + 152,
+							text: "Finished the later request",
+						},
+					)
+				}
+				renderView()
+				await act(async () => postState([], taskId))
+				const scroller = getScrollable()
+				setScrollGeometry(scroller, { scrollHeight: 1_200, clientHeight: 400, scrollTop: 0 })
+				const resultSelector = `[data-chat-message-ts="${completedTs}"]`
+				const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+					this: HTMLElement,
+				) {
+					return this.matches(resultSelector)
+						? new DOMRect(0, 430 - scroller.scrollTop, 300, 120)
+						: new DOMRect(0, 0, 300, 40)
+				})
+				try {
+					if (separateCompletion) {
+						await act(async () => postState(messages.slice(0, -1), taskId))
+						expect(
+							scroller.querySelector('[data-chat-message-ts="160"] [data-testid="chat-row"]'),
+						).toBeVisible()
+					}
+					await act(async () => postState(messages, taskId))
+					expect(scroller.querySelector(`${resultSelector} [data-testid="chat-row"]`)).toBeVisible()
+					expect(scroller.querySelector(resultSelector)?.getBoundingClientRect().top).toBe(0)
+					expect(scroller.querySelectorAll("[data-chat-message-ts]")).toHaveLength(80)
+					expect(scroller.hasAttribute("data-chat-has-newer")).toBe(laterTurn)
+					expect(
+						scroller.querySelector('[data-activity-trace-id][aria-expanded="false"]'),
+					).toBeInTheDocument()
+				} finally {
+					bounds.mockRestore()
+				}
+			} finally {
+				vi.mocked(vscode.getState).mockReset()
 			}
 		},
 	)

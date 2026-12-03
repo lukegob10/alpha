@@ -57,10 +57,10 @@ export function useProgressiveTranscript<T>(
 		}
 	}
 	if (readingIndex >= 0 && currentWindow.restoredIndex !== readingIndex) {
-		const start = Math.min(
-			initialStartIndex,
-			Math.max(0, readingIndex - Math.floor(INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT / 2)),
-		)
+		const start =
+			readingIndex >= initialStartIndex
+				? initialStartIndex
+				: Math.max(0, readingIndex - Math.floor(INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT / 2))
 		const end = start + INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT
 		currentWindow = {
 			...currentWindow,

@@ -81,6 +81,7 @@ describe("action activity projection", () => {
 		const activity = getCompletedTurnActivity(messages, 100)
 		expect(activity.get(0)).toEqual({
 			id: 200,
+			resultIndex: 3,
 			startIndex: 0,
 			endIndex: 2,
 			kind: "worked",
@@ -166,6 +167,7 @@ describe("action activity projection", () => {
 		expect(activity.get(0)).toMatchObject({
 			startIndex: 0,
 			endIndex: 1,
+			resultIndex: 2,
 			kind: "worked",
 			durationMs: 600,
 		})
@@ -214,6 +216,7 @@ describe("action activity projection", () => {
 		expect([...activity.keys()]).toEqual([0, 1, 2, 3, 4])
 		expect(activity.get(0)).toEqual({
 			id: transcriptTurnIdentity(turn),
+			resultIndex: 5,
 			startIndex: 0,
 			endIndex: 4,
 			kind: "worked",

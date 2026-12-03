@@ -836,6 +836,7 @@
 	},
 	"transcript": {
 		"loadOlder": "Load older messages",
+		"loadNewer": "Load newer messages",
 		"loadAll": "Load all messages"
 	},
 	"forkChat": {

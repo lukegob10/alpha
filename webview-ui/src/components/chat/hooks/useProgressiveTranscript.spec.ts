@@ -7,6 +7,14 @@ import {
 } from "./useProgressiveTranscript"
 
 describe("useProgressiveTranscript", () => {
+	it("keeps the newest page intact when it already contains the saved reading row", () => {
+		const items = Array.from({ length: 250 }, (_, index) => index)
+		const index = items.length - INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT
+		const { result } = renderHook(() => useProgressiveTranscript(items, "chat", false, false, index))
+		expect(result.current.items).toEqual(items.slice(index))
+		expect(result.current.hasNewer).toBe(false)
+	})
+
 	it("restores a deep reading row without mounting the rest of a huge transcript", () => {
 		const items = Array.from({ length: 20_000 }, (_, index) => index)
 		const { result, rerender } = renderHook(

@@ -159,9 +159,14 @@ describe("useChatScrollController", () => {
 		expect(readChatReadingPosition(taskId)).toEqual({ taskId, messageTs: 321, viewportOffset: -45 })
 		expect(vscode.getState()).toMatchObject(existingState)
 
-		const next = createHarness({ taskKey: taskId, readingTaskId: taskId, preview: true })
+		const next = createHarness({
+			taskKey: taskId,
+			readingTaskId: taskId,
+			preview: true,
+			resolveReadingRow: (messageTs) => (messageTs === 321 ? { index: 2, messageTs } : undefined),
+		})
 		expect(next.result.current.scrollMode).toBe("BROWSING")
-		expect(next.result.current.readingMessageTs).toBe(321)
+		expect(next.result.current.readingIndex).toBe(2)
 		setScrollGeometry(next.scroller, { scrollHeight: 1800, clientHeight: 400, scrollTop: 0 })
 		const rowGeometry = { top: 670, height: 200 }
 		createReadingAnchor(next.scroller, "data-chat-message-ts", "321", rowGeometry)

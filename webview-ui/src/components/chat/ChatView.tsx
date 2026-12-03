@@ -2993,12 +2993,30 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		checkpointJumpCursorRef.current = null
 	}, [transcriptTaskKey, task?.ts, checkpointSequence])
 
+	const resolveReadingRow = useCallback(
+		(messageTs: number, previousIndex?: number) => {
+			if (messageTs === task?.ts) return { index: 0, messageTs }
+			const index =
+				previousIndex !== undefined && groupedMessages[previousIndex]?.ts === messageTs
+					? previousIndex
+					: groupedMessages.findIndex((message) => message.ts === messageTs)
+			if (index < 0) return undefined
+			const turn = !isPartialTranscript && completedTurnActivity.get(index)
+			// A saved position inside folded work should reopen with that turn's visible answer.
+			if (turn && !expandedTraces[traceDisclosureKey(turn)]) {
+				return { index: turn.resultIndex, messageTs: groupedMessages[turn.resultIndex].ts }
+			}
+			return { index, messageTs }
+		},
+		[task?.ts, groupedMessages, isPartialTranscript, completedTurnActivity, expandedTraces],
+	)
+
 	// Native DOM geometry keeps the scrollbar range exact while chat rows stream,
 	// expand, or load asynchronous content. This controller is the sole owner of
 	// automatic bottom pinning.
 	const {
 		scrollMode,
-		readingMessageTs,
+		readingIndex,
 		showScrollToBottom,
 		handleScrollToBottomClick,
 		releaseFollow,
@@ -3013,15 +3031,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	} = useChatScrollController({
 		taskKey: transcriptTaskKey,
 		readingTaskId: visibleCurrentTaskId,
+		resolveReadingRow,
 		preview: isPartialTranscript,
 		taskTs: task?.ts,
 		itemCount: groupedMessages.length,
 	})
-	const readingIndex = useMemo(() => {
-		if (readingMessageTs === undefined) return -1
-		if (readingMessageTs === task?.ts) return 0
-		return groupedMessages.findIndex((message) => message.ts === readingMessageTs)
-	}, [groupedMessages, readingMessageTs, task?.ts])
 	const {
 		items: renderedGroupedMessages,
 		startIndex: transcriptStartIndex,

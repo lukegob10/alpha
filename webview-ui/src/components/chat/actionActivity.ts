@@ -16,6 +16,10 @@ export interface ActionActivity {
 	memberIndices?: readonly number[]
 }
 
+interface CompletedTurnActivity extends ActionActivity {
+	resultIndex: number
+}
+
 const editTools = new Set(["editedExistingFile", "appliedDiff", "newFileCreated", "insertContent", "searchAndReplace"])
 const failureStatuses = new Set(["error", "failed", "denied", "cancelled"])
 
@@ -151,8 +155,8 @@ export function getCompletedTurnActivity(
 	messages: AlphaMessage[],
 	initialPrompt?: TranscriptPrompt,
 	currentTurnCompleted = false,
-): Map<number, ActionActivity> {
-	const byIndex = new Map<number, ActionActivity>()
+): Map<number, CompletedTurnActivity> {
+	const byIndex = new Map<number, CompletedTurnActivity>()
 	const turns = projectTranscriptTurns(messages, initialPrompt)
 	for (const turn of turns) {
 		let summaryIndex = turn.terminalStatus === "completed" ? turn.terminalIndex : undefined
@@ -176,8 +180,9 @@ export function getCompletedTurnActivity(
 				!needsVisibleAttention(messages[index]),
 		)
 		if (memberIndices.length === 0) continue
-		const activity: ActionActivity = {
+		const activity: CompletedTurnActivity = {
 			id: turn.source === "canonical" ? turn.id : messages[memberIndices[0]].ts,
+			resultIndex: summaryIndex,
 			startIndex: memberIndices[0],
 			endIndex: memberIndices[memberIndices.length - 1],
 			kind: "worked",
