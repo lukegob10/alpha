@@ -18,6 +18,7 @@ import {
 	TaskLifecycleState,
 } from "@alpha-code/types"
 
+import { version as extensionVersion } from "../../../package.json"
 import { defaultModeSlug } from "../../../shared/modes"
 import { experimentDefault } from "../../../shared/experiments"
 import type { SystemPromptFragments } from "../../prompts/system"
@@ -757,11 +758,11 @@ describe("AlphaProvider", () => {
 	})
 
 	test("shows the current release announcement once per installation without a reporting consent gate", async () => {
-		const announcementId = "december-2026-v3.2.49-turn-completion"
+		const announcementId = provider.latestAnnouncementId
 
-		expect(provider.latestAnnouncementId).toBe(announcementId)
+		expect(announcementId).toContain(`-v${extensionVersion}-`)
 
-		await provider.contextProxy.setValue("lastShownAnnouncementId", "december-2026-v3.2.46-task-completion")
+		await provider.contextProxy.setValue("lastShownAnnouncementId", "december-2026-v3.2.49-turn-completion")
 		const state = await provider.getStateToPostToWebview()
 		expect(state.shouldShowAnnouncement).toBe(true)
 		for (const key of ["telemetrySetting", "telemetryKey", "machineId"]) {
