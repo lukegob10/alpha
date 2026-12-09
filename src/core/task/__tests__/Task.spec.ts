@@ -6706,24 +6706,26 @@ describe("Alpha", () => {
 				let resultPending = false
 				mockProvider.hasPendingAgentResultNotifications = vi.fn(() => resultPending)
 				mockProvider.deliverAgentMessages = vi.fn(async (_recipient, persist) => {
-					await persist({
-						id: "automatic-turn-result",
-						senderTaskId: "child",
-						text: "Follow-up finished",
-						notification: {
-							eventId: "automatic-turn-result",
-							sequence: 1,
-							rootTaskId: task.taskId,
+					await persist([
+						{
+							id: "automatic-turn-result",
 							senderTaskId: "child",
-							senderPath: "/root/child",
-							recipientTaskId: task.taskId,
-							recipientPath: "/root",
-							kind: "result",
-							name: "agent_completed",
-							payload: { taskId: "child", status: "completed", summary: "Follow-up finished" },
-							createdAt: 1,
+							text: "Follow-up finished",
+							notification: {
+								eventId: "automatic-turn-result",
+								sequence: 1,
+								rootTaskId: task.taskId,
+								senderTaskId: "child",
+								senderPath: "/root/child",
+								recipientTaskId: task.taskId,
+								recipientPath: "/root",
+								kind: "result",
+								name: "agent_completed",
+								payload: { taskId: "child", status: "completed", summary: "Follow-up finished" },
+								createdAt: 1,
+							},
 						},
-					})
+					])
 					resultPending = false
 				})
 				const request = vi

@@ -256,10 +256,7 @@ const makeMailboxRecipient = (provider: AlphaProvider, history: ApiMessage[] = [
 		agentMessageAdmissions: new Set(),
 		agentMessageInbox: { deliver: async () => undefined, hasPending: () => false },
 		saveApiConversationHistory: vi.fn(async () => true),
-		addToApiConversationHistory: vi.fn(async (message: ApiMessage) => {
-			history.push(message)
-			return true
-		}),
+		pendingWaitAgentResultClaims: new Map(),
 	}
 	const task = Object.defineProperties(
 		Object.create(Task.prototype),
@@ -4382,7 +4379,7 @@ If complete, use attempt_completion.
 					expect(instruction).toBe("Check one more edge case")
 					await provider.deliverAgentMessages(
 						{ taskId, taskKind: "subagent", rootTaskId: parent.taskId } as any,
-						async (message) => {
+						async ([message]) => {
 							expect(message.text).toBe("PING_BEFORE_INTERRUPT")
 						},
 					)
@@ -6440,10 +6437,13 @@ If complete, use attempt_completion.
 				payload: { taskId: child.taskId, status, summary: eventId },
 			})
 		}
-		const persist = vi.fn(async (_message: { id: string; notification?: { eventId: string } }) => undefined)
+		const persist = vi.fn(
+			async (_messages: readonly { id: string; notification?: { eventId: string } }[]) => undefined,
+		)
 		await provider.deliverAgentMessages(parent as any, persist)
 		await provider.deliverAgentMessages(parent as any, persist)
-		expect(persist.mock.calls.map(([message]) => [message.id, message.notification?.eventId])).toEqual([
+		expect(persist).toHaveBeenCalledOnce()
+		expect(persist.mock.calls[0][0].map((message) => [message.id, message.notification?.eventId])).toEqual([
 			["run-one", "run-one"],
 			["run-two", "run-two"],
 			["run-failed", "run-failed"],
@@ -6474,7 +6474,7 @@ If complete, use attempt_completion.
 			objective: "Publish follow-up turns",
 			status: "completed",
 		})
-		for (const eventId of ["replay-first-turn", "replay-next-turn"]) {
+		for (const eventId of ["replay-first-turn", "legacy-wait", "replay-next-turn"]) {
 			await store.appendEvent({
 				eventId,
 				sender: child.taskId,
@@ -6484,33 +6484,175 @@ If complete, use attempt_completion.
 				payload: { taskId: child.taskId, status: "completed", summary: eventId },
 			})
 		}
+		await store.appendEvent({
+			eventId: "replay-guidance",
+			sender: child.taskId,
+			recipient: "parent-1",
+			kind: "message",
+			name: "agent_message",
+			payload: { message: "Follow the reported finding" },
+		})
 		const provider = makeProviderHarness()
 		Reflect.set(provider, "agentControlStore", store)
 		Reflect.set(provider, "agentControlStoreReady", Promise.resolve())
 		const task = makeMailboxRecipient(provider)
-		vi.mocked(task["addToApiConversationHistory"])
-			.mockImplementationOnce(async (message) => {
-				task.apiConversationHistory.push(message)
-				return true
-			})
-			.mockResolvedValueOnce(false)
+		const visibleReceipt = {
+			ts: 7,
+			type: "say" as const,
+			say: "agent_message" as const,
+			agentMessage: { id: "replay-guidance", senderTaskId: child.taskId },
+			text: "Follow the reported finding",
+			isProtected: true,
+		}
+		task["alphaMessagesHydrated"] = true
+		task.alphaMessages.push(visibleReceipt)
+		const [first, legacyWait] = store.getUnacknowledgedMailboxEntries(task.taskId)
+		task.apiConversationHistory.push({
+			role: "user",
+			input_origin: "agent",
+			agent_message_id: first.eventId,
+			content: [{ type: "text", text: serializeAgentNotification(first) }],
+		})
+		task.apiConversationHistory.push(
+			{ role: "assistant", content: [{ type: "tool_use", id: "wait", name: "wait_agent", input: {} }] },
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "wait",
+						content: JSON.stringify({ source: "managed_agent_mailbox", claimId: "old-wait" }),
+					},
+					{ type: "text", text: serializeAgentNotification(legacyWait) },
+				],
+			},
+		)
+		const prior = structuredClone(task.apiConversationHistory)
+		vi.mocked(task["saveApiConversationHistory"]).mockImplementationOnce(async () => {
+			expect(store.getUnacknowledgedMailboxEntries(task.taskId).filter((entry) => entry.claimId)).toHaveLength(4)
+			expect(task.apiConversationHistory.slice(prior.length).map((message) => message.agent_message_id)).toEqual([
+				"replay-next-turn",
+				"replay-guidance",
+			])
+			return false
+		})
 		await expect(task["deliverAgentMessages"]()).rejects.toThrow("Agent message was not persisted")
-		expect(task.apiConversationHistory.map((message) => message.agent_message_id)).toEqual(["replay-first-turn"])
+		expect(task.apiConversationHistory).toEqual(prior)
+		expect(task["saveApiConversationHistory"]).toHaveBeenCalledOnce()
 		expect(store.getUnacknowledgedMailboxEntries(task.taskId).every((entry) => !entry.claimId)).toBe(true)
 
 		const reloaded = new AgentControlStore(persistence)
 		await reloaded.initialize()
 		Reflect.set(provider, "agentControlStore", reloaded)
+		expect(task.alphaMessages).toEqual([visibleReceipt])
 		const recipient = makeMailboxRecipient(provider, structuredClone(task.apiConversationHistory))
+		recipient["alphaMessagesHydrated"] = true
+		recipient.alphaMessages.push(structuredClone(visibleReceipt))
 		await recipient["deliverAgentMessages"]()
 		await recipient["deliverAgentMessages"]()
-		expect(recipient.apiConversationHistory.map((message) => message.agent_message_id)).toEqual([
-			"replay-first-turn",
-			"replay-next-turn",
+		expect(recipient.apiConversationHistory.slice(0, prior.length)).toEqual(prior)
+		expect(recipient.apiConversationHistory.slice(prior.length)).toEqual([
+			expect.objectContaining({
+				role: "user",
+				input_origin: "agent",
+				agent_message_id: "replay-next-turn",
+				content: [{ type: "text", text: expect.stringContaining("managed_agent_notification") }],
+			}),
+			expect.objectContaining({
+				role: "user",
+				input_origin: "agent",
+				agent_message_id: "replay-guidance",
+				content: [{ type: "text", text: expect.stringContaining("Follow the reported finding") }],
+			}),
 		])
-		expect(recipient.apiConversationHistory.every((message) => message.input_origin === "agent")).toBe(true)
-		expect(reloaded.getUnacknowledgedMailboxEntries(task.taskId, { kinds: ["result"] })).toEqual([])
+		expect(recipient.alphaMessages).toEqual([visibleReceipt])
+		expect(recipient["saveApiConversationHistory"]).toHaveBeenCalledOnce()
+		expect(reloaded.getUnacknowledgedMailboxEntries(task.taskId)).toEqual([])
 	})
+
+	it.each(["cancellation", "history replacement", "owner handoff"] as const)(
+		"retains a claim across %s during the transcript commit and retries it exactly once",
+		async (interruption) => {
+			const provider = makeProviderHarness()
+			const task = makeMailboxRecipient(provider)
+			const root = await Reflect.get(provider, "ensureAgentControlRoot").call(provider, task)
+			const store = Reflect.get(provider, "agentControlStore") as AgentControlStore
+			const child = await store.createAgent({
+				taskId: "mail-sender",
+				parentTaskId: root.taskId,
+				nickname: "Child",
+				role: "review",
+				objective: "Send two reports",
+				status: "completed",
+			})
+			for (const eventId of ["receipt-one", "receipt-two"]) {
+				await store.appendEvent({
+					eventId,
+					sender: child.taskId,
+					recipient: root.taskId,
+					kind: "result",
+					name: "agent_completed",
+					payload: { taskId: child.taskId, status: "completed", summary: eventId },
+				})
+			}
+			const entries = store.getUnacknowledgedMailboxEntries(task.taskId)
+			const history = entries.map(
+				(entry): ApiMessage => ({
+					role: "user",
+					input_origin: "agent",
+					agent_message_id: entry.eventId,
+					content: [{ type: "text", text: serializeAgentNotification(entry) }],
+				}),
+			)
+			task.apiConversationHistory.push(...history)
+			vi.mocked(task["saveApiConversationHistory"]).mockResolvedValueOnce(false)
+			await expect(task["deliverAgentMessages"]()).rejects.toThrow("Agent message receipt is not durable")
+			expect(store.getUnacknowledgedMailboxEntries(task.taskId)).toHaveLength(2)
+			expect(task.apiConversationHistory).toEqual(history)
+			// Simulate one preexisting receipt on recovery. Only the second receipt is staged by this attempt.
+			task.apiConversationHistory.pop()
+			const entered = deferred()
+			const resume = deferred()
+			let current = true
+			Reflect.set(task, "isCurrentApiConversationHistoryOwner", () => current)
+			vi.mocked(task["saveApiConversationHistory"]).mockImplementationOnce(async (guard) => {
+				expect(guard?.()).toBe(true)
+				entered.resolve()
+				await resume.promise
+				return guard?.() === true
+			})
+			const delivery = task["deliverAgentMessages"]()
+			const replacementHistory: ApiMessage[] = [{ role: "user", input_origin: "human", content: "New input" }]
+			try {
+				await entered.promise
+				expect(store.getUnacknowledgedMailboxEntries(task.taskId).every((entry) => entry.claimId)).toBe(true)
+				expect(task.apiConversationHistory.map((entry) => entry.agent_message_id)).toEqual([
+					"receipt-one",
+					"receipt-two",
+				])
+				if (interruption === "cancellation") task.abort = true
+				else if (interruption === "history replacement") task.apiConversationHistory = replacementHistory
+				else current = false
+			} finally {
+				resume.resolve()
+			}
+			await expect(delivery).rejects.toThrow("Agent message delivery was cancelled")
+			expect(store.getUnacknowledgedMailboxEntries(task.taskId).map((entry) => entry.claimId)).toEqual([
+				undefined,
+				undefined,
+			])
+			if (interruption === "history replacement") expect(task.apiConversationHistory).toEqual(replacementHistory)
+			const replacement = makeMailboxRecipient(provider, structuredClone(history.slice(0, 1)))
+			await replacement["deliverAgentMessages"]()
+			expect(replacement["saveApiConversationHistory"]).toHaveBeenCalledOnce()
+			expect(replacement.apiConversationHistory.map((message) => message.agent_message_id)).toEqual([
+				"receipt-one",
+				"receipt-two",
+			])
+			expect(replacement.apiConversationHistory[1].content).toEqual(history[1].content)
+			expect(store.getUnacknowledgedMailboxEntries(task.taskId)).toEqual([])
+		},
+	)
 
 	it("honors a retained wait claim and reconciles its durable receipt before automatic delivery", async () => {
 		const provider = makeProviderHarness()
@@ -6791,9 +6933,10 @@ If complete, use attempt_completion.
 		)
 		await provider.sendMessageToAgent(parent as any, record.taskId, "Second message")
 		expect(provider.hasPendingAgentMessages(child as any)).toBe(true)
-		const persist = vi.fn(async (_message: { text: string }) => undefined)
+		const persist = vi.fn(async (_messages: readonly { text: string }[]) => undefined)
 		await provider.deliverAgentMessages(child as any, persist)
-		expect(persist.mock.calls.map(([message]) => message.text)).toEqual(["First message", "Second message"])
+		expect(persist).toHaveBeenCalledOnce()
+		expect(persist.mock.calls[0][0].map((message) => message.text)).toEqual(["First message", "Second message"])
 		expect(provider.hasPendingAgentMessages(child as any)).toBe(false)
 	})
 
@@ -6823,13 +6966,13 @@ If complete, use attempt_completion.
 		})
 		const sending = provider.sendMessageToAgent(parent as any, record.taskId, "Message after startup")
 		await started
-		const persist = vi.fn(async (_message: { text: string }) => undefined)
+		const persist = vi.fn(async (_messages: readonly { text: string }[]) => undefined)
 		await provider.deliverAgentMessages(child as any, persist)
 		expect(persist).not.toHaveBeenCalled()
 		finishAppend()
 		await sending
 		await provider.deliverAgentMessages(child as any, persist)
-		expect(persist).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "Message after startup" }))
+		expect(persist).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ text: "Message after startup" })])
 	})
 
 	it("keeps messages durable during an approval and retries failed transcript persistence without acknowledging other events", async () => {
@@ -6874,11 +7017,11 @@ If complete, use attempt_completion.
 			}),
 		).rejects.toThrow("disk failure")
 		expect(provider.hasPendingAgentMessages(child as any)).toBe(true)
-		const persist = vi.fn(async (_message: { text: string }) => undefined)
+		const persist = vi.fn(async (_messages: readonly { text: string }[]) => undefined)
 		await provider.deliverAgentMessages(child as any, persist)
-		expect(persist).toHaveBeenCalledExactlyOnceWith(
+		expect(persist).toHaveBeenCalledExactlyOnceWith([
 			expect.objectContaining({ text: "Persist me before acknowledging" }),
-		)
+		])
 		expect(store.getUnacknowledgedMailboxEntries(record.taskId, { rootTaskId: root.rootTaskId })).toEqual([
 			expect.objectContaining({ name: "unrelated_result" }),
 		])

@@ -35,6 +35,40 @@ async function createNestedTree(persistence = new InMemoryAgentControlPersistenc
 }
 
 describe("AgentControlStore nested trees", () => {
+	it("lists active descendants through finished parents without copying unrelated or finished records", async () => {
+		const { store, root, child, grandchild } = await createNestedTree()
+		await store.updateAgentStatus(child.taskId, "completed", {}, root.taskId)
+		const sibling = await store.createAgent({
+			taskId: "second-child",
+			rootTaskId: root.taskId,
+			parentTaskId: root.taskId,
+			nickname: "Another",
+			role: "explore",
+			objective: "Independent work",
+			status: "pending",
+		})
+		const foreign = await store.ensureRoot({ taskId: "other-root", status: "running" })
+		const copies = vi.spyOn(globalThis, "structuredClone")
+		try {
+			const active = store.listDescendants(root.taskId, root.taskId, "active")
+			expect(active.map((agent) => agent.taskId)).toEqual([sibling.taskId, grandchild.taskId])
+			expect(store.listDescendants(grandchild.taskId, root.taskId, "active")).toEqual([])
+			for (const [value] of copies.mock.calls) {
+				expect(value).not.toMatchObject({ taskId: child.taskId })
+				expect(value).not.toMatchObject({ taskId: foreign.taskId })
+			}
+			active[1].objective = "Caller-owned copy"
+			expect(store.getAgent(grandchild.taskId)?.objective).toBe(grandchild.objective)
+			expect(store.listDescendants(root.taskId, root.taskId).map((agent) => agent.taskId)).toEqual([
+				sibling.taskId,
+				child.taskId,
+				grandchild.taskId,
+			])
+		} finally {
+			copies.mockRestore()
+		}
+	})
+
 	it("persists immediate ancestry while deriving a stable root-scoped canonical path", async () => {
 		const { store, root, child, grandchild } = await createNestedTree()
 

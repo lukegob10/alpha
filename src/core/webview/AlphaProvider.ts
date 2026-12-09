@@ -206,6 +206,7 @@ import {
 	AgentControlStore,
 	type AgentControlTransactionOptions,
 	type ParentCommandVerificationEvidence,
+	type WorkerVerificationObservation,
 } from "../agent/AgentControlStore"
 import {
 	captureVerificationContent,
@@ -3092,8 +3093,8 @@ export class AlphaProvider
 
 		const activeStatuses: ReadonlySet<string> = new Set(["pending", "running", "cancelling"])
 		const activeAgents = this.agentControlStore
-			.listDescendants(callerRecord.taskId, rootTaskId)
-			.filter((record) => this.subagentRequiresCodeMode(record) && activeStatuses.has(record.status))
+			.listDescendants(callerRecord.taskId, rootTaskId, "active")
+			.filter((record) => this.subagentRequiresCodeMode(record))
 		const activeAgentTargets = new Map(activeAgents.map((record) => [record.taskId, record.path]))
 
 		for (const prepared of this.preparedSubagentGroups.values()) {
@@ -11160,9 +11161,12 @@ export class AlphaProvider
 			at: agent.changeSet.updatedAt,
 		})
 		const summary = this.agentControlStore.getWorkerVerificationSummary(agent.taskId, root.rootTaskId)
-		const projectionChanged = !isDeepStrictEqual(agent.parentVerification, summary)
+		const requiresParentVerification = Boolean(summary && (summary.blocking || summary.status === "required"))
+		const projectionChanged =
+			!isDeepStrictEqual(agent.parentVerification, summary) ||
+			agent.requiresParentVerification !== requiresParentVerification
 		agent.parentVerification = summary
-		agent.requiresParentVerification = Boolean(summary && (summary.blocking || summary.status === "required"))
+		agent.requiresParentVerification = requiresParentVerification
 		if (result.changed && result.obligation && result.previousStatus !== result.obligation.status) {
 			await this.publishParentVerificationTransition(parent, result.obligation)
 		}
@@ -11259,54 +11263,215 @@ export class AlphaProvider
 		)
 			return
 		await this.agentControlStoreReady
-		for (const message of parent.alphaMessages) {
-			const projectedGroup = message.subagentGroup
-			if (!projectedGroup || projectedGroup.parentTaskId !== parent.taskId) continue
-			const retainedGroup = this.preparedSubagentGroups.get(projectedGroup.groupId)?.group
-			const group =
-				retainedGroup?.parentTaskId === parent.taskId &&
-				retainedGroup.agents.length === projectedGroup.agents.length &&
-				retainedGroup.agents.every(
-					(agent, index) =>
-						agent.taskId === projectedGroup.agents[index]?.taskId &&
-						agent.changeSet?.id === projectedGroup.agents[index]?.changeSet?.id,
-				)
-					? retainedGroup
-					: projectedGroup
-			let changed = !isDeepStrictEqual(group, projectedGroup)
-			for (const agent of group.agents) {
-				if (agent.role !== "worker" || !agent.changeSet) continue
-				const capturedChangeSet = agent.changeSet
-				try {
-					const artifact = await managedSubagentWorktreeService.load(
-						this.context.globalStorageUri.fsPath,
-						capturedChangeSet.id,
-					)
-					// Apply/Discard can settle while this read is pending. Its newer
-					// artifact and ledger projection own this agent, not the stale read.
-					if (agent.changeSet !== capturedChangeSet) continue
-					const recoveredChangeSet = this.toSubagentChangeSetState(artifact)
-					if (!isDeepStrictEqual(agent.changeSet, recoveredChangeSet)) {
-						agent.changeSet = recoveredChangeSet
-						await this.updateWorkerChangeSetHistory(
-							agent.taskId,
-							recoveredChangeSet,
-							options.deferPublication ? { broadcast: false } : undefined,
-						)
-						if (options.deferPublication) this.scheduleParentVerificationProjection(parent, agent.taskId)
-						changed = true
-					}
-				} catch {
-					// The transcript remains useful when an older artifact has already been cleaned up.
+		for (let start = 0; start < parent.alphaMessages.length; ) {
+			const messages = parent.alphaMessages
+			// Bound both work and retained references; sparse transcript messages cost only an identity check.
+			let end = start
+			const groups: SubagentGroupState[] = []
+			while (end < messages.length && groups.length < 16) {
+				const group = messages[end++].subagentGroup
+				if (group?.parentTaskId === parent.taskId) groups.push(group)
+			}
+			if (!groups.length) {
+				start = end
+				continue
+			}
+			const readChangeSets = new Map<SubagentGroupState["agents"][number], SubagentChangeSetState>()
+			const stillCurrent = () => {
+				if (messages !== parent.alphaMessages) return false
+				let index = 0
+				for (let i = start; i < end; i++) {
+					const group = messages[i]?.subagentGroup
+					if (group?.parentTaskId === parent.taskId && groups[index++] !== group) return false
 				}
-				changed = (await this.recordWorkerVerificationObligation(parent, group, agent)) || changed
+				return index === groups.length
 			}
-			if (changed) {
-				if (options.deferPublication) {
-					await parent.upsertSubagentGroup(group, undefined, options)
-					this.scheduleParentVerificationProjection(parent)
-				} else await parent.upsertSubagentGroup(group)
+			if (
+				!(
+					parent.taskKind === "primary" &&
+					this.getAgentControlRootTaskId(parent) === parent.taskId &&
+					this.agentControlStore.usesDurableTransactions &&
+					(await this.confirmUnchangedWorkerGroups(parent, groups, stillCurrent, readChangeSets))
+				)
+			) {
+				for (let i = start; i < end && messages === parent.alphaMessages; i++) {
+					const group = messages[i]?.subagentGroup
+					if (group?.parentTaskId !== parent.taskId) continue
+					const sameTranscript = () => messages === parent.alphaMessages
+					const sameRow = () => sameTranscript() && messages[i]?.subagentGroup === group
+					const canPublish = (updated: SubagentGroupState) =>
+						sameTranscript() &&
+						(messages[i]?.subagentGroup === group || isDeepStrictEqual(messages[i]?.subagentGroup, updated))
+					await this.reconcileWorkerVerificationGroup(
+						parent,
+						group,
+						options,
+						readChangeSets,
+						sameRow,
+						canPublish,
+					)
+					// Reconcile a replacement row, including a newer proposal with the same group ID.
+					if (sameTranscript() && messages[i]?.subagentGroup !== group) i--
+				}
 			}
+			// Rewind and hydration can replace the transcript during an artifact read.
+			start = messages === parent.alphaMessages ? end : 0
+		}
+	}
+
+	private getWorkerVerificationGroup(parent: Task, projectedGroup: SubagentGroupState): SubagentGroupState {
+		const retainedGroup = this.preparedSubagentGroups.get(projectedGroup.groupId)?.group
+		return retainedGroup?.parentTaskId === parent.taskId &&
+			retainedGroup.agents.length === projectedGroup.agents.length &&
+			retainedGroup.agents.every(
+				(agent, index) =>
+					agent.taskId === projectedGroup.agents[index]?.taskId &&
+					agent.changeSet?.id === projectedGroup.agents[index]?.changeSet?.id,
+			)
+			? retainedGroup
+			: projectedGroup
+	}
+
+	/** Only skip ordered reconciliation when the artifacts, live projections and current durable ledger all agree. */
+	private async confirmUnchangedWorkerGroups(
+		parent: Task,
+		groups: readonly SubagentGroupState[],
+		stillCurrent: () => boolean,
+		readChangeSets: Map<SubagentGroupState["agents"][number], SubagentChangeSetState>,
+	): Promise<boolean> {
+		const collect = () => {
+			const checks: Array<{
+				agent: SubagentGroupState["agents"][number]
+				observation: WorkerVerificationObservation
+			}> = []
+			for (const projected of groups) {
+				const group = this.getWorkerVerificationGroup(parent, projected)
+				if (!isDeepStrictEqual(group, projected)) return
+				for (const agent of group.agents) {
+					if (agent.role !== "worker" || !agent.changeSet) continue
+					if (!agent.changeSet.changedFiles.length || checks.length >= 32) return
+					checks.push({
+						agent,
+						observation: {
+							workerTaskId: agent.taskId,
+							workerNickname: agent.nickname,
+							groupId: group.groupId,
+							changeSet: agent.changeSet,
+							summary: agent.parentVerification,
+							requiresParentVerification: agent.requiresParentVerification,
+						},
+					})
+				}
+			}
+			return checks
+		}
+		const checks = collect()
+		if (!checks?.length) return false
+		const observations = checks.map((check) => structuredClone(check.observation))
+		const current = () => {
+			const live = stillCurrent() ? collect() : undefined
+			return (
+				live?.length === checks.length &&
+				live.every(
+					(check, i) =>
+						check.agent === checks[i].agent &&
+						check.observation.changeSet === checks[i].observation.changeSet &&
+						isDeepStrictEqual(check.observation, observations[i]),
+				)
+			)
+		}
+		for (const [index, { agent, observation }] of checks.entries()) {
+			const changeSet = observation.changeSet
+			if (agent.changeSet !== changeSet) return false
+			readChangeSets.set(agent, changeSet)
+			try {
+				const artifact = await managedSubagentWorktreeService.load(
+					this.context.globalStorageUri.fsPath,
+					changeSet.id,
+				)
+				if (
+					agent.changeSet !== changeSet ||
+					!this.isWorkerVerificationArtifact(artifact, observation, agent) ||
+					!isDeepStrictEqual(observations[index].changeSet, this.toSubagentChangeSetState(artifact))
+				)
+					return false
+			} catch {
+				// Let ordered recovery handle a missing or invalid artifact at the original position.
+				return false
+			}
+		}
+		const prerequisite = this.agentControlRootStatusWrites.get(parent.taskId)
+		const options = await this.agentControlStore.waitForTransactionPrerequisite(prerequisite)
+		if (!current()) return false
+		const unchanged = await this.agentControlStore.confirmWorkerVerificationObservations(
+			{ taskId: parent.taskId, nickname: "root", objective: parent.metadata?.task ?? "", status: "running" },
+			observations,
+			options,
+		)
+		return unchanged && !this.agentControlRootStatusWrites.get(parent.taskId) && current()
+	}
+
+	private isWorkerVerificationArtifact(
+		artifact: ManagedWorkerArtifact,
+		group: Pick<SubagentGroupState, "groupId">,
+		agent: SubagentGroupState["agents"][number],
+	): boolean {
+		return (
+			artifact.id === agent.changeSet?.id &&
+			artifact.taskId === agent.taskId &&
+			(artifact.groupId === undefined || artifact.groupId === group.groupId)
+		)
+	}
+
+	private async reconcileWorkerVerificationGroup(
+		parent: Task,
+		projectedGroup: SubagentGroupState,
+		options: { deferPublication?: boolean },
+		readChangeSets: Map<SubagentGroupState["agents"][number], SubagentChangeSetState>,
+		sameRow: () => boolean,
+		canPublish: (updated: SubagentGroupState) => boolean,
+	): Promise<void> {
+		const group = this.getWorkerVerificationGroup(parent, projectedGroup)
+		const isCurrent = () => sameRow() && this.getWorkerVerificationGroup(parent, projectedGroup) === group
+		let changed = !isDeepStrictEqual(group, projectedGroup)
+		for (const agent of group.agents) {
+			if (agent.role !== "worker" || !agent.changeSet) continue
+			const capturedChangeSet = agent.changeSet
+			// A concurrent Apply/Discard that replaced an already observed row owns its newer projection.
+			if (readChangeSets.has(agent) && readChangeSets.get(agent) !== capturedChangeSet) continue
+			const artifact = await managedSubagentWorktreeService
+				.load(this.context.globalStorageUri.fsPath, capturedChangeSet.id)
+				.catch(() => undefined)
+			if (!isCurrent()) return
+			if (agent.changeSet !== capturedChangeSet) continue
+			if (artifact && !this.isWorkerVerificationArtifact(artifact, group, agent)) {
+				throw new Error(
+					`Worker verification artifact ${capturedChangeSet.id} does not match its recorded Worker and group`,
+				)
+			}
+			try {
+				const recoveredChangeSet = artifact && this.toSubagentChangeSetState(artifact)
+				if (recoveredChangeSet && !isDeepStrictEqual(agent.changeSet, recoveredChangeSet)) {
+					agent.changeSet = recoveredChangeSet
+					await this.updateWorkerChangeSetHistory(
+						agent.taskId,
+						recoveredChangeSet,
+						options.deferPublication ? { broadcast: false } : undefined,
+					)
+					if (options.deferPublication) this.scheduleParentVerificationProjection(parent, agent.taskId)
+					changed = true
+				}
+			} catch {
+				// The transcript remains useful when an older artifact has already been cleaned up.
+			}
+			if (!isCurrent()) return
+			changed = (await this.recordWorkerVerificationObligation(parent, group, agent)) || changed
+		}
+		if (changed && isCurrent()) {
+			if (options.deferPublication) {
+				await parent.upsertSubagentGroup(group, () => canPublish(group), options)
+				this.scheduleParentVerificationProjection(parent)
+			} else await parent.upsertSubagentGroup(group, () => canPublish(group))
 		}
 	}
 
@@ -11743,11 +11908,7 @@ export class AlphaProvider
 			root.rootTaskId,
 			parent.getActiveBackgroundCommandExecutionIds?.() ?? [],
 		)
-		const activeDescendants = this.agentControlStore
-			.listDescendants(parent.taskId, root.rootTaskId)
-			.filter((record) =>
-				(["pending", "running", "cancelling"] as AgentLifecycleStatus[]).includes(record.status),
-			)
+		const activeDescendants = this.agentControlStore.listDescendants(parent.taskId, root.rootTaskId, "active")
 		const unacknowledgedResults = this.agentControlStore
 			.getUnacknowledgedMailboxEntries(parent.taskId, {
 				rootTaskId: root.rootTaskId,
@@ -12417,7 +12578,10 @@ export class AlphaProvider
 	}
 
 	/** Called at an authorized model-step boundary; a final answer does not wake this consumer. */
-	public async deliverAgentMessages(task: Task, persist: (message: AgentMessage) => Promise<void>): Promise<void> {
+	public async deliverAgentMessages(
+		task: Task,
+		persist: (messages: readonly AgentMessage[]) => Promise<void>,
+	): Promise<void> {
 		await this.agentControlStoreReady
 		const rootTaskId = this.getAgentControlRootTaskId(task)
 		if (!this.agentControlStore.getAgent(task.taskId, rootTaskId)) return
@@ -12433,10 +12597,10 @@ export class AlphaProvider
 		})
 		if (!claim.entries.length) return
 		try {
-			for (const entry of claim.entries) {
+			const messages = claim.entries.map((entry): AgentMessage => {
 				if (entry.kind === "result") {
 					if (!entry.senderTaskId) throw new Error("Invalid agent result sender")
-					await persist({
+					return {
 						id: entry.eventId,
 						senderTaskId: entry.senderTaskId,
 						text:
@@ -12444,13 +12608,13 @@ export class AlphaProvider
 								? entry.payload.summary
 								: entry.name,
 						notification: entry,
-					})
-					continue
+					}
 				}
 				const text = entry.payload?.message
 				if (typeof text !== "string" || !entry.senderTaskId) throw new Error("Invalid agent mailbox message")
-				await persist({ id: entry.eventId, senderTaskId: entry.senderTaskId, text })
-			}
+				return { id: entry.eventId, senderTaskId: entry.senderTaskId, text }
+			})
+			await persist(messages)
 		} catch (error) {
 			await this.agentControlStore.settleMailboxClaim(task.taskId, claim.claimId, "release", rootTaskId)
 			throw error
@@ -12966,11 +13130,7 @@ export class AlphaProvider
 		targetStopReason: "cancelled" | "parent_cancelled" | "ancestor_cancelled" = "parent_cancelled",
 		targetCancellationAlreadyRequested = false,
 	): Promise<{ targetCancelled: boolean; descendantTaskIds: string[] }> {
-		const descendants = this.agentControlStore
-			.listDescendants(target.taskId, target.rootTaskId)
-			.filter((record) =>
-				(["pending", "running", "cancelling"] as AgentLifecycleStatus[]).includes(record.status),
-			)
+		const descendants = this.agentControlStore.listDescendants(target.taskId, target.rootTaskId, "active")
 		const ordered = [...descendants, target].sort(
 			(left, right) => right.path.split("/").length - left.path.split("/").length,
 		)
@@ -13004,10 +13164,7 @@ export class AlphaProvider
 		if (!this.agentControlStore.getAgent(taskId, rootTaskId)) return []
 		return this.captureManagedAgentCancellationTargets(
 			this.agentControlStore
-				.listDescendants(taskId, rootTaskId)
-				.filter((record) =>
-					(["pending", "running", "cancelling"] as AgentLifecycleStatus[]).includes(record.status),
-				)
+				.listDescendants(taskId, rootTaskId, "active")
 				.sort((left, right) => right.path.split("/").length - left.path.split("/").length),
 		)
 	}
@@ -13046,10 +13203,7 @@ export class AlphaProvider
 		const descendants = targets
 			? targets.map(({ record }) => record)
 			: this.agentControlStore
-					.listDescendants(taskId, rootTaskId)
-					.filter((record) =>
-						(["pending", "running", "cancelling"] as AgentLifecycleStatus[]).includes(record.status),
-					)
+					.listDescendants(taskId, rootTaskId, "active")
 					.sort((left, right) => right.path.split("/").length - left.path.split("/").length)
 		await this.cancelManagedAgentRecords(
 			taskId,
@@ -16312,11 +16466,7 @@ export class AlphaProvider
 				this.agentControlRootStatusWrites.has(id)
 			)
 				return false
-			if (
-				this.agentControlStore
-					.listDescendants(id, this.getAgentControlRootTaskId(task))
-					.some((child) => ["pending", "running", "cancelling"].includes(child.status))
-			)
+			if (this.agentControlStore.listDescendants(id, this.getAgentControlRootTaskId(task), "active").length > 0)
 				return false
 			return !this.getHostProviders().some(
 				(provider) =>
@@ -16393,9 +16543,7 @@ export class AlphaProvider
 					this.asyncSubagentRunManager.getRunId(taskId) === runId &&
 					!this.subagentDescriptors.get(taskId)?.runtimeCleanupFailed &&
 					(!task || task.canUnloadSubagentRuntime()) &&
-					!this.agentControlStore
-						.listDescendants(taskId, record.rootTaskId)
-						.some((child) => ["pending", "running", "cancelling"].includes(child.status)) &&
+					this.agentControlStore.listDescendants(taskId, record.rootTaskId, "active").length === 0 &&
 					(!task ||
 						!this.getHostProviders().some(
 							(provider) =>

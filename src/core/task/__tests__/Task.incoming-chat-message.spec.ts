@@ -52,10 +52,7 @@ describe("incoming chat presentation", () => {
 			enqueueAlphaMessagesSave: enqueue,
 			emit: vi.fn(),
 			saveApiConversationHistory: vi.fn(async () => true),
-			addToApiConversationHistory: vi.fn(async (message: ApiMessage) => {
-				history.push(message)
-				return true
-			}),
+			pendingWaitAgentResultClaims: new Map(),
 			...overrides,
 		}) as Task
 		return { task, inbox, provider, saved, enqueue, history }

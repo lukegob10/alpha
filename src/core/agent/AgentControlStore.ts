@@ -1213,6 +1213,16 @@ export interface EnsureRootInput {
 	snapshot?: AgentRuntimeSnapshot
 }
 
+/** A projected Worker receipt to compare only within a freshly owned root transaction. */
+export interface WorkerVerificationObservation {
+	workerTaskId: string
+	workerNickname: string
+	groupId: string
+	changeSet: SubagentChangeSetState
+	summary?: ParentVerificationSummary
+	requiresParentVerification?: boolean
+}
+
 export interface CreateAgentInput {
 	taskId: string
 	parentTaskId: string
@@ -1796,40 +1806,89 @@ export class AgentControlStore {
 
 	/** Register the primary parent even when it is not managed as a subagent run. */
 	async ensureRoot(input: EnsureRootInput, options?: AgentControlTransactionOptions): Promise<AgentRecord> {
-		return this.transact((draft) => {
-			const existing = draft.agents.find((record) => record.taskId === input.taskId)
-			if (existing) {
-				if (existing.role !== "root" || existing.rootTaskId !== input.taskId || existing.path !== "/root") {
-					throw new Error(`Task ${input.taskId} is already registered as a non-root agent`)
-				}
-				this.assertRecordOwned(draft, existing, "operate this root task")
-				this.claimRecordOwnership(existing)
-				return clone(existing)
-			}
+		return this.transact((draft) => clone(this.ensureRootInDraft(draft, input)), options)
+	}
 
-			this.assertTaskIdAvailable(draft, input.taskId)
-			const timestamp = this.now()
-			const status = input.status ?? "running"
-			const record: AgentRecord = {
-				taskId: input.taskId,
-				path: "/root",
-				rootTaskId: input.taskId,
-				groupId: input.groupId,
-				nickname: input.nickname?.trim() || "root",
-				role: "root",
-				objective: input.objective ?? "",
-				status,
-				createdAt: timestamp,
-				updatedAt: timestamp,
-				startedAt: status === "running" ? timestamp : undefined,
-				interruptedAt: status === "interrupted" ? timestamp : undefined,
-				...(this.hasOwnerLeases() && ACTIVE_STATUSES.has(status)
-					? { runtimeOwnerId: this.runtimeOwnerId }
-					: {}),
-				snapshot: input.snapshot ? clone(input.snapshot) : undefined,
+	private ensureRootInDraft(draft: AgentControlState, input: EnsureRootInput): AgentRecord {
+		const existing = draft.agents.find((record) => record.taskId === input.taskId)
+		if (existing) {
+			if (existing.role !== "root" || existing.rootTaskId !== input.taskId || existing.path !== "/root") {
+				throw new Error(`Task ${input.taskId} is already registered as a non-root agent`)
 			}
-			draft.agents.push(record)
-			return clone(record)
+			this.assertRecordOwned(draft, existing, "operate this root task")
+			this.claimRecordOwnership(existing)
+			return existing
+		}
+
+		this.assertTaskIdAvailable(draft, input.taskId)
+		const timestamp = this.now()
+		const status = input.status ?? "running"
+		const record: AgentRecord = {
+			taskId: input.taskId,
+			path: "/root",
+			rootTaskId: input.taskId,
+			groupId: input.groupId,
+			nickname: input.nickname?.trim() || "root",
+			role: "root",
+			objective: input.objective ?? "",
+			status,
+			createdAt: timestamp,
+			updatedAt: timestamp,
+			startedAt: status === "running" ? timestamp : undefined,
+			interruptedAt: status === "interrupted" ? timestamp : undefined,
+			...(this.hasOwnerLeases() && ACTIVE_STATUSES.has(status) ? { runtimeOwnerId: this.runtimeOwnerId } : {}),
+			snapshot: input.snapshot ? clone(input.snapshot) : undefined,
+		}
+		draft.agents.push(record)
+		return record
+	}
+
+	get usesDurableTransactions(): boolean {
+		return this.persistence.withTransaction !== undefined
+	}
+
+	/**
+	 * Certify a no-op at one durable read, including the same root ownership check/adoption
+	 * as ordinary reconciliation. Real transitions still use the ordered per-Worker writer.
+	 */
+	async confirmWorkerVerificationObservations(
+		root: EnsureRootInput,
+		observations: readonly WorkerVerificationObservation[],
+		options?: AgentControlTransactionOptions,
+	): Promise<boolean> {
+		return this.transact((draft) => {
+			this.ensureRootInDraft(draft, root)
+			return observations.every((item) => {
+				const id = parentVerificationObligationId(item.changeSet.id)
+				const obligation = draft.verificationObligations.find((row) => row.id === id)
+				if (!obligation) return false
+				const worker = this.resolveRecord(draft, item.workerTaskId, root.taskId)
+				const input = {
+					rootTaskId: root.taskId,
+					parentTaskId: root.taskId,
+					workerTaskId: item.workerTaskId,
+					workerNickname: item.workerNickname,
+					workerPath: worker?.path,
+					groupId: item.groupId,
+					changeSet: item.changeSet,
+				}
+				if (
+					!this.matchesVerificationIdentity(obligation, input) ||
+					this.changeSetWouldAdvance(obligation, input)
+				)
+					return false
+				const summary = summarizeParentVerification(
+					this.selectVerificationObligations(draft, {
+						rootTaskId: root.taskId,
+						workerTaskId: item.workerTaskId,
+					}),
+				)
+				return (
+					isDeepStrictEqual(item.summary, summary) &&
+					item.requiresParentVerification ===
+						Boolean(summary && (summary.blocking || summary.status === "required"))
+				)
+			})
 		}, options)
 	}
 
@@ -2117,34 +2176,34 @@ export class AgentControlStore {
 		return this.listAgents({ rootTaskId: parentRecord.rootTaskId, parentTaskId: parentRecord.taskId })
 	}
 
-	/** Return the complete retained subtree below an open agent in stable parent-before-child order. */
-	listDescendants(parent: string, rootTaskId?: string): AgentRecord[] {
-		const parentRecord = this.getAgent(parent, rootTaskId)
+	/** Return detached records in stable parent-before-child order, including active descendants of idle parents. */
+	listDescendants(parent: string, rootTaskId?: string, selection: "all" | "active" = "all"): AgentRecord[] {
+		this.assertInitialized()
+		const parentRecord = this.resolveRecord(this.state, parent, rootTaskId)
 		if (!parentRecord) {
 			throw new Error(`Unknown parent agent target: ${parent}`)
 		}
 
-		const records = this.listAgents({ rootTaskId: parentRecord.rootTaskId })
 		const byParent = new Map<string, AgentRecord[]>()
-		for (const record of records) {
-			if (!record.parentTaskId) continue
-			const children = byParent.get(record.parentTaskId) ?? []
-			children.push(record)
-			byParent.set(record.parentTaskId, children)
-		}
-		for (const children of byParent.values()) {
-			children.sort((left, right) => left.path.localeCompare(right.path))
+		for (const record of this.state.agents) {
+			if (record.rootTaskId !== parentRecord.rootTaskId || !record.parentTaskId) continue
+			const children = byParent.get(record.parentTaskId)
+			if (children) children.push(record)
+			else byParent.set(record.parentTaskId, [record])
 		}
 
 		const descendants: AgentRecord[] = []
 		const visit = (taskId: string) => {
-			for (const child of byParent.get(taskId) ?? []) {
-				descendants.push(child)
+			const children = byParent.get(taskId)
+			if (!children) return
+			children.sort((left, right) => left.path.localeCompare(right.path) || left.createdAt - right.createdAt)
+			for (const child of children) {
+				if (selection === "all" || ACTIVE_STATUSES.has(child.status)) descendants.push(clone(child))
 				visit(child.taskId)
 			}
 		}
 		visit(parentRecord.taskId)
-		return descendants.map(clone)
+		return descendants
 	}
 
 	isDescendant(parent: string, candidate: string, rootTaskId?: string): boolean {
@@ -2172,12 +2231,21 @@ export class AgentControlStore {
 		} = {},
 	): ParentVerificationObligation[] {
 		this.assertInitialized()
-		return this.state.verificationObligations
+		return this.selectVerificationObligations(this.state, options).map(clone)
+	}
+	private selectVerificationObligations(
+		state: AgentControlState,
+		options: {
+			rootTaskId?: string
+			parentTaskId?: string
+			workerTaskId?: string
+		} = {},
+	): ParentVerificationObligation[] {
+		return state.verificationObligations
 			.filter((item) => !options.rootTaskId || item.rootTaskId === options.rootTaskId)
 			.filter((item) => !options.parentTaskId || item.parentTaskId === options.parentTaskId)
 			.filter((item) => !options.workerTaskId || item.workerTaskId === options.workerTaskId)
 			.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
-			.map(clone)
 	}
 
 	getWorkerVerificationSummary(workerTaskId: string, rootTaskId?: string): ParentVerificationSummary | undefined {
@@ -2889,15 +2957,22 @@ export class AgentControlStore {
 		obligation: ParentVerificationObligation,
 		input: RecordWorkerChangeSetInput,
 	): void {
-		if (
-			obligation.changeSetId !== input.changeSet.id ||
-			obligation.rootTaskId !== input.rootTaskId ||
-			obligation.parentTaskId !== input.parentTaskId ||
-			obligation.workerTaskId !== input.workerTaskId ||
-			obligation.groupId !== input.groupId
-		) {
+		if (!this.matchesVerificationIdentity(obligation, input)) {
 			throw new Error(`Verification obligation ${obligation.id} was reused with different identity`)
 		}
+	}
+
+	private matchesVerificationIdentity(
+		obligation: ParentVerificationObligation,
+		input: RecordWorkerChangeSetInput,
+	): boolean {
+		return (
+			obligation.changeSetId === input.changeSet.id &&
+			obligation.rootTaskId === input.rootTaskId &&
+			obligation.parentTaskId === input.parentTaskId &&
+			obligation.workerTaskId === input.workerTaskId &&
+			obligation.groupId === input.groupId
+		)
 	}
 
 	async appendEvent(input: AppendAgentMailboxEventInput): Promise<AppendAgentMailboxEventResult> {

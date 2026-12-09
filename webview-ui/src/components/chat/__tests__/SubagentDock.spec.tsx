@@ -168,7 +168,7 @@ describe("SubagentDock", () => {
 			)
 
 		for (let tick = 0; tick < 20; tick++) refreshProjection(tick)
-		expect(groupCardRenders.count).toBe(30)
+		expect(groupCardRenders.count).toBe(0)
 		expect(capabilityRequests()).toHaveLength(0)
 		expect(screen.getByText("30 sub-agents")).toBeVisible()
 		expect(screen.getByText("30 change sets available")).toBeVisible()
@@ -177,8 +177,61 @@ describe("SubagentDock", () => {
 		await user.click(screen.getByRole("button", { name: "Show sub-agents" }))
 		expect(capabilityRequests()).toHaveLength(30)
 		for (let tick = 20; tick < 40; tick++) refreshProjection(tick)
+		expect(groupCardRenders.count).toBe(30)
 		expect(capabilityRequests()).toHaveLength(30)
 		expect(screen.getByRole("button", { name: /Open Worker 29 · Completed/ })).toBeVisible()
+	})
+
+	it("only renders changed cards in an open dock and uses the current navigation handler", async () => {
+		const user = userEvent.setup()
+		const groups = [group(), group({ groupId: "second", agents: [agent({ taskId: "child-2", nickname: "Pine" })] })]
+		const projected = projection()
+		const onShowTask = vi.fn()
+		const props = { groups, parentTaskId: "parent-1", onShowTask }
+		const { rerender } = render(<SubagentDock {...props} projection={projected} />)
+		await user.click(screen.getByRole("button", { name: "Show sub-agents" }))
+		groupCardRenders.count = 0
+
+		const refreshed = { ...projected, observedAt: 7, nodes: projected.nodes.map((node) => ({ ...node })) }
+		rerender(<SubagentDock {...props} projection={refreshed} />)
+		expect(groupCardRenders.count).toBe(0)
+
+		const waiting = {
+			...refreshed,
+			nodes: refreshed.nodes.map((node, index) =>
+				index
+					? node
+					: {
+							...node,
+							attention: { kind: "input" as const, label: "Waiting for input" },
+						},
+			),
+		}
+		rerender(<SubagentDock {...props} projection={waiting} />)
+		expect(groupCardRenders.count).toBe(1)
+		expect(screen.getByRole("button", { name: /Open Maple · Working · 1 awaiting input/ })).toBeVisible()
+
+		const newerGroups = [
+			groups[0],
+			{ ...groups[1], agents: [{ ...groups[1].agents[0], usage: { durationMs: 100 } }] },
+		]
+		rerender(<SubagentDock {...props} groups={newerGroups} projection={waiting} />)
+		expect(groupCardRenders.count).toBe(2)
+
+		const renamed = { ...groups[1].agents[0], taskId: "child-3", nickname: "Ash" }
+		const reordered = [{ ...groups[1], agents: [renamed, newerGroups[1].agents[0]] }, groups[0]]
+		rerender(<SubagentDock {...props} groups={reordered} projection={waiting} />)
+		expect(groupCardRenders.count).toBe(3)
+		expect(
+			screen
+				.getAllByRole("button", { name: /^Open (Ash|Pine|Maple)/ })
+				.map((button) => button.getAttribute("aria-label")),
+		).toEqual([expect.stringContaining("Ash"), expect.stringContaining("Pine"), expect.stringContaining("Maple")])
+		const nextShowTask = vi.fn()
+		rerender(<SubagentDock {...props} groups={reordered} projection={waiting} onShowTask={nextShowTask} />)
+		await user.click(screen.getByRole("button", { name: /Open Ash/ }))
+		expect(nextShowTask).toHaveBeenCalledWith("child-3")
+		expect(onShowTask).not.toHaveBeenCalled()
 	})
 
 	it("refreshes collapsed summaries and reopens with the latest status and attention", async () => {

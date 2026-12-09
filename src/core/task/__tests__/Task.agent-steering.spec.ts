@@ -61,10 +61,7 @@ describe("Task durable independent-agent steering", () => {
 			handleWebviewAskResponse: vi.fn(),
 			emit: vi.fn(),
 			saveApiConversationHistory: vi.fn(async () => true),
-			addToApiConversationHistory: vi.fn(async (message: ApiMessage) => {
-				history.push(message)
-				return true
-			}),
+			pendingWaitAgentResultClaims: new Map(),
 			...overrides,
 		}) as Task
 		const provider = Object.assign(Object.create(AlphaProvider.prototype), {
@@ -123,9 +120,9 @@ describe("Task durable independent-agent steering", () => {
 	it("persists the actual guidance once with agent provenance and its receipt at the next step", async () => {
 		const { child, inbox, history, steer } = fixture()
 		await steer()
-		const message = vi.mocked(child["addToApiConversationHistory"])
+		const save = vi.mocked(child["saveApiConversationHistory"])
 		await child["deliverAgentMessages"]()
-		expect(message).toHaveBeenCalledOnce()
+		expect(save).toHaveBeenCalledOnce()
 		expect(history).toEqual([
 			{ role: "user", input_origin: "human", content: "Inspect safely" },
 			expect.objectContaining({ input_origin: "agent", agent_message_id: expect.any(String) }),
@@ -154,15 +151,11 @@ describe("Task durable independent-agent steering", () => {
 	it("retries a failed transcript commit with the same receipt without duplicating guidance", async () => {
 		const { child, inbox, history, steer } = fixture()
 		await steer()
-		vi.mocked(child["addToApiConversationHistory"]).mockImplementationOnce(async (message) => {
-			history.push(message)
-			return false
-		})
+		vi.mocked(child["saveApiConversationHistory"]).mockResolvedValueOnce(false)
 		await expect(child["deliverAgentMessages"]()).rejects.toThrow("Agent message was not persisted")
 		expect(inbox.hasPending()).toBe(true)
 		await child["deliverAgentMessages"]()
-		expect(child["addToApiConversationHistory"]).toHaveBeenCalledOnce()
-		expect(child["saveApiConversationHistory"]).toHaveBeenCalledOnce()
+		expect(child["saveApiConversationHistory"]).toHaveBeenCalledTimes(2)
 		expect(history.filter((message) => message.agent_message_id)).toHaveLength(1)
 		expect(inbox.hasPending()).toBe(false)
 	})

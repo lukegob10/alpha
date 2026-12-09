@@ -443,6 +443,10 @@ export const mergeExtensionState = (
 	// Note that we completely replace the previous apiConfiguration and customSupportPrompts objects
 	// with new ones since the state that is broadcast is the entire objects so merging is not necessary.
 	const acceptedApiConfiguration = acceptedTaskSnapshot ? apiConfiguration : undefined
+	// Session posts cross the webview bridge with a new view object even when navigation did not change.
+	if (rest.currentView && shallowRecordsEqual(prevState.currentView, rest.currentView)) {
+		rest.currentView = prevState.currentView
+	}
 	const mergedState = {
 		...rest,
 		alphaMessagesPreview: receivedTranscript
@@ -530,7 +534,7 @@ function pickShellSnapshot(value: ExtensionStateContextType): Record<string, unk
 	return snapshot
 }
 
-function shellSnapshotsEqual(left: Record<string, unknown> | undefined, right: Record<string, unknown>): boolean {
+function shallowRecordsEqual(left: Record<string, unknown> | undefined, right: Record<string, unknown>): boolean {
 	if (left === right) {
 		return true
 	}
@@ -1260,7 +1264,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 	}
 
 	const shellSnapshot = pickShellSnapshot(contextValue)
-	if (!shellValueRef.current || !shellSnapshotsEqual(shellSnapshotRef.current, shellSnapshot)) {
+	if (!shellValueRef.current || !shallowRecordsEqual(shellSnapshotRef.current, shellSnapshot)) {
 		shellSnapshotRef.current = shellSnapshot
 		shellValueRef.current = omitTranscriptState(contextValue)
 	}

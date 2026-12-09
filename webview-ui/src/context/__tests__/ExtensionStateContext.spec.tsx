@@ -2729,6 +2729,59 @@ describe("mergeExtensionState", () => {
 })
 
 describe("shell state isolation", () => {
+	it("keeps equivalent task views stable across session posts and publishes real navigation and mode changes", () => {
+		let renders = 0
+		const ShellProbe = () => {
+			const { currentView, mode } = useShellState()
+			renders++
+			return (
+				<div data-testid="shell-view">
+					{currentView?.type === "task" ? currentView.taskId : currentView?.type} {mode}
+				</div>
+			)
+		}
+		render(
+			<ExtensionStateContextProvider>
+				<ShellProbe />
+			</ExtensionStateContextProvider>,
+		)
+		let seq = 0
+		const session = (taskId?: string, mode: "code" | "architect" = "code") => {
+			act(() => {
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: {
+							type: "state",
+							state: {
+								taskStateSeq: ++seq,
+								currentView: taskId ? { type: "task", taskId } : { type: "newTaskDraft" },
+								currentTaskId: taskId,
+								liveTaskIds: taskId ? [taskId] : [],
+								liveTasksById: {},
+								mode,
+							},
+						},
+					}),
+				)
+			})
+		}
+		session("parent")
+		const selected = renders
+		session("parent")
+		expect(renders).toBe(selected)
+		session("parent", "architect")
+		expect(screen.getByTestId("shell-view")).toHaveTextContent("parent architect")
+		session("child")
+		expect(screen.getByTestId("shell-view")).toHaveTextContent("child code")
+		session()
+		expect(screen.getByTestId("shell-view")).toHaveTextContent("newTaskDraft code")
+		const draft = renders
+		session()
+		expect(renders).toBe(draft)
+		session("parent")
+		expect(screen.getByTestId("shell-view")).toHaveTextContent("parent code")
+	})
+
 	it("does not re-render shell consumers when only the transcript updates", () => {
 		let shellRenderCount = 0
 		const ShellProbe = () => {

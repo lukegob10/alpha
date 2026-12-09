@@ -14,7 +14,7 @@ import { ManagedAgentTree } from "@/components/agents/ManagedAgentTree"
 import { buildManagedAgentTreeModel, dedupeManagedAgentGroups } from "@/components/agents/managedAgentTreeAdapter"
 import { getSubagentAttentionKey, hasPendingSubagentApproval } from "@/components/agents/SubagentTaskLink"
 
-import { SubagentGroupCard } from "./SubagentGroupCard"
+import { SubagentGroupCard, type SubagentGroupCardProps } from "./SubagentGroupCard"
 
 export interface SubagentDockProps {
 	groups: readonly SubagentGroupState[]
@@ -32,6 +32,44 @@ interface SubagentDockBodyProps extends SubagentDockProps {
 	approvalTaskIds: ReadonlySet<string>
 	isVisible: boolean
 }
+
+type DockCardProps = Pick<SubagentGroupCardProps, "group" | "onShowTask" | "isVisible"> & {
+	inputTaskIds: ReadonlySet<string>
+	approvalTaskIds: ReadonlySet<string>
+}
+
+function sameFields<T extends object>(left: T, right: T, except?: keyof T) {
+	if (left === right) return true
+	const keys = Object.keys(left) as (keyof T)[]
+	return (
+		keys.length === Object.keys(right).length &&
+		keys.every(
+			(key) =>
+				Object.prototype.hasOwnProperty.call(right, key) &&
+				(key === except || Object.is(left[key], right[key])),
+		)
+	)
+}
+
+function sameTaskIds(left: ReadonlySet<string>, right: ReadonlySet<string>) {
+	return left.size === right.size && [...left].every((id) => right.has(id))
+}
+
+// A session refresh recreates the dock's projection objects. Only compare their immediate fields:
+// nested transcript data is immutable, and a replacement artifact or usage record must reach the card.
+const DockGroupCard = memo(
+	function DockGroupCard(props: DockCardProps) {
+		return <SubagentGroupCard {...props} parentTaskId={props.group.parentTaskId} presentation="dock" />
+	},
+	(left, right) =>
+		left.isVisible === right.isVisible &&
+		left.onShowTask === right.onShowTask &&
+		sameTaskIds(left.inputTaskIds, right.inputTaskIds) &&
+		sameTaskIds(left.approvalTaskIds, right.approvalTaskIds) &&
+		sameFields(left.group, right.group, "agents") &&
+		left.group.agents.length === right.group.agents.length &&
+		left.group.agents.every((agent, index) => sameFields(agent, right.group.agents[index])),
+)
 
 const SubagentDockBody = memo(
 	function SubagentDockBody({
@@ -62,14 +100,12 @@ const SubagentDockBody = memo(
 		return (
 			<>
 				{groups.map((group) => (
-					<SubagentGroupCard
+					<DockGroupCard
 						key={group.groupId}
 						group={group}
-						parentTaskId={group.parentTaskId}
 						inputTaskIds={attentionIdsForGroup(group, inputTaskIds)}
 						approvalTaskIds={attentionIdsForGroup(group, approvalTaskIds)}
 						onShowTask={onShowTask}
-						presentation="dock"
 						isVisible={isVisible}
 					/>
 				))}
@@ -102,7 +138,8 @@ export const SubagentDock = memo(function SubagentDock({
 	isVisible = true,
 }: SubagentDockProps) {
 	const { t } = useTranslation("chat")
-	const [expanded, setExpanded] = useState(false)
+	const [dockState, setDockState] = useState<"unopened" | "open" | "closed">("unopened")
+	const expanded = dockState === "open"
 	const rowsId = useId()
 	const countId = useId()
 	const runningId = useId()
@@ -257,19 +294,21 @@ export const SubagentDock = memo(function SubagentDock({
 				id={rowsId}
 				hidden={!expanded}
 				className="max-h-[min(240px,32vh)] min-w-0 space-y-0.5 overflow-x-hidden overflow-y-auto pb-1">
-				<SubagentDockBody
-					key={parentTaskId}
-					groups={displayGroups}
-					parentTaskId={parentTaskId}
-					projection={projection}
-					liveTasksById={liveTasksById}
-					onShowTask={onShowTask}
-					projectedNodesByTaskId={projectedNodesByTaskId}
-					groupedTaskIds={groupedTaskIds}
-					inputTaskIds={inputTaskIds}
-					approvalTaskIds={approvalTaskIds}
-					isVisible={isVisible && expanded}
-				/>
+				{dockState !== "unopened" && (
+					<SubagentDockBody
+						key={parentTaskId}
+						groups={displayGroups}
+						parentTaskId={parentTaskId}
+						projection={projection}
+						liveTasksById={liveTasksById}
+						onShowTask={onShowTask}
+						projectedNodesByTaskId={projectedNodesByTaskId}
+						groupedTaskIds={groupedTaskIds}
+						inputTaskIds={inputTaskIds}
+						approvalTaskIds={approvalTaskIds}
+						isVisible={isVisible && expanded}
+					/>
+				)}
 			</div>
 			<button
 				type="button"
@@ -280,7 +319,7 @@ export const SubagentDock = memo(function SubagentDock({
 					.join(" ")}
 				aria-controls={rowsId}
 				aria-expanded={expanded}
-				onClick={() => setExpanded((open) => !open)}>
+				onClick={() => setDockState((state) => (state === "open" ? "closed" : "open"))}>
 				<Bot className="size-3.5 shrink-0 text-vscode-descriptionForeground" aria-hidden="true" />
 				<span className="min-w-0 flex-1">
 					<span id={countId} className="block truncate">
