@@ -327,6 +327,7 @@ import { AgentControlTransactionError } from "../agent/AgentControlTransaction"
 import type { CommandVerificationDiagnostic } from "../agent/VerificationScope"
 import { formatBackgroundCommandContext } from "../agent/CommandOutcomeContext"
 import { CompletionRecovery } from "../agent/CompletionRecovery"
+import { COMPLETION_STALL_TIMEOUT_MS, SettlementDeadlines } from "../agent/CompletionSettlement"
 import { hasUnresolvedWorkerScope } from "../agent/ParentVerification"
 import {
 	isWorkerWritePathAllowed as isScopedWorkerWritePathAllowed,
@@ -481,6 +482,8 @@ export interface CommandExecutionEvidence {
 	exitCode?: number
 	signalName?: string
 	startedAt: number
+	/** The shell reported its exit. Output and workspace receipts can still be pending. */
+	exitObservedAt?: number
 	completedAt?: number
 	/** This invocation returned before delivering its final process outcome to the model. */
 	returnedInBackground?: boolean
@@ -536,11 +539,12 @@ export interface CompletionStageMetrics {
 	completedAt?: number
 	blockedAt?: number
 	lastReasonCode?: CompletionGateDecision["reasonCode"]
+	lastWaitReason?: CompletionGateDecision["reasonCode"]
 }
 
 const OPEN_TODO_COMPLETION_MESSAGE =
 	"Cannot complete task while there are incomplete todos. Please finish all todos before attempting completion."
-const MAX_COMPLETION_SETTLEMENT_RECHECKS = 3
+const MAX_COMPLETION_RECHECKS_WITHOUT_PROGRESS = 3
 
 class CompletionCommitRejected extends Error {
 	constructor(readonly decision: CompletionGateDecision) {
@@ -1154,8 +1158,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private readonly commandExecutionEvidence = new Map<string, CommandExecutionEvidence>()
 	private pendingCommandVerification: Promise<void> = Promise.resolve()
 	private pendingCommandVerificationCount = 0
+	private lastCommandEvidenceWriteAt?: number
 	private completionRuntimeRevision = 0
-	private observedCommandExits?: WeakSet<CommandExecutionEvidence>
 	private wakeCommandCompletionWait?: () => void
 	private completionSettlementOwner?: symbol
 	private completionRecovery?: CompletionRecovery
@@ -9719,6 +9723,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				)
 			: undefined
 		const lifetime = this.getTaskLifetimeCancellationSignal()
+		// Only work already in flight for this candidate may replenish its recheck allowance.
+		const outstanding = new Set(
+			[...(this.commandExecutionEvidence?.values() ?? [])]
+				.filter((command) => command.status === "running")
+				.map((command) => command.executionId),
+		)
+		let rechecksWithoutProgress = 0
 		try {
 			for (let recheck = 0; ; recheck++) {
 				const commit = async () => {
@@ -9746,9 +9757,17 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				}
 				const waiting = result.classification === "waiting"
 				if (waiting && !lifetime.aborted && !superseded()) {
+					this.getMutableCompletionStageMetrics().lastWaitReason = result.reasonCode
 					// Receipt publishers can need the mutation gate. Join settlement only
 					// after its release and retry this candidate without resampling.
-					if (recheck >= MAX_COMPLETION_SETTLEMENT_RECHECKS) {
+					let settledCommand = false
+					for (const command of this.commandExecutionEvidence?.values() ?? []) {
+						if (command.status !== "running" && outstanding.delete(command.executionId)) {
+							settledCommand = true
+						}
+					}
+					rechecksWithoutProgress = settledCommand ? 0 : rechecksWithoutProgress + 1
+					if (rechecksWithoutProgress > MAX_COMPLETION_RECHECKS_WITHOUT_PROGRESS) {
 						result = {
 							allowed: false,
 							modelCanResolveRejection: false,
@@ -9759,7 +9778,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					} else if (result.reasonCode === "evidence_pending") {
 						// Background exits can invalidate successive snapshots without
 						// creating another evidence write. Recheck the gate after each one.
-						const failure = await this.waitForFinalCommandEvidence(this.pendingCommandVerification)
+						const failure = await this.waitForFinalCommandEvidence()
 						if (!failure && !superseded()) continue
 						if (failure) result = failure
 					} else {
@@ -9789,10 +9808,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
-	private async waitForFinalCommandEvidence(evidence: Promise<void>): Promise<CompletionGateDecision | undefined> {
+	private async waitForFinalCommandEvidence(): Promise<CompletionGateDecision | undefined> {
 		const wait = this.beginAgentWait()
 		try {
-			await this.waitForRequestControl(evidence, wait.signal, Date.now() + 30_000)
+			await this.waitForCommandEvidence(wait.signal)
 			return undefined
 		} catch (error) {
 			const timedOut = error instanceof ApiStreamDeadlineError
@@ -10791,18 +10810,17 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		)
 	}
 
-	private getOwnedCommandCompletionWait(
-		commands: readonly CommandExecutionEvidence[],
-	): { processes: Set<AlphaTerminalProcess>; awaitingSettlement: boolean } | undefined {
+	private getOwnedCommandCompletionWait(commands: readonly CommandExecutionEvidence[]) {
 		const terminals = [
 			...TerminalRegistry.getTerminals(true, this.taskId),
 			...TerminalRegistry.getTerminals(false, this.taskId),
 		]
 		const processes = new Set<AlphaTerminalProcess>()
-		let awaitingSettlement = false
+		const awaitingSettlement: string[] = []
+		let missingOwner = false
 		for (const command of commands) {
-			if (this.observedCommandExits?.has(command)) {
-				awaitingSettlement = true
+			if (command.exitObservedAt !== undefined) {
+				awaitingSettlement.push(`exit:${command.executionId}`)
 				continue
 			}
 			const owner = terminals.find(
@@ -10812,10 +10830,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					terminal.process?.executionId === command.executionId &&
 					terminal.process.isSettled === false,
 			)?.process
-			if (!owner) return undefined
-			processes.add(owner)
+			if (owner) processes.add(owner)
+			else {
+				missingOwner = true
+				awaitingSettlement.push(`owner:${command.executionId}`)
+			}
 		}
-		return { processes, awaitingSettlement }
+		return { processes, awaitingSettlement, missingOwner }
 	}
 
 	private async waitForOwnedCommandCompletionChange(
@@ -10883,8 +10904,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	public async waitForCompletionGateDecision(): Promise<CompletionGateDecision> {
 		let lease = this.beginAgentWait()
 		const startedAt = Date.now()
-		let orphanReceiptDeadline: number | undefined
-		let commandSettlementDeadline: number | undefined
+		const orphanReceipts = new SettlementDeadlines()
+		const commandSettlements = new SettlementDeadlines()
+		let evidenceWaitStartedAt: number | undefined
 		let orphanReceiptTimedOut = false
 		let timedOut = false
 		let waited = false
@@ -10903,6 +10925,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					throw error
 				}
 				if (lastDecision.classification !== "waiting") return lastDecision
+				this.getMutableCompletionStageMetrics().lastWaitReason = lastDecision.reasonCode
 				if (lastDecision.reasonCode === "review_pending") {
 					// Review uses the same control lease as the pre-request pause.
 					// Release this observer before that wait owns steering and Stop.
@@ -10917,29 +10940,39 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					await this.publishCompletionWaitStatus(lastDecision, true)
 					publishedWait = true
 				}
-				if (lastDecision.reasonCode === "receipt_pending") {
-					orphanReceiptDeadline ??= Date.now() + 30_000
-					if (Date.now() >= orphanReceiptDeadline) {
-						timedOut = true
-						orphanReceiptTimedOut = true
-						throw new Error("Mutation receipt has no active publisher")
-					}
-				} else orphanReceiptDeadline = undefined
+				const orphanReceiptDeadline = orphanReceipts.observe(
+					lastDecision.reasonCode === "receipt_pending"
+						? (lastDecision.blockingObligations ?? []).flatMap((item) => item.mutationReservations ?? [])
+						: [],
+				)
+				if (orphanReceiptDeadline !== undefined && Date.now() >= orphanReceiptDeadline) {
+					timedOut = true
+					orphanReceiptTimedOut = true
+					throw new Error("Mutation receipt has no active publisher")
+				}
 				// Wait-status publication can yield after the original decision. Sample
 				// blockers again and subscribe in the same turn so settlement cannot be missed.
 				const commands =
 					lastDecision.reasonCode === "command_running" ? this.getBlockingCommandExecutions() : undefined
 				if (commands?.length === 0) continue
 				const owned = commands && this.getOwnedCommandCompletionWait(commands)
-				if (commands && (!owned || owned.awaitingSettlement)) {
-					commandSettlementDeadline ??= Date.now() + 30_000
-					if (Date.now() >= commandSettlementDeadline) throw new ApiStreamDeadlineError()
-				} else commandSettlementDeadline = undefined
+				const commandSettlementDeadline = commandSettlements.observe(owned?.awaitingSettlement ?? [])
+				if (commandSettlementDeadline !== undefined && Date.now() >= commandSettlementDeadline) {
+					throw new ApiStreamDeadlineError()
+				}
 				if (this.pendingCommandVerificationCount > 0) {
-					await this.waitForRequestControl(this.pendingCommandVerification, lease.signal, Date.now() + 30_000)
-				} else if (owned) {
-					// Codex 5c3ff1da waits for exit and output drain. Alpha also waits
-					// for the command's durable evidence without imposing an execution timeout.
+					evidenceWaitStartedAt ??= Date.now()
+					await this.waitForCommandEvidence(
+						lease.signal,
+						evidenceWaitStartedAt,
+						commandSettlementDeadline ?? orphanReceiptDeadline,
+					)
+					continue
+				}
+				evidenceWaitStartedAt = undefined
+				if (owned && !owned.missingOwner) {
+					// Codex 625046e8 joins exit and output drain per process. Alpha also
+					// waits for that execution's durable receipt after the terminal is released.
 					await this.waitForOwnedCommandCompletionChange(
 						owned.processes,
 						lease.signal,
@@ -11014,6 +11047,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	public recordCompletionCandidate(): void {
 		const metrics = this.getMutableCompletionStageMetrics()
+		delete metrics.lastWaitReason
 		if (metrics.firstCandidateAt === undefined) {
 			metrics.firstCandidateAt = Date.now()
 			metrics.firstCandidateUsage = this.getTokenUsage()
@@ -11236,10 +11270,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	/** The process released its terminal, but its output and mutation receipt still have a local owner. */
 	public markCommandExecutionExitObserved(toolCallId: string, executionId: string): void {
 		const evidence = this.commandExecutionEvidence.get(toolCallId)
-		if (evidence?.executionId !== executionId || evidence.status !== "running") return
-		const observed = (this.observedCommandExits ??= new WeakSet())
-		if (observed.has(evidence)) return
-		observed.add(evidence)
+		if (
+			evidence?.executionId !== executionId ||
+			evidence.status !== "running" ||
+			evidence.exitObservedAt !== undefined
+		)
+			return
+		evidence.exitObservedAt = Date.now()
 		this.recordCommandCompletionChange()
 	}
 
@@ -11304,10 +11341,40 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.pendingCommandVerification = (this.pendingCommandVerification ?? Promise.resolve())
 			.catch(() => undefined)
 			.then(operation)
+			.then(() => {
+				this.lastCommandEvidenceWriteAt = Date.now()
+			})
 			.finally(() => {
 				this.pendingCommandVerificationCount--
 			})
 		return this.pendingCommandVerification
+	}
+
+	private async waitForCommandEvidence(
+		signal: AbortSignal,
+		observedAt = Date.now(),
+		recheckAt = Infinity,
+	): Promise<void> {
+		// Later admissions cannot finish ahead of this captured FIFO tail. Only a
+		// completed write can extend its stall deadline, even if new writes keep arriving.
+		const evidence = this.pendingCommandVerification
+		let progressAt = Math.max(observedAt, this.lastCommandEvidenceWriteAt ?? observedAt)
+		for (;;) {
+			const evidenceDeadline = progressAt + COMPLETION_STALL_TIMEOUT_MS
+			const deadline = Math.min(evidenceDeadline, recheckAt)
+			try {
+				await this.waitForRequestControl(evidence, signal, deadline)
+				return
+			} catch (error) {
+				if (!(error instanceof ApiStreamDeadlineError) || signal.aborted || Date.now() < deadline) throw error
+				// A different command or receipt came due. Re-read its identity and state
+				// in the outer gate before deciding whether it is still missing.
+				if (recheckAt < evidenceDeadline) return
+				const writtenAt = this.lastCommandEvidenceWriteAt
+				if (writtenAt === undefined || writtenAt <= progressAt) throw error
+				progressAt = writtenAt
+			}
+		}
 	}
 
 	private publishParentVerificationEvidence(): void {
@@ -23516,11 +23583,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// unresolved publisher after its completion wait has already exited.
 		if (name === "attempt_completion" || this.abort || this.didComplete) return
 		try {
-			await this.waitForRequestControl(
-				this.pendingCommandVerification,
-				this.getTaskLifetimeCancellationSignal(),
-				Date.now() + 30_000,
-			)
+			await this.waitForCommandEvidence(this.getTaskLifetimeCancellationSignal())
 		} catch (error) {
 			assertOwnership?.()
 			if (this.abort || this.getTaskLifetimeCancellationSignal().aborted) return

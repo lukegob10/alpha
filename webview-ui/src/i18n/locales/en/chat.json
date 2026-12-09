@@ -566,7 +566,7 @@
 			"goToSettingsButton": "Go to Settings"
 		},
 		"release": {
-			"description": "You can keep working in the same chat after Alpha reports an edit or command whose changes it could not verify. The original warning stays with that operation."
+			"description": "Alpha now waits for overlapping verification results before finishing your turn. Reopen a long chat and keep scrolling from where you left off."
 		}
 	},
 	"crossTasks": {
@@ -836,7 +836,6 @@
 	},
 	"transcript": {
 		"loadOlder": "Load older messages",
-		"loadNewer": "Load newer messages",
 		"loadAll": "Load all messages"
 	},
 	"forkChat": {

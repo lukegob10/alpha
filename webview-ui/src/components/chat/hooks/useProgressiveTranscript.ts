@@ -190,12 +190,14 @@ export function useProgressiveTranscript<T>(
 	}, [initialStartIndex, startIndex, taskKey])
 
 	const loadNewer = useCallback(() => {
+		if (endIndex === undefined) return
 		setRenderWindow((current) => {
-			if (current.taskKey !== taskKey || current.endIndex === undefined) return current
-			const next = current.endIndex + CHAT_TRANSCRIPT_RENDER_BATCH_SIZE
+			// Wheel, keyboard and native scroll events can request the same mounted page.
+			if (current.taskKey !== taskKey || current.endIndex !== endIndex) return current
+			const next = endIndex + CHAT_TRANSCRIPT_RENDER_BATCH_SIZE
 			return { ...current, endIndex: next < items.length ? next : undefined }
 		})
-	}, [items.length, taskKey])
+	}, [endIndex, items.length, taskKey])
 	const loadAll = useCallback(() => {
 		setRenderWindow((current) => ({ ...current, taskKey, startIndex: 0, endIndex: undefined }))
 	}, [taskKey])

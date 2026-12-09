@@ -234,6 +234,48 @@ const getScrollToBottomButton = (): HTMLButtonElement => {
 	return button
 }
 
+function readForwardFromBookmark(scroller: HTMLElement, selector: string, navigation: "scrollbar" | "wheel" | "touch") {
+	const mounted = () => scroller.querySelectorAll("[data-chat-message-ts]").length
+	// Folded rows can fit in one viewport. Wheel and touch gestures there have no native scroll event.
+	const initialHeight = navigation === "scrollbar" ? 1_200 : scroller.clientHeight
+	Object.defineProperty(scroller, "scrollHeight", {
+		configurable: true,
+		get: () => initialHeight + (mounted() - 80) * 10,
+	})
+	const readingOffset = scroller.scrollHeight - scroller.clientHeight - (navigation === "scrollbar" ? 80 : 0)
+	scroller.scrollTop = readingOffset
+	if (navigation === "scrollbar") {
+		fireEvent.pointerDown(scroller)
+		fireEvent.scroll(scroller)
+		fireEvent.pointerUp(scroller)
+	} else if (navigation === "wheel") {
+		const nested = scroller.querySelector<HTMLElement>(selector)!
+		nested.style.overflowY = "auto"
+		setScrollGeometry(nested, { scrollHeight: 400, clientHeight: 120, scrollTop: 20 })
+		fireEvent.wheel(nested, { deltaY: 80 })
+		fireEvent.keyDown(nested, { key: "PageDown" })
+		fireEvent.wheel(scroller, { deltaX: 90, deltaY: 5 })
+		fireEvent.wheel(scroller, { ctrlKey: true, deltaY: 80 })
+		fireEvent.scroll(scroller)
+		expect(mounted()).toBe(80)
+		// Clipped message content can extend below its box without being scrollable.
+		nested.style.overflowY = "hidden"
+		fireEvent.wheel(nested, { deltaY: 80 })
+	} else {
+		const finger = { identifier: 1, clientX: 60, clientY: 140 }
+		fireEvent.touchStart(scroller, { touches: [finger] })
+		fireEvent.touchEnd(scroller, { changedTouches: [finger] })
+		expect(mounted()).toBe(80)
+		fireEvent.touchStart(scroller, { touches: [finger] })
+		fireEvent.touchEnd(scroller, { changedTouches: [{ ...finger, clientY: 20 }] })
+	}
+	expect(mounted()).toBe(180)
+	fireEvent.scroll(scroller)
+	expect(mounted()).toBe(180)
+	expect(scroller.scrollTop).toBe(readingOffset)
+	expect(scroller.querySelector(selector)).toBeInTheDocument()
+}
+
 describe("ChatView native scroll behavior", () => {
 	it("streams transcript updates without scheduling periodic cache cleanup", async () => {
 		const schedule = vi.spyOn(globalThis, "setInterval")
@@ -346,12 +388,13 @@ describe("ChatView native scroll behavior", () => {
 	})
 
 	it.each([
-		{ messageTs: 2345, selector: '[data-chat-message-ts="2345"]' },
-		{ messageTs: 2000, selector: '[data-chat-prompt-ts="2000"]' },
-		{ messageTs: 2994, selector: '[data-chat-message-ts="2994"]' },
-	])(
-		"restores saved row $messageTs through the empty shell, recent preview and full transcript",
-		async ({ messageTs, selector }) => {
+		{ messageTs: 2345, selector: '[data-chat-message-ts="2345"]', navigation: "scrollbar" },
+		{ messageTs: 2000, selector: '[data-chat-prompt-ts="2000"]', navigation: "wheel" },
+		{ messageTs: 2346, selector: '[data-chat-message-ts="2346"]', navigation: "touch" },
+		{ messageTs: 2994, selector: '[data-chat-message-ts="2994"]', navigation: "latest page" },
+	] as const)(
+		"restores saved row $messageTs through the preview and full transcript ($navigation)",
+		async ({ messageTs, selector, navigation }) => {
 			const id = "restore-position"
 			const bookmark = { taskId: id, messageTs, viewportOffset: -25 }
 			let state: unknown = { alphaChatReadingPositions: [bookmark] }
@@ -415,14 +458,32 @@ describe("ChatView native scroll behavior", () => {
 					expect(scroller.querySelector("[data-count]")).toHaveAttribute("data-count", "1001")
 					expect(scroller.querySelectorAll("[data-chat-message-ts]")).toHaveLength(80)
 					expect(scroller.querySelector(selector)?.getBoundingClientRect().top).toBe(-25)
-					if (messageTs === 2994) {
+					if (navigation === "latest page") {
+						expect(scroller).not.toHaveAttribute("data-chat-has-newer")
 						expect(scroller.querySelector("[data-chat-message-index]")).toHaveAttribute(
 							"data-chat-message-index",
 							"921",
 						)
 					} else {
 						expect(scroller).toHaveAttribute("data-chat-has-newer")
-						expect(scroller).toHaveTextContent("Load newer messages")
+						readForwardFromBookmark(scroller, selector, navigation)
+						scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight
+						fireEvent.keyDown(scroller, { key: "PageDown" })
+						expect(scroller.querySelectorAll("[data-chat-message-ts]")).toHaveLength(280)
+						expect(scroller).not.toHaveTextContent(/Load newer messages|transcript\.loadNewer/)
+						expect(scroller.querySelector('[data-chat-message-ts="3001"]')).toBeNull()
+						if (navigation === "scrollbar") {
+							scroller.focus()
+							fireEvent.keyDown(scroller, { key: "End" })
+						} else {
+							fireEvent.click(getScrollToBottomButton())
+						}
+						expect(scroller).not.toHaveAttribute("data-chat-has-newer")
+						expect(scroller.querySelector('[data-chat-message-ts="3001"]')).toBeInTheDocument()
+						expect(scroller.querySelectorAll("[data-chat-message-ts]")).toHaveLength(80)
+						await waitFor(() =>
+							expect(scroller.scrollTop).toBe(scroller.scrollHeight - scroller.clientHeight),
+						)
 					}
 				} finally {
 					rowBounds.mockRestore()

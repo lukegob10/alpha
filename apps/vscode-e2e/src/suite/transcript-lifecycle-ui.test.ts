@@ -252,6 +252,9 @@ suite("Transcript lifecycle renderer", function () {
 			await uiFixtureBarrier("transcript-browse", { version: vscode.version, taskId })
 			await appendRows(40)
 			await uiFixtureBarrier("transcript-browse-appended", { version: vscode.version, taskId })
+			await vscode.commands.executeCommand("alpha.plusButtonClicked", "sidebar")
+			await uiFixtureBarrier("transcript-browse-away", { version: vscode.version, taskId })
+			await uiFixtureBarrier("transcript-browse-reopened", { version: vscode.version, taskId })
 			for (let round = 0; round < SELECTION_LAYOUT_ROUNDS; round++) {
 				await uiFixtureBarrier(selectionLayoutStage("before", round), { version: vscode.version, taskId })
 				if (round % 2 === 0) {

@@ -195,6 +195,7 @@ test("required stopping contracts execute the shared loop and reproduced regress
 		"core/agent/__tests__/AgentTurnEngine.spec.ts",
 		"core/agent/__tests__/AgentRetryPolicy.spec.ts",
 		"core/task/__tests__/completionDiagnostics.spec.ts",
+		"core/task/__tests__/Task.command-completion-wait.spec.ts",
 		"core/task/__tests__/Task.completion-obligations.spec.ts",
 		"core/task/__tests__/Task.spec.ts",
 		"core/task/__tests__/stageThreeCompletion.integration.spec.ts",

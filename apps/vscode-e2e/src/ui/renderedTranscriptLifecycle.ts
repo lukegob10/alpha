@@ -268,7 +268,79 @@ export async function exerciseRenderedTranscriptLifecycle(
 			browsing.firstIndex,
 			"Appending while browsing must preserve the visible history",
 		)
+		const scrollerSelector = "d.querySelector('[data-testid=chat-transcript-scroller]')"
+		const passage = await evaluate<{ timestamp: string; offset: number }>(`(()=>{
+			const s=${scrollerSelector};
+			const row=[...s.querySelectorAll('[data-chat-message-ts]')].find(e=>e.getBoundingClientRect().height>32&&e.textContent.includes('Lifecycle fixture row'));
+			if(!row)throw new Error('A readable older message is required');
+			s.scrollTop+=row.getBoundingClientRect().top-s.getBoundingClientRect().top+8;
+			return {timestamp:row.dataset.chatMessageTs,offset:row.getBoundingClientRect().top-s.getBoundingClientRect().top}})()`)
+		assert.ok(Math.abs(passage.offset + 8) <= 1, "Start inside the chosen historical message")
 		await acknowledge("transcript-browse-appended")
+		await ready("transcript-browse-away")
+		const { taskId } = JSON.parse(
+			await fs.readFile(path.join(directory, "ui-stage-transcript-browse-away.json"), "utf8"),
+		)
+		const historyRow = `d.querySelector(${javascriptLiteral(`[data-testid="task-item-${taskId}"]`)})`
+		await waitUntil(
+			() =>
+				evaluate<boolean>(
+					`!${scrollerSelector} && !!d.querySelector('.new-task-composer textarea') && !!${historyRow}`,
+				),
+			Date.now() + 15_000,
+			"transcript_new_chat_timeout",
+		)
+		await activate(historyRow)
+		await acknowledge("transcript-browse-away")
+		await ready("transcript-browse-reopened")
+		const savedRow = javascriptLiteral(`[data-chat-message-ts="${passage.timestamp}"]`)
+		await waitUntil(
+			() =>
+				evaluate<boolean>(`(()=>{const s=${scrollerSelector},r=s?.querySelector(${savedRow});
+				return r?.getBoundingClientRect().height>0&&Math.abs(r.getBoundingClientRect().top-s.getBoundingClientRect().top-(${passage.offset}))<=2})()`),
+			Date.now() + 15_000,
+			"transcript_reading_position_restore_timeout",
+		)
+		const restored = await sample("transcript-browse-reopened", true, false)
+		assert.equal(restored.renderedRows, 80, "Returning to an older message mounts one reading window")
+		const nextIndex = restored.firstIndex + restored.renderedRows
+		assert.ok(nextIndex < restored.totalRows, "The reading window must have newer history")
+		assert.equal(
+			await evaluate<boolean>(
+				`[...${scrollerSelector}.querySelectorAll('button')].some(b=>/load newer|transcript[.]loadNewer/i.test(b.textContent))`,
+			),
+			false,
+			"Reading newer messages must not require a paging button",
+		)
+		await evaluate(
+			`(()=>{const s=${scrollerSelector};s.focus({preventScroll:true});s.scrollTop=s.scrollHeight-s.clientHeight;return true})()`,
+		)
+		for (const type of ["keyDown", "keyUp"]) {
+			await cdp.request(
+				"Input.dispatchKeyEvent",
+				{ type, key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
+				sessionId,
+			)
+		}
+		await waitUntil(
+			() => evaluate<boolean>(`!!${scrollerSelector}?.querySelector('[data-chat-message-index="${nextIndex}"]')`),
+			Date.now() + 10_000,
+			"transcript_newer_page_timeout",
+		)
+		await activate("d.querySelector('button[aria-label=\"Scroll to bottom of chat\"]')")
+		await waitUntil(
+			async () => {
+				const state = await readSample()
+				return (
+					state.renderedRows === 80 &&
+					state.firstIndex + state.renderedRows === state.totalRows &&
+					state.bottomGap <= 1
+				)
+			},
+			Date.now() + 10_000,
+			"transcript_return_to_latest_timeout",
+		)
+		await acknowledge("transcript-browse-reopened")
 		const selectionStages = await exerciseRenderedSelectionLayout(
 			cdp,
 			workbenchSession,
@@ -400,6 +472,7 @@ export async function exerciseRenderedTranscriptLifecycle(
 			"hidden-reveal",
 			...unattendedStages,
 			"browsing-preserved",
+			"reopened-history-reading-and-paging",
 			...selectionStages,
 			"canonical-turn-steering-disclosure",
 			"nested-disclosure-restored",

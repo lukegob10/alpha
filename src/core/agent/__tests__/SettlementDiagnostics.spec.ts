@@ -30,13 +30,14 @@ describe("settlement diagnostics", () => {
 			const task = {
 				taskId: "task",
 				instanceId: "instance",
-				getCompletionStageMetrics: () => ({ candidateCount: 1 }),
+				getCompletionStageMetrics: () => ({ candidateCount: 1, lastWaitReason: "evidence_pending" }),
 				getCommandExecutionEvidence: () => [
 					{
 						toolCallId: "call",
 						executionId: "physical",
 						status,
 						startedAt: 1,
+						exitObservedAt: 2,
 						command: "secret command",
 						cwd: "private path",
 					},
@@ -58,7 +59,8 @@ describe("settlement diagnostics", () => {
 			expect(result.truncated).toBe(false)
 			const exported = projectRuntimeDiagnostics(result)
 			expect(exported).toMatchObject({
-				commands: [{ executionIdSha256: hashAgentTurnEvidenceId("physical"), status }],
+				completion: { lastWaitReason: "evidence_pending" },
+				commands: [{ executionIdSha256: hashAgentTurnEvidenceId("physical"), status, exitObservedAt: 2 }],
 				obligations: [
 					{
 						pendingReservations: [

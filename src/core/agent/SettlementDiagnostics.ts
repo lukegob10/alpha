@@ -15,14 +15,17 @@ export function settlementDiagnostics(
 		taskId: task.taskId,
 		instanceId: task.instanceId,
 		completion: task.getCompletionStageMetrics(),
-		commands: commands.map(({ toolCallId, executionId, status, startedAt, completedAt, exitCode }) => ({
-			toolCallId,
-			executionId,
-			status,
-			startedAt,
-			completedAt,
-			exitCode,
-		})),
+		commands: commands.map(
+			({ toolCallId, executionId, status, startedAt, exitObservedAt, completedAt, exitCode }) => ({
+				toolCallId,
+				executionId,
+				status,
+				startedAt,
+				exitObservedAt,
+				completedAt,
+				exitCode,
+			}),
+		),
 		obligations: obligations.slice(-16).map((item) => ({
 			changeSetId: item.changeSetId,
 			origin: item.origin,

@@ -33,7 +33,11 @@ describe("useProgressiveTranscript", () => {
 		expect(result.current.startIndex).toBe(start - CHAT_TRANSCRIPT_RENDER_BATCH_SIZE)
 		expect(result.current.items.at(-1)).toBe(last)
 		expect(result.current.hasNewer).toBe(true)
-		act(() => result.current.loadNewer())
+		act(() => {
+			// Input and a native scroll can reach the same edge before React commits.
+			result.current.loadNewer()
+			result.current.loadNewer()
+		})
 		expect(result.current.startIndex).toBe(start - CHAT_TRANSCRIPT_RENDER_BATCH_SIZE)
 		expect(result.current.items).toHaveLength(
 			INITIAL_CHAT_TRANSCRIPT_RENDER_COUNT + 2 * CHAT_TRANSCRIPT_RENDER_BATCH_SIZE,

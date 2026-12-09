@@ -393,6 +393,27 @@ describe("completion command observation", () => {
 		}
 	})
 
+	it("bounds a stalled evidence write while a separate owned check is healthy", async () => {
+		const { task, provider, cancellation } = createFixture("Verify the extension.", "pnpm check-types", {
+			verificationChangeSetIds: ["extension"],
+		})
+		trackLiveBackgroundProcess(task)
+		const publication = deferred()
+		provider.recordParentVerificationEvidence.mockReturnValueOnce(publication.promise)
+		task.beginCommandExecution("lint", "lint-execution", "pnpm lint")
+		task.completeCommandExecution("lint", { exitCode: 0 }, "lint-execution")
+		const waiting = task.waitForCompletionGateDecision()
+		try {
+			await vi.advanceTimersByTimeAsync(30_001)
+			await expect(waiting).resolves.toMatchObject({ classification: "blocked", reasonCode: "runtime_timeout" })
+			expect(task.getCommandExecutionEvidence().map(({ status }) => status)).toEqual(["running", "succeeded"])
+		} finally {
+			publication.resolve()
+			cancellation.abort()
+			await waiting
+		}
+	})
+
 	it("bounds stalled post-exit settlement without polling or changing the command outcome", async () => {
 		const fixture = createFixture("Implement and verify the application.", "node checks.cjs", {
 			verificationChangeSetIds: ["changed-files"],
@@ -511,6 +532,26 @@ describe("completion command observation", () => {
 			expect(process.eventNames()).toEqual([])
 		} finally {
 			fixture.cancellation.abort(new Error("Probe cleanup"))
+			await waiting
+		}
+	})
+
+	it("allows time for output settlement when a previously unowned command reports its exit", async () => {
+		const { task, cancellation } = createFixture("Verify the extension.", "pnpm --dir src check-types", {
+			verificationChangeSetIds: ["extension"],
+		})
+		const waiting = task.waitForCompletionGateDecision()
+		try {
+			await vi.advanceTimersByTimeAsync(20_000)
+			const exitObservedAt = Date.now()
+			task.markCommandExecutionExitObserved("command-call", "physical-command")
+			await vi.advanceTimersByTimeAsync(20_000)
+			task.markCommandExecutionExitObserved("command-call", "physical-command")
+			expect(task.getCommandExecutionEvidence()[0]).toMatchObject({ status: "running", exitObservedAt })
+			task.completeCommandExecution("command-call", { exitCode: 0 }, "physical-command")
+			await expect(waiting).resolves.toMatchObject({ allowed: true, reasonCode: "ready" })
+		} finally {
+			cancellation.abort()
 			await waiting
 		}
 	})

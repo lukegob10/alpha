@@ -119,7 +119,7 @@ export interface UseChatScrollControllerReturn {
 	preserveReadingAnchor: (update: () => void) => void
 	setScrollerRef: (element: HTMLElement | null) => void
 	setContentRef: (element: HTMLElement | null) => void
-	handleScrollerScroll: (event: React.UIEvent<HTMLElement>) => void
+	handleScrollerScroll: (event: React.UIEvent<HTMLElement>, loadNewer?: () => void) => void
 	handleScrollerWheel: (event: React.WheelEvent<HTMLElement>) => void
 	handleScrollerPointerDown: () => void
 	handleScrollerPointerUp: () => void
@@ -458,7 +458,7 @@ export function useChatScrollController({
 	})
 
 	const handleScrollerScroll = useCallback(
-		(event: React.UIEvent<HTMLElement>) => {
+		(event: React.UIEvent<HTMLElement>, loadNewer?: () => void) => {
 			if (event.target !== event.currentTarget) {
 				return
 			}
@@ -480,18 +480,21 @@ export function useChatScrollController({
 				// A nearby scrollIntoView position can still be a deliberate reading anchor.
 				// Reattach only at the real bottom, allowing fractional scrollTop rounding;
 				// a simultaneous row resize cannot veto reaching that boundary.
-				if (
-					remaining <= CHAT_BOTTOM_EPSILON_PX &&
-					!event.currentTarget.hasAttribute("data-chat-has-newer") &&
-					!openingPositionRef.current
-				) {
-					enterFollowMode()
-				} else {
-					// A preview can be replaced on the next event. Keep its small anchor
-					// available for that commit without writing VS Code state on every scroll.
-					if (preview) previewReading.current = capturePosition() ?? previewReading.current
-					scheduleSave()
+				const hasNewer = event.currentTarget.hasAttribute("data-chat-has-newer")
+				if (!openingPositionRef.current) {
+					if (!hasNewer && remaining <= CHAT_BOTTOM_EPSILON_PX) {
+						enterFollowMode()
+						return
+					}
+					// Start the next page during downward scrolling, while the current one is still visible.
+					if (hasNewer && current.scrollTop > previous.scrollTop && remaining <= current.clientHeight / 2) {
+						loadNewer?.()
+					}
 				}
+				// A preview can be replaced on the next event. Keep its small anchor
+				// available for that commit without writing VS Code state on every scroll.
+				if (preview) previewReading.current = capturePosition() ?? previewReading.current
+				scheduleSave()
 				return
 			}
 

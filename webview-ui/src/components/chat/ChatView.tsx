@@ -76,7 +76,12 @@ import { fileChangeTurnsFromMessages, type FileChangeTurn } from "./utils/fileCh
 import { createMessagePayloadSelector } from "./utils/messagePayload"
 import { useProgressiveTranscript } from "./hooks/useProgressiveTranscript"
 import { useTaskComposer, type ComposerSubmission } from "./hooks/useTaskComposer"
-import { useChatScrollController, type ChatScrollReleaseReason } from "@src/hooks/useChatScrollController"
+import {
+	CHAT_BOTTOM_EPSILON_PX,
+	CHAT_USER_RELEASE_DISTANCE_PX,
+	useChatScrollController,
+	type ChatScrollReleaseReason,
+} from "@src/hooks/useChatScrollController"
 
 export interface ChatViewProps {
 	historyFocusRequest?: number
@@ -3047,22 +3052,42 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		revealIndex: revealTranscriptIndex,
 	} = useProgressiveTranscript(groupedMessages, transcriptWindowKey, false, scrollMode === "FOLLOWING", readingIndex)
 	const olderPageRequested = useRef(false)
+	const touchStart = useRef<React.Touch>()
 	useLayoutEffect(() => {
 		olderPageRequested.current = false
 	}, [transcriptWindowKey, transcriptStartIndex])
-	const readPreviousPage = (event: React.UIEvent<HTMLElement>) => {
+	const readTranscriptPage = (event: React.UIEvent<HTMLElement>, direction: "older" | "newer") => {
+		const older = direction === "older"
+		if (
+			event.defaultPrevented ||
+			isHidden ||
+			isPartialTranscript ||
+			(older ? !hasOlderTranscript : !hasNewerTranscript)
+		)
+			return
 		const scroller = event.currentTarget
-		if (isPartialTranscript || !hasOlderTranscript || scroller.scrollTop > 1 || olderPageRequested.current) return
+		const canScrollFurther = (element: Element) =>
+			(older ? element.scrollTop : element.scrollHeight - element.clientHeight - element.scrollTop) >
+			CHAT_BOTTOM_EPSILON_PX
+		if (canScrollFurther(scroller)) return
 		for (
 			let child = event.target instanceof Element ? event.target : null;
 			child && child !== scroller;
 			child = child.parentElement
 		) {
-			if (child.scrollTop > 1) return
+			if (!canScrollFurther(child)) continue
+			if (older || ["auto", "scroll", "overlay"].includes(getComputedStyle(child).overflowY)) return
 		}
-		olderPageRequested.current = true
-		releaseFollow("load-older")
-		preserveReadingAnchor(loadOlderTranscript)
+		if (older) {
+			if (olderPageRequested.current) return
+			olderPageRequested.current = true
+			releaseFollow("load-older")
+			preserveReadingAnchor(loadOlderTranscript)
+		} else {
+			// Appending below the viewport leaves the current reading row in place.
+			releaseFollow("user-scroll")
+			loadNewerTranscript()
+		}
 	}
 
 	const bindTranscriptScroller = useCallback(
@@ -3729,23 +3754,60 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						tabIndex={0}
 						className="scrollable h-full min-h-0 w-full overflow-y-auto overscroll-contain"
 						style={{ overflowAnchor: "none", scrollbarGutter: "stable both-edges" }}
-						onScroll={handleScrollerScroll}
+						onScroll={(event) =>
+							handleScrollerScroll(
+								event,
+								isHidden || isPartialTranscript ? undefined : loadNewerTranscript,
+							)
+						}
 						onWheel={(event) => {
-							handleScrollerWheel(event)
-							if (event.defaultPrevented || event.ctrlKey || -event.deltaY <= Math.abs(event.deltaX))
+							if (
+								event.defaultPrevented ||
+								event.ctrlKey ||
+								Math.abs(event.deltaY) <= Math.abs(event.deltaX)
+							)
 								return
-							readPreviousPage(event)
+							handleScrollerWheel(event)
+							readTranscriptPage(event, event.deltaY < 0 ? "older" : "newer")
 						}}
 						onKeyDown={(event) => {
 							if (
-								event.target === event.currentTarget &&
-								!event.defaultPrevented &&
-								!event.altKey &&
-								!event.ctrlKey &&
-								!event.metaKey &&
-								(event.key === "ArrowUp" || event.key === "PageUp")
+								event.target !== event.currentTarget ||
+								event.defaultPrevented ||
+								event.altKey ||
+								event.ctrlKey ||
+								event.metaKey
+							)
+								return
+							if (event.key === "End" && !event.shiftKey && hasNewerTranscript) {
+								event.preventDefault()
+								handleScrollToBottomAndResetCheckpointCursor()
+							} else if (
+								event.key === "ArrowUp" ||
+								event.key === "PageUp" ||
+								(event.key === " " && event.shiftKey)
 							) {
-								readPreviousPage(event)
+								readTranscriptPage(event, "older")
+							} else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === " ") {
+								readTranscriptPage(event, "newer")
+							}
+						}}
+						onTouchStart={(event) => {
+							touchStart.current =
+								hasNewerTranscript && event.touches.length === 1 ? event.touches[0] : undefined
+						}}
+						onTouchCancel={() => {
+							touchStart.current = undefined
+						}}
+						onTouchEnd={(event) => {
+							const start = touchStart.current
+							touchStart.current = undefined
+							const end = event.changedTouches[0]
+							if (!start || !end || start.identifier !== end.identifier) return
+							const dy = start.clientY - end.clientY
+							// A folded page can fit the viewport and produce no native scroll event.
+							if (dy > Math.max(CHAT_USER_RELEASE_DISTANCE_PX, Math.abs(start.clientX - end.clientX))) {
+								readTranscriptPage(event, "newer")
 							}
 						}}
 						onPointerDown={handleScrollerPointerDown}
@@ -3787,13 +3849,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								loadOlderLabel={t("chat:transcript.loadOlder")}
 								loadAllLabel={t("chat:transcript.loadAll")}
 							/>
-							{hasNewerTranscript && (
-								<div className="flex justify-center px-[15px] py-2">
-									<Button variant="secondary" size="sm" onClick={loadNewerTranscript}>
-										{t("chat:transcript.loadNewer")}
-									</Button>
-								</div>
-							)}
 						</div>
 					</div>
 					{showScrollToBottom && (

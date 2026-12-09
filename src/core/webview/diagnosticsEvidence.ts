@@ -87,6 +87,7 @@ const COMPLETION_REASON_CODES = new Set([
 	"command_running",
 	"receipt_pending",
 	"evidence_pending",
+	"review_pending",
 	"scope_unavailable",
 	"verification_failed",
 	"verification_missing",
@@ -554,8 +555,10 @@ export function projectRuntimeDiagnostics(value: unknown): unknown {
 		const number = finiteNumber(completion?.[key])
 		if (number !== undefined) projectedCompletion[key] = number
 	}
-	if (typeof completion?.lastReasonCode === "string" && COMPLETION_REASON_CODES.has(completion.lastReasonCode))
-		projectedCompletion.lastReasonCode = completion.lastReasonCode
+	for (const key of ["lastReasonCode", "lastWaitReason"] as const) {
+		const reason = completion?.[key]
+		if (typeof reason === "string" && COMPLETION_REASON_CODES.has(reason)) projectedCompletion[key] = reason
+	}
 	const commands = Array.isArray(runtime.commands)
 		? runtime.commands.slice(0, 32).flatMap((value) => {
 				const command = object(value)
@@ -563,7 +566,7 @@ export function projectRuntimeDiagnostics(value: unknown): unknown {
 				const projected: Record<string, unknown> = {}
 				const status = safeString(command.status)
 				if (status && STATUSES.has(status)) projected.status = status
-				for (const key of ["startedAt", "completedAt", "exitCode"] as const) {
+				for (const key of ["startedAt", "exitObservedAt", "completedAt", "exitCode"] as const) {
 					const number = finiteNumber(command[key])
 					if (number !== undefined) projected[key] = number
 				}

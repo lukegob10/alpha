@@ -921,6 +921,102 @@ describe("Stage Three durable completion integration", () => {
 		expect(harness.store.getVerificationObligations({ parentTaskId: TASK_ID })).toEqual([])
 	})
 
+	it("keeps the same candidate while overlapping command exits settle within their individual deadlines", async () => {
+		const harness = await setup(true)
+		const { task } = harness
+		task.beginCommandExecution("extension", "first", "pnpm --dir src check-types")
+		task.beginCommandExecution("webview", "second", "pnpm --dir webview-ui check-types")
+		mockOwnedCommandProcess(task, "second")
+		task.markCommandExecutionExitObserved("extension", "first")
+		const { running } = await observePendingCandidate(harness)
+		try {
+			await vi.advanceTimersByTimeAsync(20_000)
+			task.markCommandExecutionExitObserved("webview", "second")
+			await vi.advanceTimersByTimeAsync(5_000)
+			task.completeCommandExecution("extension", { exitCode: 0 }, "first")
+			await vi.advanceTimersByTimeAsync(15_000)
+			harness.assertNotCompleted()
+			expect(harness.ask).not.toHaveBeenCalledWith("resume_task")
+		} finally {
+			task.completeCommandExecution("webview", { exitCode: 0 }, "second")
+			await vi.advanceTimersByTimeAsync(250)
+			await running
+		}
+		expect(task.getCommandExecutionEvidence().map(({ exitCode }) => exitCode)).toEqual([0, 0])
+		expect(harness.completed).toHaveBeenCalledOnce()
+		expect(harness.requests).toHaveLength(1)
+	})
+
+	it.each(["settles", "stalls"])(
+		"observes successive command evidence writes when the second %s",
+		async (outcome) => {
+			const harness = await setup(true)
+			const first = deferred()
+			const second = deferred()
+			harness.provider.recordParentVerificationEvidence
+				.mockImplementationOnce(() => first.promise)
+				.mockImplementationOnce(() => second.promise)
+			for (const id of ["first", "second"]) {
+				harness.task.beginCommandExecution(id, id, "pnpm check-types")
+				harness.task.completeCommandExecution(id, { exitCode: 0 }, id)
+			}
+			const { running } = await observePendingCandidate(harness)
+			try {
+				await vi.advanceTimersByTimeAsync(20_000)
+				expect(harness.provider.recordParentVerificationEvidence).toHaveBeenCalledOnce()
+				first.resolve()
+				await vi.advanceTimersByTimeAsync(20_000)
+				expect(harness.provider.recordParentVerificationEvidence).toHaveBeenCalledTimes(2)
+				harness.assertNotCompleted()
+				expect(harness.ask).not.toHaveBeenCalledWith("resume_task")
+				if (outcome === "stalls") {
+					await vi.advanceTimersByTimeAsync(10_001)
+					expect(harness.ask).toHaveBeenCalledWith("resume_task")
+					expect(harness.task.getCompletionStageMetrics()).toMatchObject({
+						lastReasonCode: "runtime_timeout",
+						lastWaitReason: "evidence_pending",
+					})
+				}
+			} finally {
+				first.resolve()
+				second.resolve()
+				await vi.advanceTimersByTimeAsync(250)
+				await running
+			}
+			expect(harness.completed).toHaveBeenCalledTimes(outcome === "settles" ? 1 : 0)
+			expect(harness.requests).toHaveLength(1)
+		},
+	)
+
+	it.each([false, true])(
+		"tracks the age of each missing mutation receipt (first stays missing: %s)",
+		async (stuck) => {
+			const harness = await setup(true)
+			const { store, storagePath } = harness
+			await store.reservePrimaryMutation(TASK_ID, TASK_ID, storagePath, "first")
+			const { running } = await observePendingCandidate(harness)
+			try {
+				await vi.advanceTimersByTimeAsync(20_000)
+				await store.reservePrimaryMutation(TASK_ID, TASK_ID, storagePath, "second")
+				if (!stuck) await store.releasePrimaryMutation(TASK_ID, TASK_ID, "first")
+				await vi.advanceTimersByTimeAsync(20_000)
+				harness.assertNotCompleted()
+				if (stuck) {
+					harness.assertRecoverableStop()
+				} else {
+					expect(harness.ask).not.toHaveBeenCalledWith("resume_task")
+				}
+			} finally {
+				if (stuck) await store.releasePrimaryMutation(TASK_ID, TASK_ID, "first")
+				await store.releasePrimaryMutation(TASK_ID, TASK_ID, "second")
+				await vi.advanceTimersByTimeAsync(250)
+				await running
+			}
+			expect(harness.completed).toHaveBeenCalledTimes(stuck ? 0 : 1)
+			expect(harness.requests).toHaveLength(1)
+		},
+	)
+
 	it("rechecks command activity admitted during the text durable completion read", async () => {
 		const harness = await setup()
 		const entered = deferred()
@@ -1237,7 +1333,7 @@ describe("Stage Three durable completion integration", () => {
 		},
 	)
 
-	it.each(["settles", "keeps changing"] as const)(
+	it.each(["settles", "publishes every exit", "keeps changing"] as const)(
 		"rechecks successive background exits during final reads when command evidence %s",
 		async (outcome) => {
 			const harness = await setup()
@@ -1262,9 +1358,9 @@ describe("Stage Three durable completion integration", () => {
 				if (harness.store.getAgent(TASK_ID, TASK_ID)?.status === "completed" && exits < commands.length) {
 					const id = commands[exits]
 					terminals[exits++].running = false
-					// Only the first exit has finished draining and published evidence.
-					// Later exit notifications invalidate the snapshot without replacing its publisher.
-					if (exits === 1) harness.task.completeCommandExecution(id, { exitCode: 0 }, id)
+					// A shell notification invalidates the snapshot. Its terminal result arrives after output drains.
+					if (exits === 1 || outcome === "publishes every exit")
+						harness.task.completeCommandExecution(id, { exitCode: 0 }, id)
 					else harness.task.markCommandExecutionExitObserved(id, id)
 				}
 				return decision
@@ -1273,9 +1369,11 @@ describe("Stage Three durable completion integration", () => {
 			await harness.run()
 
 			expect(harness.requests).toHaveLength(1)
-			expect(harness.provider.recordParentVerificationEvidence).toHaveBeenCalledOnce()
-			if (outcome === "settles") {
-				expect(exits).toBe(2)
+			expect(harness.provider.recordParentVerificationEvidence).toHaveBeenCalledTimes(
+				outcome === "publishes every exit" ? commands.length : 1,
+			)
+			if (outcome !== "keeps changing") {
+				expect(exits).toBe(commands.length)
 				expect(harness.completed).toHaveBeenCalledOnce()
 				expect(harness.presentCompletionResult).toHaveBeenCalledOnce()
 				expect(harness.ask).not.toHaveBeenCalledWith("resume_task")

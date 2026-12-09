@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.50
+
+### Patch Changes
+
+- Let overlapping verification commands finish saving their results. A turn can finish without an unnecessary Resume prompt, and detailed error info records when commands exited and what Alpha was waiting for.
+- Keep your reading position when you reopen a long chat and show newer messages as you scroll. A saved position inside folded work opens at that turn's answer.
+
 ## 3.2.49
 
 ### Patch Changes

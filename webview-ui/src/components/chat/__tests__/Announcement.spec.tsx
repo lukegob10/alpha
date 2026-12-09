@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"You can keep working in the same chat after Alpha reports an edit or command whose changes it could not verify. The original warning stays with that operation."
+		"Alpha now waits for overlapping verification results before finishing your turn. Reopen a long chat and keep scrolling from where you left off."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()
