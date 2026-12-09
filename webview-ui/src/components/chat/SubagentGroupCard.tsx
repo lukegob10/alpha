@@ -53,6 +53,7 @@ let changeSetRequestSequence = 0
 const capabilityRefreshMessageTypes = new Set<ExtensionMessage["type"]>([
 	"state",
 	"messageUpdated",
+	"taskMetadataUpdated",
 	"taskHistoryItemUpdated",
 	"interactionRequired",
 ])

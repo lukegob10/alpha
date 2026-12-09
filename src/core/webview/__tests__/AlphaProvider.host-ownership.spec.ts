@@ -1218,6 +1218,150 @@ describe("AlphaProvider host ownership", () => {
 		expect(transport).toHaveBeenCalledTimes(2)
 	})
 
+	it("streams growing chat rows to the selected view and sends revision-only previews to another chat", async () => {
+		const host = storage()
+		const selected = makeProvider(host)
+		const peer = makeProvider(host)
+		const task = makeTask("stream")
+		await selected.addTaskToStack(task)
+		await peer.addTaskToStack(makeTask("other"))
+		for (const provider of [selected, peer]) {
+			provider.isViewLaunched = true
+			vi.mocked(provider.postMessageToWebview).mockClear()
+		}
+
+		const row = { ts: 1, type: "say" as const, say: "text" as const, partial: true }
+		const previews = Array.from({ length: 512 }, (_, index) => ({
+			...row,
+			text: "a".repeat(128 * (index + 1)),
+		}))
+		const complete = { ...previews.at(-1)!, partial: false }
+		for (const [index, preview] of previews.entries()) {
+			task.alphaMessages[0] = preview
+			await selected.postTaskMessageToWebview(
+				index === 0 ? "messageCreated" : "messageUpdated",
+				task.taskId,
+				preview,
+			)
+		}
+		task.alphaMessages[0] = complete
+		await selected.postTaskMessageToWebview("messageUpdated", task.taskId, complete)
+
+		const selectedPosts = vi.mocked(selected.postMessageToWebview).mock.calls.map(([message]) => message)
+		const peerPosts = vi.mocked(peer.postMessageToWebview).mock.calls.map(([message]) => message)
+		expect(selectedPosts.map((post) => post.alphaMessage)).toEqual([...previews, complete])
+		expect(peerPosts).toHaveLength(selectedPosts.length)
+		expect(peerPosts[0]).toMatchObject({ type: "messageCreated", alphaMessage: previews[0] })
+		for (const [index, post] of peerPosts.slice(1, -1).entries()) {
+			expect(post).toEqual({ type: "taskMetadataUpdated", liveTask: selectedPosts[index + 1].liveTask })
+		}
+		expect(peerPosts.at(-1)).toMatchObject({ type: "messageUpdated", alphaMessage: complete })
+		const jsonBytes = (posts: typeof selectedPosts) =>
+			posts.reduce((total, post) => total + Buffer.byteLength(JSON.stringify(post)), 0)
+		expect(jsonBytes(peerPosts)).toBeLessThan(jsonBytes(selectedPosts) * 0.02)
+
+		const scheduleTranscript = vi.mocked(peer["scheduleVisibleTranscript"])
+		scheduleTranscript.mockImplementation(AlphaProvider.prototype["scheduleVisibleTranscript"])
+		await peer.focusTask(task.taskId)
+		expect(peer.postMessageToWebview).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "state",
+				state: expect.objectContaining({ currentTaskId: task.taskId, alphaMessages: [complete] }),
+			}),
+		)
+	})
+
+	it("coalesces revision-only previews on a stalled peer without delaying the selected stream", async () => {
+		const host = storage()
+		const selected = makeProvider(host)
+		const peer = makeProvider(host)
+		const task = makeTask("stream")
+		await selected.addTaskToStack(task)
+		await peer.addTaskToStack(makeTask("other"))
+		for (const provider of [selected, peer]) {
+			provider.isViewLaunched = true
+			vi.mocked(provider.postMessageToWebview).mockClear()
+		}
+
+		const transport = vi.mocked(peer.postMessageToWebview)
+		const release = barrier()
+		const sentLatestMetadata = barrier()
+		const row = { ts: 1, type: "say" as const, say: "reasoning" as const, partial: true, text: "one" }
+		transport.mockImplementationOnce(() => release.promise)
+		transport.mockImplementationOnce(async () => sentLatestMetadata.resolve())
+		const first = selected.postTaskMessageToWebview("messageUpdated", task.taskId, row)
+
+		try {
+			const newest = { ...row, text: "one two three" }
+			await selected.postTaskMessageToWebview("messageUpdated", task.taskId, { ...row, text: "one two" })
+			await selected.postTaskMessageToWebview("messageUpdated", task.taskId, newest)
+			expect(transport).toHaveBeenCalledTimes(1)
+			expect(selected.postMessageToWebview).toHaveBeenLastCalledWith(
+				expect.objectContaining({ type: "messageUpdated", alphaMessage: newest }),
+			)
+		} finally {
+			release.resolve()
+			await first
+		}
+
+		await sentLatestMetadata.promise
+		const [firstMetadata, latestMetadata] = transport.mock.calls.map(([message]) => message)
+		expect(firstMetadata.type).toBe("taskMetadataUpdated")
+		expect(latestMetadata).toEqual({
+			type: "taskMetadataUpdated",
+			liveTask: expect.objectContaining({
+				id: task.taskId,
+				transcriptRevision: sessions(selected).getTranscriptRevision(task.taskId),
+			}),
+		})
+		expect(transport).toHaveBeenCalledTimes(2)
+	})
+
+	it("keeps the selected transcript out of overlapping previews from ten background tasks", async () => {
+		const view = makeProvider(storage())
+		const registry = sessions(view)
+		registry.setMaxLiveTasks(11)
+		const parent = makeTask("selected-parent")
+		parent.alphaMessages.push({ ts: 1, type: "say", say: "text", text: "Selected parent history" })
+		await view.addTaskToStack(parent)
+		const children = Array.from({ length: 10 }, (_, index) => makeTask(`child-${index}`))
+		for (const child of children) registry.register(child, { focus: false })
+		view.isViewLaunched = true
+
+		const transport = vi.mocked(view.postMessageToWebview).mockClear()
+		const release = barrier()
+		transport.mockImplementationOnce(() => release.promise)
+		const row = { ts: 1, type: "say" as const, say: "text" as const, text: "Working", partial: true }
+		const first = view.postTaskMessageToWebview("messageUpdated", children[0].taskId, row)
+		try {
+			await Promise.all(
+				children.slice(1).map((child) => view.postTaskMessageToWebview("messageUpdated", child.taskId, row)),
+			)
+			expect(transport).toHaveBeenCalledTimes(1)
+		} finally {
+			release.resolve()
+			await first
+		}
+
+		const posts = transport.mock.calls.map(([message]) => message)
+		expect(posts.some((message) => message.state?.alphaMessages !== undefined)).toBe(false)
+		expect(posts.some((message) => message.alphaMessage !== undefined)).toBe(false)
+		const revisions = Object.fromEntries(
+			children.map(({ taskId }) => [
+				taskId,
+				expect.objectContaining({
+					transcriptRevision: registry.getTranscriptRevision(taskId),
+				}),
+			]),
+		)
+		expect(posts).toContainEqual(
+			expect.objectContaining({
+				type: "state",
+				state: expect.objectContaining({ liveTasksById: expect.objectContaining(revisions) }),
+			}),
+		)
+	})
+
 	it("refreshes the selected transcript when a slow view missed updates to different rows", async () => {
 		const view = makeProvider(storage())
 		const task = makeTask("interleaved-previews")

@@ -23249,8 +23249,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	): Array<
 		Anthropic.Messages.MessageParam | { type: "reasoning"; encrypted_content: string; id?: string; summary?: any[] }
 	> {
+		if (messages.length === 0) return []
 		const apiHandler = capturedProvider?.apiHandler ?? this.api
 		const apiConfiguration = capturedProvider?.apiConfiguration ?? this.effectiveApiConfiguration
+		const model = apiHandler.getModel()
+		const destination = { provider: apiConfiguration.apiProvider ?? "vertex", modelId: model.id }
 		type ReasoningItemForRequest = {
 			type: "reasoning"
 			encrypted_content: string
@@ -23277,10 +23280,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 
 		for (const msg of messages) {
-			const replayOpaqueState = canReplayMessageProviderState(msg, {
-				provider: apiConfiguration.apiProvider ?? "vertex",
-				modelId: apiHandler.getModel().id,
-			})
+			const replayOpaqueState = canReplayMessageProviderState(msg, destination)
 			if (msg.native_compaction) {
 				if (
 					!replayOpaqueState ||
@@ -23313,7 +23313,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 									msg.role === "assistant" &&
 									(apiConfiguration.apiProvider === "gemini" ||
 										(apiConfiguration.apiProvider === "vertex" &&
-											apiHandler.getModel().id.toLowerCase().startsWith("gemini")))
+											model.id.toLowerCase().startsWith("gemini")))
 								)
 							}
 							return true
@@ -23435,7 +23435,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					// Check if the model's preserveReasoning flag is set
 					// If true, include the reasoning block in API requests
 					// If false/undefined, strip it out (stored for history only, not sent back to API)
-					const shouldPreserveForApi = apiHandler.getModel().info.preserveReasoning === true
+					const shouldPreserveForApi = model.info.preserveReasoning === true
 					let assistantContent: Anthropic.Messages.MessageParam["content"]
 
 					if (shouldPreserveForApi) {

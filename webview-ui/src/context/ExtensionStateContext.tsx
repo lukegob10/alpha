@@ -696,7 +696,15 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		previousTranscriptRevision?: number
 		liveTask?: LiveTaskMetadata
 	}
-	const pendingMessageUpdatesRef = useRef(new Map<string, IncrementalMessage>())
+	type IncrementalMetadata = {
+		liveTask: LiveTaskMetadata
+		taskId?: never
+		alphaMessage?: never
+		alphaMessagesSeq?: never
+		previousTranscriptRevision?: never
+	}
+	type IncrementalUpdate = IncrementalMessage | IncrementalMetadata
+	const pendingMessageUpdatesRef = useRef(new Map<string, IncrementalUpdate>())
 	const messageUpdateFrameRef = useRef<number | undefined>(undefined)
 	const shellSnapshotRef = useRef<Record<string, unknown>>()
 	const shellValueRef = useRef<ExtensionStateContextType>()
@@ -717,7 +725,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		}))
 	}, [])
 
-	const applyMessageUpdates = useCallback((updates: IncrementalMessage[]) => {
+	const applyMessageUpdates = useCallback((updates: IncrementalUpdate[]) => {
 		if (updates.length === 0) return
 
 		setState((prevState) => {
@@ -728,7 +736,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 			let liveTasksById = prevState.liveTasksById
 
 			for (const { taskId, alphaMessage, alphaMessagesSeq, previousTranscriptRevision, liveTask } of updates) {
-				const isVisibleTask = !taskId || taskId === prevState.currentTaskId
+				const isVisibleTask = alphaMessage && (!taskId || taskId === prevState.currentTaskId)
 				// The live metadata belongs to the same publication as the transcript.
 				// Reject both before a delayed update can restore stale running controls.
 				if (
@@ -747,7 +755,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					}
 					liveTasksById[liveTask.id] = liveTask
 				}
-				if (!isVisibleTask || prevState.alphaMessagesPreview) continue
+				if (!alphaMessage || !isVisibleTask || prevState.alphaMessagesPreview) continue
 
 				const index = findLastIndex(nextMessages, (msg) => msg.ts === alphaMessage.ts)
 				if (index === -1) {
@@ -839,6 +847,8 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		// Replacing a Map value retains its original insertion position. Sort by the
 		// latest wire sequence so interleaved updates for multiple messages all apply.
 		updates.sort((left, right) => {
+			if (!left.alphaMessage) return right.alphaMessage ? 1 : 0
+			if (!right.alphaMessage) return -1
 			if (left.alphaMessagesSeq === undefined || right.alphaMessagesSeq === undefined) return 0
 			return left.alphaMessagesSeq - right.alphaMessagesSeq
 		})
@@ -854,15 +864,10 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		applyMessageUpdates(takePendingMessageUpdates())
 	}, [applyMessageUpdates, takePendingMessageUpdates])
 
-	const queuePartialMessageUpdate = useCallback(
-		(
-			taskId: string | undefined,
-			alphaMessage: AlphaMessage,
-			alphaMessagesSeq?: number,
-			liveTask?: LiveTaskMetadata,
-			previousTranscriptRevision?: number,
-		) => {
-			const key = `${taskId ?? ""}:${alphaMessage.ts}`
+	const queueMessageUpdate = useCallback(
+		(update: IncrementalUpdate) => {
+			const { taskId, alphaMessage, alphaMessagesSeq, liveTask } = update
+			const key = alphaMessage ? `message:${taskId ?? ""}:${alphaMessage.ts}` : `metadata:${liveTask.id}`
 			const pending = pendingMessageUpdatesRef.current.get(key)
 			if (
 				alphaMessagesSeq !== undefined &&
@@ -871,16 +876,18 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 			) {
 				return
 			}
-			pendingMessageUpdatesRef.current.set(key, {
-				taskId,
-				alphaMessage,
-				alphaMessagesSeq,
-				liveTask,
-				previousTranscriptRevision:
-					pending && pending.liveTask?.transcriptRevision === previousTranscriptRevision
-						? pending.previousTranscriptRevision
-						: previousTranscriptRevision,
-			})
+			if (!alphaMessage && pending?.liveTask && !shouldApplyIncrementalLiveTask(pending.liveTask, liveTask, {})) {
+				return
+			}
+			const coalescedPrior = pending?.previousTranscriptRevision
+			pendingMessageUpdatesRef.current.set(
+				key,
+				alphaMessage &&
+					coalescedPrior !== undefined &&
+					pending?.liveTask?.transcriptRevision === update.previousTranscriptRevision
+					? { ...update, alphaMessage, previousTranscriptRevision: coalescedPrior }
+					: update,
+			)
 
 			if (messageUpdateFrameRef.current !== undefined) return
 			messageUpdateFrameRef.current = requestAnimationFrame(() => {
@@ -998,31 +1005,33 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					setOpenedTabs(tabs)
 					break
 				}
+				case "taskMetadataUpdated": {
+					if (message.liveTask) queueMessageUpdate({ liveTask: message.liveTask })
+					break
+				}
 				case "messageUpdated": {
 					const alphaMessage = message.alphaMessage
 					if (!alphaMessage) break
-					const key = `${message.taskId ?? ""}:${alphaMessage.ts}`
 
 					if (alphaMessage.partial) {
-						queuePartialMessageUpdate(
-							message.taskId,
+						queueMessageUpdate({
+							taskId: message.taskId,
 							alphaMessage,
-							message.alphaMessagesSeq,
-							message.liveTask,
-							message.previousTranscriptRevision,
-						)
+							alphaMessagesSeq: message.alphaMessagesSeq,
+							previousTranscriptRevision: message.previousTranscriptRevision,
+							liveTask: message.liveTask,
+						})
 					} else {
 						// A terminal update supersedes any partial for the same message and is
 						// applied immediately so completion controls never lag behind the stream.
 						flushPendingMessageUpdates()
-						pendingMessageUpdatesRef.current.delete(key)
 						applyMessageUpdates([
 							{
 								taskId: message.taskId,
 								alphaMessage,
 								alphaMessagesSeq: message.alphaMessagesSeq,
-								liveTask: message.liveTask,
 								previousTranscriptRevision: message.previousTranscriptRevision,
+								liveTask: message.liveTask,
 							},
 						])
 					}
@@ -1035,8 +1044,8 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 						taskId: message.taskId,
 						alphaMessage: message.alphaMessage,
 						alphaMessagesSeq: message.alphaMessagesSeq,
-						liveTask: message.liveTask,
 						previousTranscriptRevision: message.previousTranscriptRevision,
+						liveTask: message.liveTask,
 					})
 					break
 				}
@@ -1110,7 +1119,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 			applyMessageCreation,
 			applyMessageUpdates,
 			flushPendingMessageUpdates,
-			queuePartialMessageUpdate,
+			queueMessageUpdate,
 			setListApiConfigMeta,
 		],
 	)

@@ -55,6 +55,14 @@ describe("extension transcript wire compatibility", () => {
 		}
 	})
 
+	test.each([undefined, null, {}, { id: "task", transcriptRevision: -1 }, { id: 1, transcriptRevision: 2 }])(
+		"rejects malformed metadata-only publication %j",
+		(liveTask) => {
+			const wire = { type: "taskMetadataUpdated", liveTask } as ExtensionMessage
+			expect(normalizeExtensionMessageTranscript(wire)).toBeUndefined()
+		},
+	)
+
 	test("normalizes legacy fields without copying or losing transcript metadata", () => {
 		const messages = [{ ...prompt, futureMetadata: { signature: "opaque" } }]
 		const legacy = { type: "state" as const, state: { clineMessages: messages, clineMessagesSeq: 7 } }

@@ -457,7 +457,12 @@ type TaskMessagePost = {
 	liveTask?: LiveTaskMetadata
 }
 
-type AssistantPreviewDelivery = { pending?: TaskMessagePost | "resync" }
+type TaskMetadataPost = { type: "taskMetadataUpdated"; liveTask: LiveTaskMetadata }
+
+type AssistantPreviewDelivery = {
+	pending?: TaskMessagePost | "resync"
+	pendingMetadata?: TaskMetadataPost | "resync"
+}
 
 type ManagedCreateTaskOptions = CreateTaskOptions & {
 	goalAccountingBinding?: Promise<GoalAccountingBinding | undefined>
@@ -4252,6 +4257,17 @@ export class AlphaProvider
 			if (provider._disposed) continue
 			// VS Code queues posts until the webview starts. Its launch snapshot supplies the transcript.
 			if (isAssistantPreview && !provider.webviewAcceptsTaskMessages) continue
+			if (
+				isAssistantPreview &&
+				type === "messageUpdated" &&
+				alphaMessage.partial &&
+				!provider.isTaskSelected(taskId)
+			) {
+				// The view observes the task's revision. Navigation supplies its rows when selected.
+				const publication = liveTask && provider.postAssistantPreview({ type: "taskMetadataUpdated", liveTask })
+				if (publication) publications.push(publication)
+				continue
+			}
 			const message = {
 				type,
 				taskId,
@@ -4309,9 +4325,17 @@ export class AlphaProvider
 		}
 	}
 
-	private postAssistantPreview(message: TaskMessagePost): Promise<void> | undefined {
+	private postAssistantPreview(message: TaskMessagePost | TaskMetadataPost): Promise<void> | undefined {
 		const active = this.assistantPreviewDelivery
 		if (active) {
+			if (message.type === "taskMetadataUpdated") {
+				const pending = active.pendingMetadata
+				active.pendingMetadata =
+					!pending || (pending !== "resync" && pending.liveTask.id === message.liveTask.id)
+						? message
+						: "resync"
+				return
+			}
 			const pending = active.pending
 			const sameRow =
 				pending &&
@@ -4339,13 +4363,24 @@ export class AlphaProvider
 		return this.flushAssistantPreviews(delivery, message)
 	}
 
-	private async flushAssistantPreviews(delivery: AssistantPreviewDelivery, first: TaskMessagePost): Promise<void> {
+	private async flushAssistantPreviews(
+		delivery: AssistantPreviewDelivery,
+		first: TaskMessagePost | TaskMetadataPost,
+	): Promise<void> {
 		try {
-			await this.postLocalTaskMessage(first)
-			while (this.assistantPreviewDelivery === delivery && delivery.pending) {
+			if (first.type === "taskMetadataUpdated") await this.postMessageToWebview(first)
+			else await this.postLocalTaskMessage(first)
+			while (this.assistantPreviewDelivery === delivery) {
 				const pending = delivery.pending
 				delivery.pending = undefined
-				if (pending !== "resync" && pending.alphaMessagesSeq === this.alphaMessagesSeq) {
+				if (!pending) {
+					const metadata = delivery.pendingMetadata
+					delivery.pendingMetadata = undefined
+					if (!metadata) break
+					// Several background tasks can share a compact metadata refresh.
+					if (metadata === "resync") this.queueCompactLifecycleState()
+					else await this.postMessageToWebview(metadata)
+				} else if (pending !== "resync" && pending.alphaMessagesSeq === this.alphaMessagesSeq) {
 					await this.postLocalTaskMessage(pending)
 				} else {
 					// A newer publication can supersede a buffered row's wire sequence. Rehydrate the current selection.

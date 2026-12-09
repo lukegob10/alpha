@@ -42,6 +42,7 @@ describe("incremental task membership", () => {
 		{ type: "messageCreated", partial: false },
 		{ type: "messageUpdated", partial: false },
 		{ type: "messageUpdated", partial: true },
+		{ type: "taskMetadataUpdated", partial: true },
 	])("does not restore a removed background task from $type (partial: $partial)", ({ type, partial }) => {
 		let frame: FrameRequestCallback | undefined
 		vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
@@ -62,13 +63,18 @@ describe("incremental task membership", () => {
 		publishState({ taskStateSeq: 2, liveTaskIds: ["foreground"], liveTasksById: { foreground } })
 		const removed = read()
 
-		publish({
-			type,
-			taskId: "removed",
-			alphaMessagesSeq: 9,
-			alphaMessage: { ts: 2, type: "say", say: "text", text: "late background update", partial },
-			liveTask: metadata("removed", 2),
-		})
+		const liveTask = metadata("removed", 2)
+		publish(
+			type === "taskMetadataUpdated"
+				? { type, liveTask }
+				: {
+						type,
+						taskId: "removed",
+						alphaMessagesSeq: 9,
+						alphaMessage: { ts: 2, type: "say", say: "text", text: "late background update", partial },
+						liveTask,
+					},
+		)
 		if (partial) act(() => frame?.(0))
 
 		expect(read().liveTasksById).toBe(removed.liveTasksById)

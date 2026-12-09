@@ -1308,7 +1308,7 @@ describe("ExtensionStateContext", () => {
 		expect(screen.getByTestId("background-context")).toHaveTextContent("935793")
 	})
 
-	it("applies a background task batch atomically without mutating the previous snapshot", () => {
+	it.each(["messageUpdated", "taskMetadataUpdated"])("applies %s to background metadata atomically", (type) => {
 		let frameCallback: FrameRequestCallback | undefined
 		vi.stubGlobal(
 			"requestAnimationFrame",
@@ -1353,6 +1353,7 @@ describe("ExtensionStateContext", () => {
 				currentTaskId: "foreground-task",
 				alphaMessages: [{ ts: 1, type: "say", say: "text", text: "foreground" }],
 				alphaMessagesSeq: 1_000,
+				alphaMessagesRevision: 7,
 				liveTasksById,
 			})
 		})
@@ -1362,13 +1363,16 @@ describe("ExtensionStateContext", () => {
 		const publish = (ts: number, alphaMessagesSeq: number, liveTask: LiveTaskMetadata) => {
 			window.dispatchEvent(
 				new MessageEvent("message", {
-					data: {
-						type: "messageUpdated",
-						taskId: liveTask.id,
-						alphaMessage: { ts, type: "say", say: "text", text: "background", partial: true },
-						alphaMessagesSeq,
-						liveTask,
-					},
+					data:
+						type === "taskMetadataUpdated"
+							? { type, liveTask }
+							: {
+									type,
+									taskId: liveTask.id,
+									alphaMessage: { ts, type: "say", say: "text", text: "background", partial: true },
+									alphaMessagesSeq,
+									liveTask,
+								},
 				}),
 			)
 		}
@@ -1394,6 +1398,7 @@ describe("ExtensionStateContext", () => {
 		}
 		expect(current.alphaMessages).toBe(previous.alphaMessages)
 		expect(current.alphaMessagesSeq).toBe(previous.alphaMessagesSeq)
+		expect(current.alphaMessagesRevision).toBe(previous.alphaMessagesRevision)
 	})
 
 	it("ignores stale incremental messages and replaces duplicate creations idempotently", () => {

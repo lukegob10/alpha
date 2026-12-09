@@ -75,6 +75,18 @@ function isValidPreview(
 /** A host using older transcript field names can outlive rebuilt webview assets. */
 export function normalizeExtensionMessageTranscript(message: CompatibleExtensionMessage): ExtensionMessage | undefined {
 	const incoming = message
+	if (message.type === "taskMetadataUpdated") {
+		const task = message.liveTask
+		return task &&
+			typeof task.id === "string" &&
+			task.id.length > 0 &&
+			typeof task.transcriptRevision === "number" &&
+			Number.isSafeInteger(task.transcriptRevision) &&
+			task.transcriptRevision >= 0 &&
+			Number.isFinite(task.lastUpdatedAt)
+			? message
+			: undefined
+	}
 	if (message.type === "messageCreated" || message.type === "messageUpdated") {
 		const alphaMessage = Object.hasOwn(incoming, "alphaMessage") ? incoming.alphaMessage : incoming.clineMessage
 		const alphaMessagesSeq = Object.hasOwn(incoming, "alphaMessagesSeq")

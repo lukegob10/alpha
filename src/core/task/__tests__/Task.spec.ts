@@ -1235,6 +1235,55 @@ describe("Alpha", () => {
 				})
 			})
 
+			it("resolves the captured model once per nonempty history projection", () => {
+				const task = new Task({
+					provider: mockProvider,
+					apiConfiguration: mockApiConfig,
+					task: "test",
+					startTask: false,
+				})
+				const info = task.api.getModel().info
+				const getModel = vi
+					.fn()
+					.mockReturnValue({ id: "gemini-first", info: { ...info, preserveReasoning: true } })
+				const captured = {
+					apiHandler: { getModel, createMessage: vi.fn(), countTokens: vi.fn() },
+					apiConfiguration: { apiProvider: "vertex" as const },
+				}
+				const text = { type: "text", text: "Answer" }
+				const reasoning = { type: "reasoning", text: "Explanation" }
+				const gemini = {
+					type: "gemini_response",
+					geminiResponse: { modelId: "gemini-first", parts: [{ text: "Answer" }] },
+				}
+				const messages = [
+					{ role: "user", content: "Start" },
+					{ role: "assistant", content: [reasoning, text] },
+					{
+						role: "assistant",
+						provider_state_scope: { provider: "vertex", modelId: "gemini-first" },
+						content: [gemini, text],
+					},
+				] as unknown as ApiMessage[]
+
+				expect(task["buildCleanConversationHistory"]([], captured)).toEqual([])
+				expect(getModel).not.toHaveBeenCalled()
+				expect(task["buildCleanConversationHistory"](messages, captured)).toEqual([
+					{ role: "user", content: "Start" },
+					{ role: "assistant", content: [reasoning, text] },
+					{ role: "assistant", content: [gemini, text] },
+				])
+				expect(getModel).toHaveBeenCalledTimes(1)
+
+				getModel.mockReturnValue({ id: "claude-second", info: { ...info, preserveReasoning: false } })
+				expect(task["buildCleanConversationHistory"](messages, captured)).toEqual([
+					{ role: "user", content: "Start" },
+					{ role: "assistant", content: "Answer" },
+					{ role: "assistant", content: [text] },
+				])
+				expect(getModel).toHaveBeenCalledTimes(2)
+			})
+
 			it("replays host thinking only to VS Code assistant history and keeps the saved envelope intact", () => {
 				const alphaTask = new Task({
 					provider: mockProvider,

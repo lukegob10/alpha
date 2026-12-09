@@ -457,6 +457,7 @@ export interface ExtensionMessage {
 		| "invoke"
 		| "messageCreated"
 		| "messageUpdated"
+		| "taskMetadataUpdated"
 		| "mcpServers"
 		| "commitSearchResults"
 		| "listApiConfig"
