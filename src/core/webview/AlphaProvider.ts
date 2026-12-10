@@ -1181,7 +1181,7 @@ export class AlphaProvider
 	private webviewAcceptsTaskMessages = false
 	private webviewLaunchWaiters?: Set<() => void>
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "december-2026-v3.2.50-verification-and-scrolling"
+	public readonly latestAnnouncementId = "december-2026-v3.2.51-subagent-performance"
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 

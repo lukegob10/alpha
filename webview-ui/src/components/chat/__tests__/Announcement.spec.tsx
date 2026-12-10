@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Alpha now waits for overlapping verification results before finishing your turn. Reopen a long chat and keep scrolling from where you left off."
+		"Alpha saves sub-agent results together so your chat can continue sooner. The agents panel now loads its cards when you first open it."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

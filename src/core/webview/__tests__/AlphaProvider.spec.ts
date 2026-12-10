@@ -762,7 +762,10 @@ describe("AlphaProvider", () => {
 
 		expect(announcementId).toContain(`-v${extensionVersion}-`)
 
-		await provider.contextProxy.setValue("lastShownAnnouncementId", "december-2026-v3.2.49-turn-completion")
+		await provider.contextProxy.setValue(
+			"lastShownAnnouncementId",
+			"december-2026-v3.2.50-verification-and-scrolling",
+		)
 		const state = await provider.getStateToPostToWebview()
 		expect(state.shouldShowAnnouncement).toBe(true)
 		for (const key of ["telemetrySetting", "telemetryKey", "machineId"]) {

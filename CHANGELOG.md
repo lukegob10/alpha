@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.51
+
+### Patch Changes
+
+- Save incoming sub-agent results in an ordered batch so the parent chat can continue sooner. Each result keeps its own receipt.
+- Reduce the time spent rechecking unchanged Worker proposals after commands and looking up active agents in a long-running chat.
+- Load sub-agent cards when the agents panel first opens and skip updates to unchanged cards. Long chats also avoid repeated model lookups and send fewer background transcript previews.
+
 ## 3.2.50
 
 ### Patch Changes
