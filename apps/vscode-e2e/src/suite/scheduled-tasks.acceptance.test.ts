@@ -1,6 +1,7 @@
 import * as assert from "assert"
 import * as fs from "fs/promises"
 import * as path from "path"
+import { randomUUID } from "node:crypto"
 import * as vscode from "vscode"
 
 import {
@@ -13,6 +14,9 @@ import {
 	type AlphaCodeSettings,
 	type ScheduledTaskRun,
 	type SkillMetadata,
+	type ExtensionMessage,
+	type ExtensionState,
+	type WebviewMessage,
 } from "@alpha-code/types"
 
 import { setDefaultSuiteTimeout } from "./test-utils"
@@ -79,6 +83,85 @@ function payload(workspace: string, name: string, command = "node --version"): C
 
 suite("Scheduled tasks in the exact extension host", function () {
 	setDefaultSuiteTimeout(this)
+
+	test("opens the shared schedule catalog from an editor and commits an editor request", async () => {
+		const { service, workspace } = host()
+		const seed = await service.createTask(payload(workspace, "Scheduled editor seed"))
+		const requestId = randomUUID()
+		const editorPayload = { ...payload(workspace, `Scheduled editor ${requestId}`), creationRequestId: requestId }
+		let panel: vscode.WebviewPanel | undefined
+		try {
+			const editor = await vscode.commands.executeCommand<{
+				view: vscode.WebviewPanel
+				viewLaunched: boolean
+				isDisposed: boolean
+				getScheduledTaskService(): ScheduledTaskHost
+				getStateToPostToWebview(): Promise<ExtensionState>
+				setWebviewFocused(focused: boolean): Promise<void>
+				postMessageToWebview(message: ExtensionMessage): Promise<void>
+				setWebviewMessageListener(webview: {
+					onDidReceiveMessage(receive: (message: WebviewMessage) => Promise<void>): vscode.Disposable
+				}): void
+			}>("alpha.openInNewTab")
+			assert.ok(editor)
+			panel = editor.view
+			await waitFor(() => editor.viewLaunched, { timeout: 15_000, description: "the Alpha editor launching" })
+			await editor.setWebviewFocused(true)
+			assert.equal(editor.getScheduledTaskService(), service)
+			assert.ok((await editor.getStateToPostToWebview()).scheduledTasks?.some(({ id }) => id === seed.id))
+
+			const messages: ExtensionMessage[] = []
+			const post = editor.postMessageToWebview.bind(editor)
+			editor.postMessageToWebview = async (message) => {
+				messages.push(message)
+				await post(message)
+			}
+			await vscode.commands.executeCommand("alpha.scheduledTasksButtonClicked")
+			assert.ok(
+				messages.some(
+					({ type, action, tab }) => type === "action" && action === "switchTab" && tab === "scheduledTasks",
+				),
+			)
+
+			let receive: ((message: WebviewMessage) => Promise<void>) | undefined
+			editor.setWebviewMessageListener({
+				onDidReceiveMessage(handler) {
+					receive = handler
+					return new vscode.Disposable(() => {
+						receive = undefined
+					})
+				},
+			})
+			assert.ok(receive)
+			await receive({ type: "createScheduledTask", scheduledTask: editorPayload })
+			const receipt = messages.find(
+				({ type }) => type === "scheduledTaskCreationResult",
+			)?.scheduledTaskCreationResult
+			assert.ok(receipt?.status === "success")
+			assert.equal(receipt.requestId, requestId)
+			assert.ok(service.getState().tasks.some(({ id }) => id === receipt.task.id))
+			assert.ok(
+				messages.some(({ scheduledTaskState }) =>
+					scheduledTaskState?.tasks.some(({ id }) => id === receipt.task.id),
+				),
+			)
+
+			panel.dispose()
+			await waitFor(() => editor.isDisposed, { description: "the Alpha editor closing" })
+			messages.length = 0
+			await service.pauseTask(seed.id)
+			assert.equal(service.getState().tasks.find(({ id }) => id === seed.id)?.enabled, false)
+			assert.equal(
+				messages.some(({ type }) => type === "scheduledTasksUpdated"),
+				false,
+			)
+		} finally {
+			panel?.dispose()
+			const created = service.getState().tasks.find(({ name }) => name === editorPayload.name)
+			if (created) await service.deleteTask(created.id)
+			await service.deleteTask(seed.id)
+		}
+	})
 
 	test("runs a captured skill/profile beside foreground and retries terminal storage without rerunning the agent", async () => {
 		const { service, workspace, storage } = host()

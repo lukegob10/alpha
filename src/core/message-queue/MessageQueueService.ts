@@ -346,25 +346,20 @@ export class MessageQueueService extends EventEmitter<QueueEvents> {
 	}
 
 	public get messages(): QueuedMessage[] {
-		const deletionIndex = this._messages.findIndex((message) => this.pendingDeletionIds.has(message.id))
-		const messages = deletionIndex === -1 ? this._messages : this._messages.slice(0, deletionIndex)
-		return this.persistencePendingIds.size
-			? messages.filter((message) => !this.persistencePendingIds.has(message.id))
-			: messages
+		if (!this.persistencePendingIds.size) return this._messages
+		// FIFO selectors can use only the prefix whose admissions, edits and deletions have settled.
+		const pendingIndex = this._messages.findIndex((message) => this.persistencePendingIds.has(message.id))
+		return pendingIndex === -1 ? this._messages : this._messages.slice(0, pendingIndex)
 	}
 
-	/** Project selected input without making it eligible for a second delivery. */
+	/** Detach records and image arrays before publishing them to API observers. */
 	public get visibleMessages(): QueuedMessage[] {
-		return [
-			...Array.from(
-				this.claimed.values(),
-				(message): QueuedMessage => ({
-					...message,
-					deliveryState: "delivering",
-				}),
-			),
-			...this._messages.filter((message) => !this.persistencePendingIds.has(message.id)),
-		]
+		const pending = this._messages.filter((message) => !this.persistencePendingIds.has(message.id))
+		return [...this.claimed.values(), ...pending].map((message) => ({
+			...message,
+			...(message.images && { images: [...message.images] }),
+			...(this.claimed.has(message.id) && { deliveryState: "delivering" }),
+		}))
 	}
 
 	public isEmpty(): boolean {

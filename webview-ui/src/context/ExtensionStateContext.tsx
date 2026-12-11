@@ -50,6 +50,7 @@ export interface ExtensionStateContextType extends ExtensionState {
 	mcpServers: McpServer[]
 	currentCheckpoint?: string
 	currentTaskTodos?: TodoItem[] // Initial todos for the current task
+	workspaceCwd?: string
 	filePaths: string[]
 	openedTabs: Array<{ label: string; isActive: boolean; path?: string }>
 	hasOpenedModeSelector: boolean // New property to track if user has opened mode selector
@@ -305,6 +306,7 @@ export const mergeExtensionState = (
 	)
 	if (taskStateIsStale || patchHasNoTaskStateSequence) {
 		rest.currentTaskId = prevState.currentTaskId
+		rest.taskNavigationGeneration = prevState.taskNavigationGeneration
 		// These controls describe the accepted task, just like its identity and reasoning.
 		rest.mode = prevState.mode
 		rest.currentApiConfigName = prevState.currentApiConfigName
@@ -312,6 +314,7 @@ export const mergeExtensionState = (
 		rest.taskReasoning = prevState.taskReasoning
 		rest.currentTaskItem = prevState.currentTaskItem
 		rest.currentView = prevState.currentView
+		rest.composerCwd = prevState.composerCwd
 		rest.currentTaskAutoApprovalRestricted = prevState.currentTaskAutoApprovalRestricted
 		rest.activeTaskId = prevState.activeTaskId
 		rest.liveTaskIds = prevState.liveTaskIds
@@ -335,10 +338,15 @@ export const mergeExtensionState = (
 		}
 		rest.liveTasksById = liveTasksById
 	}
-	// A late transcript from an older navigation can carry a higher message
-	// sequence. Reject it so it cannot replace the task that is now on screen.
-	// An equal task sequence is the transcript for the accepted navigation.
+	// A status tick can overtake initial hydration on the same visit. Only a matching generation
+	// can establish that a delayed snapshot is for this visit, including when reopening A after B.
+	const sameTranscriptSelection =
+		newState.taskNavigationGeneration !== undefined &&
+		newState.taskNavigationGeneration === prevState.taskNavigationGeneration &&
+		newState.currentTaskId !== undefined &&
+		newState.currentTaskId === prevState.currentTaskId
 	const staleTranscriptNavigation =
+		!sameTranscriptSelection &&
 		typeof newState.taskStateSeq === "number" &&
 		typeof prevState.taskStateSeq === "number" &&
 		newState.taskStateSeq < prevState.taskStateSeq &&
@@ -435,6 +443,7 @@ export const mergeExtensionState = (
 		!rejectScopedDomains &&
 		Array.isArray(newState.alphaMessages)
 	if (taskChanged) {
+		rest.taskNavigationGeneration = newState.taskNavigationGeneration
 		if (!receivedTranscript) rest.alphaMessages = []
 		if (staleQueue || newState.messageQueue === undefined) rest.messageQueue = undefined
 		if (staleTodos || newState.currentTaskTodos === undefined) rest.currentTaskTodos = undefined
@@ -680,8 +689,9 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 	const [didHydrateState, setDidHydrateState] = useState(false)
 	const [observedActiveTaskId, setObservedActiveTaskId] = useState<string>()
 	const [theme, setTheme] = useState<any>(undefined)
-	const [filePaths, setFilePaths] = useState<string[]>([])
-	const [openedTabs, setOpenedTabs] = useState<Array<{ label: string; isActive: boolean; path?: string }>>([])
+	const [workspaceInventory, setWorkspaceInventory] = useState<
+		Pick<ExtensionStateContextType, "workspaceCwd" | "filePaths" | "openedTabs">
+	>({ filePaths: [], openedTabs: [] })
 	const [mcpServers, setMcpServers] = useState<McpServer[]>([])
 	const [currentCheckpoint, setCurrentCheckpoint] = useState<string>()
 	const [alwaysAllowFollowupQuestions, setAlwaysAllowFollowupQuestions] = useState(false) // Add state for follow-up questions auto-approve
@@ -1002,11 +1012,11 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					break
 				}
 				case "workspaceUpdated": {
-					const paths = message.filePaths ?? []
-					const tabs = message.openedTabs ?? []
-
-					setFilePaths(paths)
-					setOpenedTabs(tabs)
+					setWorkspaceInventory({
+						workspaceCwd: message.workspaceCwd,
+						filePaths: message.filePaths ?? [],
+						openedTabs: message.openedTabs ?? [],
+					})
 					break
 				}
 				case "taskMetadataUpdated": {
@@ -1193,8 +1203,7 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 		theme,
 		mcpServers,
 		currentCheckpoint,
-		filePaths,
-		openedTabs,
+		...workspaceInventory,
 		soundVolume: state.soundVolume,
 		writeDelayMs: state.writeDelayMs,
 		profileThresholds: state.profileThresholds ?? EMPTY_PROFILE_THRESHOLDS,

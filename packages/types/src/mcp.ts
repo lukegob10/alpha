@@ -6,6 +6,15 @@ import { z } from "zod"
  */
 export const MAX_MCP_TOOLS_THRESHOLD = 60
 
+export const mcpServerManagementTargetSchema = z.discriminatedUnion("source", [
+	z.object({ serverName: z.string().min(1), source: z.literal("global") }),
+	z.object({
+		serverName: z.string().min(1),
+		source: z.literal("project"),
+		projectPath: z.string().min(1),
+	}),
+])
+
 /**
  * McpServerUse
  */

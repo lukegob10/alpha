@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import type { WebviewMessage } from "@alpha-code/types"
 vi.mock("../../../services/tickets/TicketChat", () => ({ searchTicketMentions: vi.fn() }))
 import { searchTicketMentions } from "../../../services/tickets/TicketChat"
+import * as workspacePath from "../../../utils/path"
 import { webviewMessageHandler } from "../webviewMessageHandler"
 import type { AlphaProvider } from "../AlphaProvider"
 
@@ -23,6 +25,23 @@ describe("project ticket search routing", () => {
 		const message = { type: "searchTickets" as const, taskId: "editor", requestId: "lookup", query: "" }
 		await webviewMessageHandler(host as unknown as AlphaProvider, message)
 		expect(searchTicketMentions).toHaveBeenCalledExactlyOnceWith("/editor-project", message)
+	})
+	it("uses the selected workspace for a draft lookup without a captured project", async () => {
+		const host = provider()
+		const selectedRoot = vi.spyOn(workspacePath, "getWorkspacePath").mockReturnValue("/selected-project")
+		try {
+			const message: WebviewMessage = {
+				type: "searchTickets",
+				workspaceScope: true,
+				requestId: "lookup",
+				query: "",
+			}
+			await webviewMessageHandler(host as unknown as AlphaProvider, message)
+			expect(searchTicketMentions).toHaveBeenCalledExactlyOnceWith("/selected-project", message)
+			expect(host.getCurrentTask).not.toHaveBeenCalled()
+		} finally {
+			selectedRoot.mockRestore()
+		}
 	})
 	it("fails closed for an unknown task instead of searching the foreground project", async () => {
 		const host = provider()

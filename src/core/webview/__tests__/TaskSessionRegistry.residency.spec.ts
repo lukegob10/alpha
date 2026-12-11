@@ -139,6 +139,77 @@ describe("recent primary chat read previews", () => {
 })
 
 describe("terminal managed task residency", () => {
+	it.each(["receipt", "clear task", "clear all"] as const)(
+		"restarts the idle grace period after a pending tool call is settled by %s",
+		async (settlement) => {
+			vi.useFakeTimers()
+			const owner = new TaskSessionRegistry()
+			const primary = task("pending-receipt", "primary")
+			const unload = vi.fn(async () => {
+				owner.unregister(primary.taskId, primary)
+			})
+			try {
+				owner.onIdleCompletedTask = unload
+				const pending = agentLifecycleSnapshotSchema.parse({
+					...snapshot(primary.taskId),
+					status: "in_progress",
+					phase: "working",
+					terminalEventId: undefined,
+					acceptedToolCallIds: ["call"],
+				})
+				owner.register(primary, { focus: false, lifecycleSnapshot: pending })
+				owner.markLifecycle(primary.taskId, TaskLifecycleState.Completed)
+				await vi.advanceTimersByTimeAsync(60_000)
+				expect(unload).not.toHaveBeenCalled()
+
+				if (settlement === "receipt") {
+					owner.markLifecycleSnapshot(primary.taskId, {
+						...snapshot(primary.taskId),
+						acceptedToolCallIds: ["call"],
+						terminalToolCallIds: ["call"],
+					})
+				} else {
+					owner.clearLifecycleSnapshot(settlement === "clear task" ? primary.taskId : undefined)
+				}
+				await vi.advanceTimersByTimeAsync(59_999)
+				expect(unload).not.toHaveBeenCalled()
+				await vi.advanceTimersByTimeAsync(1)
+				expect(unload).toHaveBeenCalledOnce()
+			} finally {
+				owner.disposeView()
+				vi.useRealTimers()
+			}
+		},
+	)
+
+	it("restarts the idle grace period for a chat retained after history deletion fails", async () => {
+		vi.useFakeTimers()
+		const { owner, borrower } = hostViews()
+		const primary = task("retained-after-delete", "primary")
+		const unload = vi.fn(async () => {
+			owner.unregister(primary.taskId, primary)
+		})
+		try {
+			owner.onIdleCompletedTask = unload
+			registerTerminal(owner, primary)
+			await expect(
+				borrower.runHistoryDeletion([primary.taskId], async () => {
+					await vi.advanceTimersByTimeAsync(60_000)
+					expect(unload).not.toHaveBeenCalled()
+					throw new Error("deletion failed")
+				}),
+			).rejects.toThrow("deletion failed")
+			await vi.advanceTimersByTimeAsync(59_999)
+			expect(unload).not.toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(1)
+			expect(unload).toHaveBeenCalledOnce()
+		} finally {
+			owner.disposeView()
+			borrower.disposeView()
+			vi.useRealTimers()
+		}
+	})
+
 	it("starts a fresh minute when the last view leaves a completed primary and invalidates stale timers", async () => {
 		vi.useFakeTimers()
 		const { owner, borrower } = hostViews()

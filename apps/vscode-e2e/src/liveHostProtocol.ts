@@ -13,6 +13,17 @@ export const LIVE_HOST_STARTUP_TIMEOUT_MS = 60_000
 export const LIVE_HOST_CLOSE_TIMEOUT_MS = 30_000
 export const LIVE_HOST_EXECUTION_TIMEOUT_MS = 20 * 60 * 1_000
 
+export function supportsDevelopmentSidecarProvider(
+	providerMode: string | undefined,
+	installedExtensionPath?: string,
+): boolean {
+	return (
+		providerMode === "live-copilot" ||
+		providerMode === "scripted" ||
+		(providerMode === "vscode-lm-fixture" && path.isAbsolute(installedExtensionPath ?? ""))
+	)
+}
+
 export function validateLiveExecutionTimeout(timeoutMs: number | undefined, interactiveSetup = false): void {
 	if (
 		timeoutMs !== undefined &&

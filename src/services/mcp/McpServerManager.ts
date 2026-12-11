@@ -1,7 +1,7 @@
-import * as vscode from "vscode"
+import type * as vscode from "vscode"
 import type { ExtensionMessage } from "@alpha-code/types"
 import { McpHub } from "./McpHub"
-import { AlphaProvider } from "../../core/webview/AlphaProvider"
+import type { AlphaProvider } from "../../core/webview/AlphaProvider"
 
 /**
  * Singleton manager for MCP server instances.
@@ -13,59 +13,76 @@ export class McpServerManager {
 	private static providers: Set<AlphaProvider> = new Set()
 	private static initializationPromise: Promise<McpHub> | null = null
 	private static cleanupPromise: Promise<void> | null = null
+	private static readonly hubDisposals = new WeakMap<McpHub, Promise<void>>()
+
+	static async handleMcpEnabledChange(enabled: boolean): Promise<void> {
+		// The manager owns the hub during startup, before a provider acquires it.
+		if (!this.cleanupPromise) await this.instance?.handleMcpEnabledChange(enabled)
+	}
 
 	/**
 	 * Get the singleton McpHub instance.
 	 * Creates a new instance if one doesn't exist.
 	 * Thread-safe implementation using a promise-based lock.
 	 */
-	static async getInstance(context: vscode.ExtensionContext, provider: AlphaProvider): Promise<McpHub> {
+	static async getInstance(
+		context: vscode.ExtensionContext,
+		provider: AlphaProvider,
+		canAcquire: () => boolean = () => true,
+	): Promise<McpHub> {
 		// A new client must not acquire the hub being retired by cleanup.
-		if (this.cleanupPromise) await this.cleanupPromise
-		// Register the provider
+		while (this.cleanupPromise) await this.cleanupPromise
+		if (!canAcquire()) throw new DOMException("MCP provider was released", "AbortError")
 		this.providers.add(provider)
 
+		if (this.initializationPromise) return this.initializationPromise
 		if (this.instance?.disposed) {
 			this.instance = null
 		}
+		if (this.instance) return this.instance
 
-		// If we already have an instance, return it
-		if (this.instance) {
-			return this.instance
+		// The manager owns the hub from construction. Only acquisition waits for readiness.
+		const hub = new McpHub(provider, {
+			getProvider: () => this.providers.values().next().value,
+			notifyProviders: (message) => this.notifyProviders(message),
+		})
+		this.instance = hub
+		const assertAcquirable = () => {
+			if (this.cleanupPromise || hub.disposed) throw new DOMException("MCP hub was released", "AbortError")
 		}
-
-		// If initialization is in progress, wait for it
-		if (this.initializationPromise) {
-			return this.initializationPromise
-		}
-
-		// Create a new initialization promise
-		this.initializationPromise = (async () => {
-			try {
-				// Double-check instance in case it was created while we were waiting
-				if (!this.instance) {
-					const hub = new McpHub(provider, {
-						getProvider: () => this.providers.values().next().value,
-						notifyProviders: (message) => this.notifyProviders(message),
-					})
-					try {
-						// Publish only after readiness and state storage succeed.
-						await hub.waitUntilReady()
-						await context.globalState.update(this.GLOBAL_STATE_KEY, Date.now().toString())
-						this.instance = hub
-					} catch (error) {
-						await hub.dispose()
-						throw error
-					}
+		this.initializationPromise = hub
+			.waitUntilReady()
+			.then(async () => {
+				assertAcquirable()
+				await context.globalState.update(this.GLOBAL_STATE_KEY, Date.now().toString())
+				assertAcquirable()
+				return hub
+			})
+			.catch(async (error: unknown) => {
+				if (!this.cleanupPromise) {
+					await this.disposeHub(hub)
+					if (!this.cleanupPromise) this.instance = null
 				}
-				return this.instance
-			} finally {
-				// Clear the initialization promise after completion or error
+				throw error
+			})
+			.finally(() => {
 				this.initializationPromise = null
-			}
-		})()
+			})
 
 		return this.initializationPromise
+	}
+
+	private static disposeHub(hub: McpHub): Promise<void> {
+		const pending = this.hubDisposals.get(hub)
+		if (pending) return pending
+		const disposal = Promise.resolve()
+			.then(() => hub.dispose())
+			.catch((error: unknown) => {
+				this.hubDisposals.delete(hub)
+				throw error
+			})
+		this.hubDisposals.set(hub, disposal)
+		return disposal
 	}
 
 	/**
@@ -105,13 +122,14 @@ export class McpServerManager {
 	 */
 	static async cleanup(context: vscode.ExtensionContext): Promise<void> {
 		if (this.cleanupPromise) return this.cleanupPromise
-		this.cleanupPromise = (async () => {
+		const hub = this.instance
+		const startup = this.initializationPromise
+		this.cleanupPromise = Promise.resolve().then(async () => {
 			try {
-				// Construction owns resources before instance publication. Join it even
-				// when it fails; that path disposes its own unpublished hub.
-				await this.initializationPromise?.catch(() => undefined)
-				if (this.instance) {
-					await this.instance.dispose()
+				if (hub) {
+					// Cancel provisional startup before joining it. A server may never answer its handshake.
+					await this.disposeHub(hub)
+					await startup?.catch(() => undefined)
 					this.instance = null
 					await context.globalState.update(this.GLOBAL_STATE_KEY, undefined)
 				}
@@ -119,7 +137,7 @@ export class McpServerManager {
 				this.providers.clear()
 				this.cleanupPromise = null
 			}
-		})()
+		})
 		return this.cleanupPromise
 	}
 }

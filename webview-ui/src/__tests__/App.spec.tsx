@@ -10,14 +10,16 @@ import {
 } from "@src/context/ExtensionStateContext"
 
 import AppWithProviders from "../App"
+import type { ScheduledTaskTarget } from "../components/scheduled-tasks/ScheduledTasksView"
 
 const mockChatCommands = vi.hoisted(() => ({
 	acceptInput: vi.fn(),
+	pressButton: vi.fn(),
 	sendAndSteer: vi.fn(),
 	steerNextQueuedMessage: vi.fn(),
 	startNewChat: vi.fn(),
 }))
-const mockCheckUnsavedChanges = vi.hoisted(() => vi.fn<(onContinue: () => void) => void>())
+const mockCheckUnsavedChanges = vi.hoisted(() => vi.fn<(onContinue: () => void, onCancel?: () => void) => void>())
 const mockStateSubscriptionRead = vi.hoisted(() => vi.fn())
 const mockScheduledTasksImport = vi.hoisted(() => ({ ready: undefined as Promise<void> | undefined }))
 
@@ -84,8 +86,8 @@ vi.mock("@src/components/settings/SettingsView", async () => {
 vi.mock("@src/components/scheduled-tasks/ScheduledTasksView", async () => {
 	await mockScheduledTasksImport.ready
 	return {
-		default: ({ targetTaskId }: { targetTaskId?: string }) => (
-			<div data-testid="scheduled-tasks-view" data-target={targetTaskId} />
+		default: ({ target }: { target?: ScheduledTaskTarget }) => (
+			<div data-testid="scheduled-tasks-view" data-target={target?.taskId} data-run={target?.runId} />
 		),
 	}
 })
@@ -232,8 +234,17 @@ describe("App", () => {
 			expect(chat).not.toBeVisible()
 			expect(screen.getByRole("textbox", { name: "Draft", hidden: true })).toBe(draft)
 			expect(draft).toHaveValue("Keep this draft while loading")
-			act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "acceptInput" } })))
-			expect(mockChatCommands.acceptInput).toHaveBeenCalledTimes(1)
+			act(() =>
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: {
+							type: "acceptInput",
+							nativeChatInputTarget: { kind: "task", taskId: "task", instanceId: "runtime" },
+						},
+					}),
+				),
+			)
+			expect(mockChatCommands.acceptInput).not.toHaveBeenCalled()
 		} finally {
 			await act(async () => resolveImport())
 			mockScheduledTasksImport.ready = undefined
@@ -251,8 +262,12 @@ describe("App", () => {
 		expect(chat).toBeVisible()
 		expect(screen.getByRole("textbox", { name: "Draft" })).toBe(draft)
 		expect(draft).toHaveValue("Keep this draft while loading")
-		act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "acceptInput" } })))
-		expect(mockChatCommands.acceptInput).toHaveBeenCalledTimes(2)
+		const target = { kind: "task", taskId: "task", instanceId: "runtime" }
+		act(() => {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "acceptInput" } }))
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "acceptInput", nativeChatInputTarget: target } }))
+		})
+		expect(mockChatCommands.acceptInput).toHaveBeenCalledExactlyOnceWith(target)
 	})
 
 	it.each([false, true])("restores inline edit focus on cancel (checkpoint: %s)", async (hasCheckpoint) => {
@@ -466,16 +481,40 @@ describe("App", () => {
 		expect(mockChatCommands.acceptInput).not.toHaveBeenCalled()
 	})
 
+	it.each(["primaryButtonClick", "secondaryButtonClick"])("routes %s only with a captured target", (invoke) => {
+		render(<AppWithProviders />)
+		const target = { kind: "task", taskId: "task", instanceId: "runtime", askMessageTs: 1 }
+		act(() => {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "invoke", invoke } }))
+			window.dispatchEvent(
+				new MessageEvent("message", { data: { type: "invoke", invoke, nativeChatInputTarget: target } }),
+			)
+		})
+		expect(mockChatCommands.pressButton).toHaveBeenCalledExactlyOnceWith(invoke, target)
+	})
+
 	it("routes queue-only steering separately from composer submission", () => {
+		render(<AppWithProviders />)
+		act(() =>
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: { type: "steerNextQueuedMessage", taskId: "captured-task", expectedTurnId: "captured-turn" },
+				}),
+			),
+		)
+		expect(mockChatCommands.steerNextQueuedMessage).toHaveBeenCalledWith("captured-task", "captured-turn")
+		expect(mockChatCommands.sendAndSteer).not.toHaveBeenCalled()
+		expect(mockChatCommands.acceptInput).not.toHaveBeenCalled()
+	})
+
+	it("ignores native Steer messages without a captured turn", () => {
 		render(<AppWithProviders />)
 		act(() =>
 			window.dispatchEvent(
 				new MessageEvent("message", { data: { type: "steerNextQueuedMessage", taskId: "captured-task" } }),
 			),
 		)
-		expect(mockChatCommands.steerNextQueuedMessage).toHaveBeenCalledWith("captured-task")
-		expect(mockChatCommands.sendAndSteer).not.toHaveBeenCalled()
-		expect(mockChatCommands.acceptInput).not.toHaveBeenCalled()
+		expect(mockChatCommands.steerNextQueuedMessage).not.toHaveBeenCalled()
 	})
 
 	const triggerForcedChatMessage = () => {
@@ -633,6 +672,25 @@ describe("App", () => {
 		expect(screen.getByTestId("chat-view")).toBeVisible()
 	})
 
+	it("declines the correlated worktree draft when the Settings guard cancels", async () => {
+		render(<AppWithProviders />)
+		act(() => triggerMessage("settingsButtonClicked"))
+		await screen.findByTestId("settings-view")
+		let cancelNavigation: (() => void) | undefined
+		mockCheckUnsavedChanges.mockImplementation((_onContinue, onCancel) => {
+			cancelNavigation = onCancel
+		})
+		const requestId = crypto.randomUUID()
+		act(() => {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "requestWorktreeDraft", requestId } }))
+		})
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "worktreeDraftDecision" }))
+		act(() => cancelNavigation?.())
+		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "worktreeDraftDecision", requestId, accepted: false })
+		expect(screen.getByTestId("settings-view")).toBeInTheDocument()
+		expect(mockChatCommands.startNewChat).not.toHaveBeenCalled()
+	})
+
 	it.each(["sidebar", "editor"])("guards the New Chat host action in the %s view", async (renderContext) => {
 		mockUseExtensionState.mockReturnValue({ ...mockUseExtensionState(), renderContext })
 		render(<AppWithProviders />)
@@ -784,22 +842,24 @@ describe("App", () => {
 		expect(screen.queryByTestId("settings-view")).not.toBeInTheDocument()
 	})
 
-	it("still opens a targeted scheduled task through switchTab", async () => {
+	it("routes a scheduled run review and clears it for ordinary schedule navigation", async () => {
 		render(<AppWithProviders />)
-		act(() => {
-			window.dispatchEvent(
-				new MessageEvent("message", {
-					data: {
-						type: "action",
-						action: "switchTab",
-						tab: "scheduledTasks",
-						values: { scheduledTaskId: "saved-schedule" },
-					},
-				}),
-			)
-		})
-		expect(await screen.findByTestId("scheduled-tasks-view")).toHaveAttribute("data-target", "saved-schedule")
+		const navigate = (values: { scheduledTaskId: string; scheduledTaskRunId?: string }) =>
+			act(() => {
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: { type: "action", action: "switchTab", tab: "scheduledTasks", values },
+					}),
+				)
+			})
+		navigate({ scheduledTaskId: "saved-schedule", scheduledTaskRunId: "saved-run" })
+		const view = await screen.findByTestId("scheduled-tasks-view")
+		expect(view).toHaveAttribute("data-target", "saved-schedule")
+		expect(view).toHaveAttribute("data-run", "saved-run")
 		expect(screen.getByTestId("chat-view")).toHaveAttribute("data-hidden", "true")
+		navigate({ scheduledTaskId: "another-schedule" })
+		expect(view).toHaveAttribute("data-target", "another-schedule")
+		expect(view).not.toHaveAttribute("data-run")
 	})
 
 	it("keeps the shared popover portal outside the hidden chat view", () => {

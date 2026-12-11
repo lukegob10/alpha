@@ -1,11 +1,12 @@
 import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI, { AzureOpenAI } from "openai"
-import { APIConnectionError } from "openai/error"
+import { APIConnectionError, APIError } from "openai/error"
 import type { ResponseCreateParamsBase } from "openai/resources/responses/responses"
 import axios from "axios"
 
 import {
 	type ModelInfo,
+	type OpenAiModelDiscoveryResult,
 	type AssistantMessageMetadata,
 	normalizeAssistantMessageMetadata,
 	snapshotProviderResponseItem,
@@ -28,7 +29,7 @@ import { readRetryAfterMs } from "../../core/agent/RequestPacing"
 import { checkContextWindowExceededError } from "../../core/context/context-management/context-error-handling"
 
 import { convertToOpenAiMessages } from "../transform/openai-format"
-import { convertToR1Format } from "../transform/r1-format"
+import { convertToR1Format, usesR1ChatFormat } from "../transform/r1-format"
 import {
 	ApiStream,
 	ApiStreamUsageChunk,
@@ -113,7 +114,7 @@ function createOpenAiResponsesError(error: unknown, fallbackMessage = "OpenAI Re
 	const capacityUnavailable = code === "server_is_overloaded" || code === "policy_capacity_unavailable"
 	const contextExceeded = code === "context_length_exceeded"
 	const permanent = code !== undefined && PERMANENT_OPENAI_ERROR_CODES.has(code)
-	let retryAfterMs = readRetryAfterMs(source?.headers)
+	let retryAfterMs = readRetryAfterMs(source?.headers) ?? readRetryAfterMs(envelope?.headers)
 	// Only a native rate-limit code authorizes plaintext delay advice.
 	if (retryAfterMs === undefined && rateLimited) {
 		const match = message.match(/try again in\s*(\d+(?:\.\d+)?)\s*(ms|s(?:econds?)?)/i)
@@ -211,6 +212,28 @@ function hasOpenAiReasoningText(value: unknown): boolean {
 		(typeof record.reasoning_content === "string" && record.reasoning_content) ||
 			(typeof record.reasoning === "string" && record.reasoning),
 	)
+}
+
+function chatMessageText(message: { content?: unknown; refusal?: unknown } | undefined): string {
+	const content = message?.content ?? ""
+	const refusal = message?.refusal ?? ""
+	if (typeof refusal === "string") {
+		if (typeof content === "string") return content + refusal
+		if (Array.isArray(content)) {
+			const text: string[] = []
+			for (const value of content) {
+				const part = providerRecord(value)
+				// Compatible endpoints can interleave thinking, citations and text. Only plain text parts
+				// can enter Alpha's scalar Chat history without losing provider state.
+				if (part?.type !== "text" || typeof part.text !== "string" || Object.keys(part).length !== 2) break
+				text.push(part.text)
+			}
+			if (text.length === content.length) return text.join("") + refusal
+		}
+	}
+	throw Object.assign(new Error("Chat Completions returned unsupported message content or refusal."), {
+		retryable: false,
+	})
 }
 
 type OpenAiInstructionRole = "developer" | "system" | "user"
@@ -515,8 +538,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		const { info: modelInfo, reasoning, temperature } = this.getModel()
 		const effectiveReasoning = reasoning
 		const modelId = this.options.openAiModelId ?? ""
-		const enabledR1Format = this.options.openAiR1FormatEnabled ?? false
-		const deepseekReasoner = modelId.includes("deepseek-reasoner") || enabledR1Format
+		const deepseekReasoner = usesR1ChatFormat(modelId, this.options.openAiR1FormatEnabled)
 		// Tool visibility can change by mode or approval policy; it must not switch
 		// a Codex GPT request between Responses and Chat Completions mid-task.
 		const supportsCodexResponses = this.shouldUseResponsesApi(modelId)
@@ -679,6 +701,11 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 							yield chunk
 						}
 					}
+					if (delta.refusal) {
+						semanticOutputObserved = true
+						yield* matcher.final()
+						yield { type: "text", text: delta.refusal }
+					}
 
 					const reasoningChunks = [...this.readReasoning(delta)]
 					if (reasoningChunks.length > 0) semanticOutputObserved = true
@@ -740,11 +767,12 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			const usage = this.processUsageMetrics(response.usage, modelInfo)
 			if (response.usage) onUsageObserved(usage)
 			const message = response.choices?.[0]?.message
+			const text = chatMessageText(message)
 			const finishReason = response.choices?.[0]?.finish_reason
 			const outcome = createOpenAiChatCompletionOutcome(
 				finishReason,
 				true,
-				Boolean(message?.content || message?.tool_calls?.length || hasOpenAiReasoningText(message)),
+				Boolean(text || message?.tool_calls?.length || hasOpenAiReasoningText(message)),
 				Boolean(message?.tool_calls?.length) && finishReason !== "tool_calls",
 			)
 			if (outcome.status !== "completed") yield outcome
@@ -768,7 +796,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 
 			yield {
 				type: "text",
-				text: message?.content || "",
+				text,
 			}
 
 			yield usage
@@ -808,7 +836,15 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			const stream = await this.client.responses.create(requestOptions, {
 				...(metadata?.signal ? { signal: metadata.signal } : {}),
 			})
-			yield* this.handleOpenAiResponsesStream(stream, onUsageObserved)
+			try {
+				yield* this.handleOpenAiResponsesStream(stream, onUsageObserved)
+			} catch (error) {
+				// The SDK throws nested SSE errors before delivering the frame to the adapter.
+				if (error instanceof APIError && error.status === undefined && error.error) {
+					throw createOpenAiResponsesError(error)
+				}
+				throw error
+			}
 			return
 		}
 
@@ -1785,11 +1821,12 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			const usage = this.processUsageMetrics(response.usage)
 			if (response.usage) onUsageObserved(usage)
 			const message = response.choices?.[0]?.message
+			const text = chatMessageText(message)
 			const finishReason = response.choices?.[0]?.finish_reason
 			const outcome = createOpenAiChatCompletionOutcome(
 				finishReason,
 				true,
-				Boolean(message?.content || message?.tool_calls?.length || hasOpenAiReasoningText(message)),
+				Boolean(text || message?.tool_calls?.length || hasOpenAiReasoningText(message)),
 				Boolean(message?.tool_calls?.length) && finishReason !== "tool_calls",
 			)
 			if (outcome.status !== "completed") yield outcome
@@ -1812,7 +1849,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 
 			yield {
 				type: "text",
-				text: message?.content || "",
+				text,
 			}
 			yield usage
 			if (outcome.status === "completed") yield outcome
@@ -1854,6 +1891,10 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 							type: "text",
 							text: delta.content,
 						}
+					}
+					if (delta.refusal) {
+						semanticOutputObserved = true
+						yield { type: "text", text: delta.refusal }
 					}
 
 					if (delta.tool_calls?.length) {
@@ -1949,9 +1990,10 @@ export async function getOpenAiModels(
 	apiKey?: string,
 	openAiHeaders?: Record<string, string>,
 	signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<OpenAiModelDiscoveryResult | undefined> {
+	if (signal?.aborted) return
 	const trimmedBaseUrl = baseUrl?.trim()
-	if (!trimmedBaseUrl || !URL.canParse(trimmedBaseUrl) || signal?.aborted) return []
+	if (!trimmedBaseUrl || !URL.canParse(trimmedBaseUrl)) return { status: "error" }
 
 	const headers: Record<string, string> = { ...DEFAULT_HEADERS, ...openAiHeaders }
 	if (apiKey) headers.Authorization = `Bearer ${apiKey}`
@@ -1959,15 +2001,21 @@ export async function getOpenAiModels(
 	// Advisory catalog discovery follows the five-second refresh budget used by Codex.
 	const request = createLinkedAbortController({ signal, deadline: Date.now() + 5_000 })
 	try {
-		const response = await axios.get<{ data?: ({ id?: unknown } | null)[] }>(`${trimmedBaseUrl}/models`, {
+		const response = await axios.get<unknown>(`${trimmedBaseUrl}/models`, {
 			headers,
 			signal: request.signal,
 		})
-		const models = response.data?.data
-		if (request.signal.aborted || !Array.isArray(models)) return []
-		return [...new Set(models.map((model) => model?.id).filter((id): id is string => typeof id === "string"))]
+		if (signal?.aborted) return
+		const models = providerRecord(response.data)?.data
+		if (request.signal.aborted || !Array.isArray(models)) return { status: "error" }
+		const ids = models.map((model: unknown) => providerRecord(model)?.id)
+		if (!ids.every((id): id is string => typeof id === "string" && id.trim().length > 0)) {
+			return { status: "error" }
+		}
+		return { status: "success", models: [...new Set(ids)] }
 	} catch {
-		return []
+		// Transport errors may include credentials or request metadata.
+		return signal?.aborted ? undefined : { status: "error" }
 	} finally {
 		request.dispose()
 	}

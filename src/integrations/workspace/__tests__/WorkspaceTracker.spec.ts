@@ -1,4 +1,5 @@
 import type { Mock } from "vitest"
+import path from "node:path"
 import * as vscode from "vscode"
 import WorkspaceTracker from "../WorkspaceTracker"
 import { AlphaProvider } from "../../../core/webview/AlphaProvider"
@@ -9,12 +10,15 @@ import { getWorkspacePath } from "../../../utils/path"
 const mockOnDidCreate = vitest.fn()
 const mockOnDidDelete = vitest.fn()
 const mockDispose = vitest.fn()
+const mockWatcherDispose = vitest.fn()
 
 // Store registered tab change callback
 let registeredTabChangeCallback: (() => Promise<void>) | null = null
+let registeredWorkspaceChangeCallback: (() => void) | null = null
 
 // Mock workspace path
 vitest.mock("../../../utils/path", () => ({
+	arePathsEqual: (left: string, right: string) => path.resolve(left) === path.resolve(right),
 	getWorkspacePath: vitest.fn().mockReturnValue("/test/workspace"),
 	toRelativePath: vitest.fn((path, cwd) => {
 		// Handle both Windows and POSIX paths by using path.relative
@@ -27,11 +31,11 @@ vitest.mock("../../../utils/path", () => ({
 }))
 
 // Mock watcher - must be defined after mockDispose but before vitest.mock("vscode")
-const mockWatcher = {
+const createMockWatcher = () => ({
 	onDidCreate: mockOnDidCreate.mockReturnValue({ dispose: mockDispose }),
 	onDidDelete: mockOnDidDelete.mockReturnValue({ dispose: mockDispose }),
-	dispose: mockDispose,
-}
+	dispose: mockWatcherDispose,
+})
 
 // Mock vscode
 vitest.mock("vscode", () => ({
@@ -46,20 +50,30 @@ vitest.mock("vscode", () => ({
 		onDidChangeActiveTextEditor: vitest.fn(() => ({ dispose: vitest.fn() })),
 	},
 	workspace: {
-		workspaceFolders: [
-			{
-				uri: { fsPath: "/test/workspace" },
-				name: "test",
-				index: 0,
-			},
-		],
-		createFileSystemWatcher: vitest.fn(() => mockWatcher),
+		workspaceFolders: [],
+		onDidChangeWorkspaceFolders: vitest.fn((callback) => {
+			registeredWorkspaceChangeCallback = callback
+			return { dispose: mockDispose }
+		}),
+		createFileSystemWatcher: vitest.fn(() => createMockWatcher()),
 		fs: {
 			stat: vitest.fn().mockResolvedValue({ type: 1 }), // FileType.File = 1
 		},
 	},
 	FileType: { File: 1, Directory: 2 },
-	Uri: { file: vitest.fn((fsPath: string) => ({ fsPath })) },
+	RelativePattern: class {
+		readonly baseUri: vscode.Uri
+		constructor(
+			base: vscode.WorkspaceFolder,
+			readonly pattern: string,
+		) {
+			this.baseUri = base.uri
+		}
+	},
+	TabInputText: class {
+		constructor(readonly uri: vscode.Uri) {}
+	},
+	Uri: { file: vitest.fn((fsPath: string) => ({ fsPath, scheme: "file" })) },
 }))
 
 vitest.mock("../../../services/glob/list-files", () => ({
@@ -85,6 +99,15 @@ describe("WorkspaceTracker", () => {
 
 		// Reset all mock implementations
 		registeredTabChangeCallback = null
+		registeredWorkspaceChangeCallback = null
+		Object.assign(vscode.workspace, {
+			workspaceFolders: ["/test/workspace", "/test/new-workspace"].map((root, index) => ({
+				uri: vscode.Uri.file(root),
+				name: path.basename(root),
+				index,
+			})),
+		})
+		Object.assign(vscode.window.tabGroups, { all: [] })
 
 		// Reset workspace path mock
 		;(getWorkspacePath as Mock).mockReturnValue("/test/workspace")
@@ -116,6 +139,7 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: expect.arrayContaining(["file1.ts", "file2.ts"]),
 			openedTabs: [],
 		})
@@ -125,30 +149,107 @@ describe("WorkspaceTracker", () => {
 	it("should handle file creation events", async () => {
 		// Get the creation callback and call it
 		const [[callback]] = mockOnDidCreate.mock.calls
-		await callback({ fsPath: "/test/workspace/newfile.ts" })
+		await callback(vscode.Uri.file("/test/workspace/newfile.ts"))
 		vitest.runAllTimers()
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["newfile.ts"],
 			openedTabs: [],
 		})
 	})
 
+	it("tracks only native files and tabs in the selected root", async () => {
+		const folder = vscode.workspace.workspaceFolders![1]
+		const sibling = vscode.Uri.file("/test/workspace/first-root.ts")
+		const current = vscode.Uri.file("/test/new-workspace/current.ts")
+		const virtual = { ...vscode.Uri.file("/test/new-workspace/virtual.ts"), scheme: "git" } as vscode.Uri
+		workspaceTracker.dispose()
+		vitest.clearAllMocks()
+		vitest.mocked(getWorkspacePath).mockReturnValue(folder.uri.fsPath)
+		workspaceTracker = new WorkspaceTracker(mockProvider)
+		Object.assign(vscode.window.tabGroups, {
+			all: [
+				{
+					tabs: [sibling, virtual, current].map((uri) => ({
+						input: new vscode.TabInputText(uri),
+						label: path.basename(uri.fsPath),
+						isActive: uri === current,
+					})),
+				},
+			],
+		})
+
+		expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ baseUri: folder.uri, pattern: "**" }),
+			false,
+			true,
+		)
+		const [[create]] = mockOnDidCreate.mock.calls
+		const [[remove]] = mockOnDidDelete.mock.calls
+		await create(sibling)
+		await create(virtual)
+		await create(current)
+		remove({ ...current, scheme: "git" })
+		await vitest.runAllTimersAsync()
+
+		expect(vscode.workspace.fs.stat).toHaveBeenCalledExactlyOnceWith(current)
+		expect(mockProvider.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
+			type: "workspaceUpdated",
+			workspaceCwd: folder.uri.fsPath,
+			filePaths: ["current.ts"],
+			openedTabs: [{ label: "current.ts", isActive: true, path: "current.ts" }],
+		})
+	})
+
+	it("retires the watcher and clears inventory when its folder is removed", async () => {
+		const [[create]] = mockOnDidCreate.mock.calls
+		Object.assign(mockProvider, { cwd: "/test/workspace" })
+		Object.assign(vscode.workspace, { workspaceFolders: vscode.workspace.workspaceFolders?.slice(1) })
+		vitest.mocked(getWorkspacePath).mockReturnValue("/test/new-workspace")
+		registeredWorkspaceChangeCallback!()
+		await vitest.runAllTimersAsync()
+		await create(vscode.Uri.file("/test/workspace/retired.ts"))
+
+		expect(mockWatcherDispose).toHaveBeenCalledOnce()
+		expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledOnce()
+		expect(vscode.workspace.fs.stat).not.toHaveBeenCalled()
+		expect(mockProvider.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
+			type: "workspaceUpdated",
+			workspaceCwd: undefined,
+			filePaths: [],
+			openedTabs: [],
+		})
+	})
+
+	it("does not watch or scan folders in an empty window", async () => {
+		workspaceTracker.dispose()
+		vitest.clearAllMocks()
+		Object.assign(vscode.workspace, { workspaceFolders: undefined })
+		vitest.mocked(getWorkspacePath).mockReturnValue("")
+		workspaceTracker = new WorkspaceTracker(mockProvider)
+		await workspaceTracker.initializeFilePaths()
+
+		expect(vscode.workspace.createFileSystemWatcher).not.toHaveBeenCalled()
+		expect(listFiles).not.toHaveBeenCalled()
+	})
+
 	it("should handle file deletion events", async () => {
 		// First add a file
 		const [[createCallback]] = mockOnDidCreate.mock.calls
-		await createCallback({ fsPath: "/test/workspace/file.ts" })
+		await createCallback(vscode.Uri.file("/test/workspace/file.ts"))
 		vitest.runAllTimers()
 
 		// Then delete it
 		const [[deleteCallback]] = mockOnDidDelete.mock.calls
-		await deleteCallback({ fsPath: "/test/workspace/file.ts" })
+		await deleteCallback(vscode.Uri.file("/test/workspace/file.ts"))
 		vitest.runAllTimers()
 
 		// The last call should have empty filePaths
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: [],
 			openedTabs: [],
 		})
@@ -159,7 +260,7 @@ describe("WorkspaceTracker", () => {
 		;(vscode.workspace.fs.stat as Mock).mockReturnValueOnce(stat.promise)
 		const [[create]] = mockOnDidCreate.mock.calls
 		const [[remove]] = mockOnDidDelete.mock.calls
-		const uri = { fsPath: "/test/workspace/removed.ts" }
+		const uri = vscode.Uri.file("/test/workspace/removed.ts")
 		const adding = create(uri)
 		remove(uri)
 		stat.resolve({ type: vscode.FileType.File })
@@ -173,11 +274,12 @@ describe("WorkspaceTracker", () => {
 		;(vscode.workspace.fs.stat as Mock).mockResolvedValueOnce({ type: 2 }) // FileType.Directory = 2
 
 		const [[callback]] = mockOnDidCreate.mock.calls
-		await callback({ fsPath: "/test/workspace/newdir" })
+		await callback(vscode.Uri.file("/test/workspace/newdir"))
 		vitest.runAllTimers()
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["newdir/"],
 			openedTabs: [],
 		})
@@ -199,6 +301,7 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: expect.arrayContaining(expectedFiles),
 			openedTabs: [],
 		})
@@ -207,7 +310,7 @@ describe("WorkspaceTracker", () => {
 		// Should allow adding up to 2000 total files
 		const [[callback]] = mockOnDidCreate.mock.calls
 		for (let i = 0; i < 1000; i++) {
-			await callback({ fsPath: `/test/workspace/extra${i}.ts` })
+			await callback(vscode.Uri.file(`/test/workspace/extra${i}.ts`))
 		}
 		vitest.runAllTimers()
 
@@ -215,7 +318,7 @@ describe("WorkspaceTracker", () => {
 		expect(lastCall[0].filePaths).toHaveLength(2000)
 
 		// Adding one more file beyond 2000 should not increase the count
-		await callback({ fsPath: "/test/workspace/toomany.ts" })
+		await callback(vscode.Uri.file("/test/workspace/toomany.ts"))
 		vitest.runAllTimers()
 
 		const finalCall = (mockProvider.postMessageToWebview as Mock).mock.calls.slice(-1)[0]
@@ -225,7 +328,7 @@ describe("WorkspaceTracker", () => {
 	it("should clean up watchers and timers on dispose", () => {
 		// Set up updateTimer
 		const [[callback]] = mockOnDidCreate.mock.calls
-		callback({ fsPath: "/test/workspace/file.ts" })
+		callback(vscode.Uri.file("/test/workspace/file.ts"))
 
 		workspaceTracker.dispose()
 		expect(mockDispose).toHaveBeenCalled()
@@ -261,6 +364,7 @@ describe("WorkspaceTracker", () => {
 		// Should clear file paths and reset workspace
 		expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/new-workspace",
 			filePaths: [],
 			openedTabs: [],
 		})
@@ -271,6 +375,12 @@ describe("WorkspaceTracker", () => {
 
 		// Should initialize file paths for new workspace
 		expect(listFiles).toHaveBeenCalledWith("/test/new-workspace", true, 1000, expect.any(AbortSignal))
+		expect(mockWatcherDispose).toHaveBeenCalledOnce()
+		expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ baseUri: vscode.workspace.workspaceFolders![1].uri, pattern: "**" }),
+			false,
+			true,
+		)
 		vitest.runAllTimers()
 	})
 
@@ -278,7 +388,7 @@ describe("WorkspaceTracker", () => {
 		const discovery = deferred<[string[], boolean]>()
 		;(listFiles as Mock).mockReturnValueOnce(discovery.promise)
 		const initPromise = workspaceTracker.initializeFilePaths()
-		;(getWorkspacePath as Mock).mockReturnValue("/test/changed-workspace")
+		;(getWorkspacePath as Mock).mockReturnValue("/test/new-workspace")
 		discovery.resolve([["/test/workspace/file1.ts", "/test/workspace/file2.ts"], false])
 		await initPromise
 		vitest.runAllTimers()
@@ -303,10 +413,50 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/new-workspace",
 			filePaths: ["current.ts"],
 			openedTabs: [],
 		})
 	})
+
+	it.each(["pending", "complete"] as const)(
+		"preserves %s discovery when the tracked root is quickly removed and restored",
+		async (state) => {
+			const folders = vscode.workspace.workspaceFolders!
+			const cwd = folders[1].uri.fsPath
+			Object.assign(mockProvider, { cwd })
+			workspaceTracker.dispose()
+			workspaceTracker = new WorkspaceTracker(mockProvider)
+			const initialFiles = deferred<[string[], boolean]>()
+			const list = vitest.mocked(listFiles).mockReset().mockReturnValueOnce(initialFiles.promise)
+			if (state === "pending") list.mockResolvedValueOnce([[path.join(cwd, "current.ts")], false])
+			const initialization = workspaceTracker.initializeFilePaths()
+			const initialSignal = list.mock.calls[0][3]
+			if (state === "complete") {
+				initialFiles.resolve([[path.join(cwd, "original.ts")], false])
+				await initialization
+				await vitest.runAllTimersAsync()
+			}
+
+			Object.assign(vscode.workspace, { workspaceFolders: folders.slice(0, 1) })
+			registeredWorkspaceChangeCallback!()
+			Object.assign(vscode.workspace, { workspaceFolders: folders })
+			registeredWorkspaceChangeCallback!()
+			await vitest.runAllTimersAsync()
+			initialFiles.resolve([[path.join(cwd, "stale.ts")], false])
+			await initialization
+			await vitest.runAllTimersAsync()
+
+			expect(list).toHaveBeenCalledTimes(state === "pending" ? 2 : 1)
+			expect(initialSignal?.aborted).toBe(state === "pending")
+			expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
+				type: "workspaceUpdated",
+				workspaceCwd: cwd,
+				filePaths: [state === "pending" ? "current.ts" : "original.ts"],
+				openedTabs: [],
+			})
+		},
+	)
 
 	it("should discard a superseded initialization in the same workspace", async () => {
 		const discovery = deferred<[string[], boolean]>()
@@ -322,6 +472,7 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["current.ts"],
 			openedTabs: [],
 		})
@@ -332,13 +483,14 @@ describe("WorkspaceTracker", () => {
 		vitest.mocked(listFiles).mockReturnValueOnce(discovery.promise)
 		const initialization = workspaceTracker.initializeFilePaths()
 		const [[remove]] = mockOnDidDelete.mock.calls
-		remove({ fsPath: "/test/workspace/deleted.ts" })
+		remove(vscode.Uri.file("/test/workspace/deleted.ts"))
 		discovery.resolve([["/test/workspace/deleted.ts", "/test/workspace/current.ts"], false])
 		await initialization
 		await vitest.runAllTimersAsync()
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["current.ts"],
 			openedTabs: [],
 		})
@@ -349,7 +501,7 @@ describe("WorkspaceTracker", () => {
 		vitest.mocked(listFiles).mockReturnValueOnce(discovery.promise)
 		const initialization = workspaceTracker.initializeFilePaths()
 		const [[remove]] = mockOnDidDelete.mock.calls
-		remove({ fsPath: "/test/workspace/deleted" })
+		remove(vscode.Uri.file("/test/workspace/deleted"))
 		discovery.resolve([
 			["/test/workspace/deleted/", "/test/workspace/deleted/nested/file.ts", "/test/workspace/deleted-copy.ts"],
 			false,
@@ -359,6 +511,7 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["deleted-copy.ts"],
 			openedTabs: [],
 		})
@@ -376,14 +529,15 @@ describe("WorkspaceTracker", () => {
 		vitest.mocked(vscode.workspace.fs.stat).mockReturnValueOnce(stat.promise)
 		const [[create]] = mockOnDidCreate.mock.calls
 		const [[remove]] = mockOnDidDelete.mock.calls
-		const creation = create({ fsPath: "/test/workspace/deleted/pending.ts" })
-		remove({ fsPath: "/test/workspace/deleted" })
+		const creation = create(vscode.Uri.file("/test/workspace/deleted/pending.ts"))
+		remove(vscode.Uri.file("/test/workspace/deleted"))
 		stat.resolve({ type: vscode.FileType.File, ctime: 0, mtime: 0, size: 0 })
 		await creation
 		await vitest.runAllTimersAsync()
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["deleted-copy.ts"],
 			openedTabs: [],
 		})
@@ -395,15 +549,16 @@ describe("WorkspaceTracker", () => {
 		const initialization = workspaceTracker.initializeFilePaths()
 		const [[remove]] = mockOnDidDelete.mock.calls
 		const [[create]] = mockOnDidCreate.mock.calls
-		const fsPath = "/test/workspace/replaced"
-		remove({ fsPath })
-		await create({ fsPath })
-		discovery.resolve([[`${fsPath}/`], false])
+		const uri = vscode.Uri.file("/test/workspace/replaced")
+		remove(uri)
+		await create(uri)
+		discovery.resolve([[`${uri.fsPath}/`], false])
 		await initialization
 		await vitest.runAllTimersAsync()
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/workspace",
 			filePaths: ["replaced"],
 			openedTabs: [],
 		})
@@ -427,7 +582,7 @@ describe("WorkspaceTracker", () => {
 		const stat = deferred<{ type: number }>()
 		;(vscode.workspace.fs.stat as Mock).mockReturnValueOnce(stat.promise)
 		const [[callback]] = mockOnDidCreate.mock.calls
-		const creation = callback({ fsPath: "/test/workspace/file.ts" })
+		const creation = callback(vscode.Uri.file("/test/workspace/file.ts"))
 		workspaceTracker.dispose()
 		stat.resolve({ type: 1 })
 		await creation
@@ -441,7 +596,7 @@ describe("WorkspaceTracker", () => {
 		const stat = deferred<{ type: number }>()
 		;(vscode.workspace.fs.stat as Mock).mockReturnValueOnce(stat.promise)
 		const [[callback]] = mockOnDidCreate.mock.calls
-		const creation = callback({ fsPath: "/test/workspace/stale.ts" })
+		const creation = callback(vscode.Uri.file("/test/workspace/stale.ts"))
 		;(getWorkspacePath as Mock).mockReturnValue("/test/new-workspace")
 		;(listFiles as Mock).mockResolvedValueOnce([["/test/new-workspace/current.ts"], false])
 		await registeredTabChangeCallback!()
@@ -452,6 +607,7 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/new-workspace",
 			filePaths: ["current.ts"],
 			openedTabs: [],
 		})
@@ -489,6 +645,7 @@ describe("WorkspaceTracker", () => {
 
 		expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/new-workspace",
 			filePaths: ["current.ts"],
 			openedTabs: [],
 		})
@@ -518,6 +675,7 @@ describe("WorkspaceTracker", () => {
 		// Should only have one call to postMessageToWebview
 		expect(mockProvider.postMessageToWebview).toHaveBeenCalledWith({
 			type: "workspaceUpdated",
+			workspaceCwd: "/test/new-workspace",
 			filePaths: [],
 			openedTabs: [],
 		})

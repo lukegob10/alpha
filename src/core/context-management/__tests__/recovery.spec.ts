@@ -217,6 +217,92 @@ describe("bounded context recovery policy", () => {
 		},
 	)
 
+	it.each(["outside", "inside"] as const)(
+		"charges unread mail once when it falls %s the selected tail",
+		async (where) => {
+			const mail: ApiMessage = {
+				role: "user",
+				content: "m".repeat(200),
+				input_origin: "agent",
+				agent_message_id: "m",
+			}
+			const newest: ApiMessage = { role: "user", content: "now" }
+			const messages: ApiMessage[] = [
+				{ role: "user", content: "task" },
+				{ role: "assistant", content: "okay" },
+				where === "outside" ? mail : { role: "user", content: "old" },
+				{ role: "assistant", content: "x".repeat(700) },
+				where === "inside" ? mail : { role: "user", content: "old" },
+				{ role: "assistant", content: "x".repeat(where === "inside" ? 120 : 300) },
+				newest,
+			]
+			const result = await manageContext({
+				messages,
+				totalTokens: 2000,
+				contextWindow: 1000,
+				maxTokens: 100,
+				apiHandler: createCountingHandler(),
+				autoCondenseContext: false,
+				autoCondenseContextPercent: 50,
+				systemPrompt: "System",
+				taskId: "mail-budget",
+			})
+			expect(result.status).toBe("reduced")
+			const visible = getEffectiveApiHistory(result.messages)
+			expect(visible.filter((message) => message.agent_message_id === "m")).toEqual([mail])
+			expect(visible.filter((message) => !message.isTruncationMarker)).toEqual([
+				...messages.slice(0, 2),
+				mail,
+				...(where === "inside" ? [messages[5]] : []),
+				newest,
+			])
+			expect(result.newContextTokensAfterTruncation).toBeLessThanOrEqual(601)
+		},
+	)
+
+	it("truncates projected mixed records while preserving the saved tool receipts on rewind", async () => {
+		const mixed = (text: string): ApiMessage => ({
+			role: "user",
+			content: [
+				{ type: "tool_result", tool_use_id: "stale", content: "orphan" },
+				{ type: "text", text },
+			],
+		})
+		const messages: ApiMessage[] = [
+			{ role: "user", content: "Task" },
+			{ role: "assistant", content: "ok" },
+			mixed("<user_message>Keep the API.</user_message>"),
+			{ role: "assistant", content: "x".repeat(1500) },
+			mixed("Continue"),
+		]
+		const before = structuredClone(messages)
+		const result = await manageContext({
+			messages,
+			totalTokens: 2000,
+			contextWindow: 1000,
+			maxTokens: 100,
+			apiHandler: createCountingHandler(),
+			autoCondenseContext: false,
+			autoCondenseContextPercent: 50,
+			systemPrompt: "System",
+			taskId: "projected-history",
+		})
+		expect(result.status).toBe("reduced")
+		const visible = getEffectiveApiHistory(result.messages)
+		expect(visible.map((message) => message.content)).toEqual([
+			"Task",
+			"ok",
+			[{ type: "text", text: "<user_message>Keep the API.</user_message>" }],
+			expect.stringContaining("Sliding window truncation"),
+			[{ type: "text", text: "Continue" }],
+		])
+		expect(hasToolCallResultIntegrity(visible)).toBe(true)
+		expect(
+			condenseModule.cleanupAfterTruncation(result.messages.filter((message) => !message.isTruncationMarker)),
+		).toEqual(before)
+		expect(messages).toEqual(before)
+	})
+
 	it.each([false, true])("keeps tool pairs together and preserves unread mail (sampled=%s)", async (sampled) => {
 		const messages: ApiMessage[] = [
 			{ role: "user", content: "Initial task", ts: 1 },

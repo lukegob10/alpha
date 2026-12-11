@@ -8,7 +8,11 @@ import { promisify } from "util"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ManagedSubagentWorktreeService, type ManagedWorkerCreationOptions } from "../managed-subagent-worktree.js"
-import { worktreeIncludeService } from "../worktree-include.js"
+
+vi.mock("fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof fs>()
+	return { ...actual, copyFile: vi.fn(actual.copyFile) }
+})
 
 const execFileAsync = promisify(execFile)
 const WORKTREE_TEST_TIMEOUT_MS = 30_000
@@ -174,24 +178,41 @@ describe("ManagedSubagentWorktreeService", () => {
 	)
 
 	it(
-		"removes the registered checkout and owned artifacts when startup inclusion fails",
+		"removes the registered checkout and owned artifacts after a partial include copy",
 		async () => {
+			await write(".gitignore", "a-include.txt\nb-include.txt\n")
+			await write(".worktreeinclude", "a-include.txt\nb-include.txt\n")
+			await write("a-include.txt", "copied before failure\n")
+			await write("b-include.txt", "still in source\n")
 			const validated = await service.validateScope(repo, ["src"])
 			const headBefore = await git(["rev-parse", "HEAD"])
 			const worktreesBefore = await git(["worktree", "list", "--porcelain"])
 			await fs.mkdir(storage, { recursive: true })
 			await fs.writeFile(path.join(storage, "external.txt"), "keep\n")
-			vi.spyOn(worktreeIncludeService, "copyWorktreeIncludeFiles").mockRejectedValueOnce(
-				new Error("include failed"),
-			)
-			await expect(service.create(storage, "inclusion-failure-worker", validated)).rejects.toThrow(
-				"include failed",
+			const { copyFile } = await vi.importActual<typeof fs>("fs/promises")
+			const failure = Object.assign(new Error("include failed"), { code: "EACCES" })
+			await vi.mocked(fs.copyFile).withImplementation(
+				async (source, target, mode) => {
+					if (path.basename(String(source)) === "b-include.txt") {
+						const applied = path.join(path.dirname(String(target)), "a-include.txt")
+						expect(await fs.readFile(applied, "utf8")).toBe("copied before failure\n")
+						throw failure
+					}
+					await copyFile(source, target, mode)
+				},
+				async () => {
+					await expect(service.create(storage, "inclusion-failure-worker", validated)).rejects.toMatchObject({
+						message: expect.stringContaining("b-include.txt"),
+						cause: failure,
+					})
+				},
 			)
 			expect(await fs.readdir(path.join(storage, "subagent-change-sets"))).toEqual([])
 			expect(await fs.readdir(path.join(storage, "subagent-worktrees"))).toEqual([])
 			expect(await git(["worktree", "list", "--porcelain"])).toBe(worktreesBefore)
 			expect(await git(["rev-parse", "HEAD"])).toBe(headBefore)
 			expect(await fs.readFile(path.join(storage, "external.txt"), "utf8")).toBe("keep\n")
+			expect(await fs.readFile(path.join(repo, "b-include.txt"), "utf8")).toBe("still in source\n")
 		},
 		WORKTREE_TEST_TIMEOUT_MS,
 	)

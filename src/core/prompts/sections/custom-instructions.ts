@@ -91,6 +91,9 @@ async function directoryExists(dirPath: string): Promise<boolean> {
 }
 
 const MAX_DEPTH = 5
+// Mode and generic rules each read one directory at a time. Keep the worker
+// count fixed even when both branches discover large rule trees.
+const RULE_DIRECTORY_CONCURRENCY = 8
 
 interface ProjectInstructionBudget {
 	remainingBytes: number
@@ -134,6 +137,22 @@ function takeUtf8Prefix(text: string, maxBytes: number): { text: string; bytesUs
 	}
 
 	return { text: bytes.subarray(0, safeEnd).toString("utf8"), bytesUsed }
+}
+
+async function forEachRuleEntry<T>(entries: readonly T[], visit: (entry: T) => Promise<void>): Promise<void> {
+	let nextIndex = 0
+	let failure: { error: unknown } | undefined
+	const worker = async () => {
+		try {
+			while (!failure && nextIndex < entries.length) {
+				await visit(entries[nextIndex++]!)
+			}
+		} catch (error) {
+			failure ??= { error }
+		}
+	}
+	await Promise.all(Array.from({ length: Math.min(entries.length, RULE_DIRECTORY_CONCURRENCY) }, worker))
+	if (failure) throw failure.error
 }
 
 /**
@@ -197,15 +216,11 @@ async function resolveSymLink(
 				withFileTypes: true,
 				recursive: true,
 			})
-			// Collect promises for recursive calls within the directory
-			const directoryPromises: Promise<void>[] = []
+			// A symlink subtree stays with its caller's worker so recursion cannot
+			// multiply the number of concurrent walks.
 			for (const anotherEntry of anotherEntries) {
-				directoryPromises.push(
-					resolveDirectoryEntry(anotherEntry, resolvedTarget, fileInfo, depth + 1, trustedRoot),
-				)
+				await resolveDirectoryEntry(anotherEntry, resolvedTarget, fileInfo, depth + 1, trustedRoot)
 			}
-			// Wait for all entries in the resolved directory to be processed
-			await Promise.all(directoryPromises)
 		} else if (stats.isSymbolicLink()) {
 			// Handle nested symlinks by awaiting the recursive call
 			await resolveSymLink(resolvedTarget, fileInfo, depth + 1, trustedRoot)
@@ -236,46 +251,26 @@ async function readTextFilesFromDirectory(
 		// Process all entries - regular files and symlinks that might point to files
 		// Store both original path (for sorting) and resolved path (for reading)
 		const fileInfo: Array<{ originalPath: string; resolvedPath: string }> = []
-		// Collect promises for the initial resolution calls
-		const initialPromises: Promise<void>[] = []
-
-		for (const entry of entries) {
-			initialPromises.push(resolveDirectoryEntry(entry, resolvedDirectory, fileInfo, 0, trustedRoot))
-		}
-
-		// Wait for all asynchronous operations (including recursive ones) to complete
-		await Promise.all(initialPromises)
-
-		const fileContents = await Promise.all(
-			fileInfo.map(async ({ originalPath, resolvedPath }) => {
-				try {
-					// Check if it's a file (not a directory)
-					const stats = await fs.stat(resolvedPath)
-					if (stats.isFile()) {
-						// Filter out cache files and system files that shouldn't be in rules
-						if (!shouldIncludeRuleFile(resolvedPath)) {
-							return null
-						}
-						const content = await safeReadFile(resolvedPath)
-						// Use resolvedPath for display to maintain existing behavior
-						return { filename: resolvedPath, content, sortKey: originalPath }
-					}
-					return null
-				} catch (error) {
-					if (isOptionalInstructionFileError(error)) return null
-					throw error
-				}
-			}),
+		await forEachRuleEntry(entries, (entry) =>
+			resolveDirectoryEntry(entry, resolvedDirectory, fileInfo, 0, trustedRoot),
 		)
 
-		// Missing/non-file candidates and excluded files do not contribute instructions.
-		const filteredFiles = fileContents.filter(
-			(item): item is { filename: string; content: string; sortKey: string } => item !== null,
-		)
+		const fileContents: Array<{ filename: string; content: string; sortKey: string }> = []
+		await forEachRuleEntry(fileInfo, async ({ originalPath, resolvedPath }) => {
+			try {
+				const stats = await fs.stat(resolvedPath)
+				if (!stats.isFile() || !shouldIncludeRuleFile(resolvedPath)) return
+				const content = await safeReadFile(resolvedPath)
+				// Display the resolved name but sort by the original entry.
+				fileContents.push({ filename: resolvedPath, content, sortKey: originalPath })
+			} catch (error) {
+				if (!isOptionalInstructionFileError(error)) throw error
+			}
+		})
 
 		// Sort files alphabetically by the original filename (case-insensitive) to ensure consistent order
 		// For symlinks, this will use the symlink name, not the target name
-		return filteredFiles
+		return fileContents
 			.sort((a, b) => {
 				const filenameA = path.basename(a.sortKey).toLowerCase()
 				const filenameB = path.basename(b.sortKey).toLowerCase()

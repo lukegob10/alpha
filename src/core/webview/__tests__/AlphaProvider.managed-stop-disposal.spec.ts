@@ -1,8 +1,12 @@
 import type * as vscode from "vscode"
-import { AlphaCodeEventName } from "@alpha-code/types"
+import { readFile } from "node:fs/promises"
+import path from "node:path"
+import { agentLifecycleEventSchema, AlphaCodeEventName } from "@alpha-code/types"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { WebviewMessage } from "../../../shared/WebviewMessage"
+import { GlobalFileNames } from "../../../shared/globalFileNames"
+import { readAgentTurnEvents } from "../../agent/AgentTurnEventLog"
 import type { TaskHistoryStore } from "../../task-persistence/TaskHistoryStore"
 import { createManagedPublicLifecycleHarness, deferred } from "./managedPublicLifecycleHarness"
 
@@ -25,6 +29,107 @@ async function fixture() {
 }
 
 describe("managed child Stop and provider disposal boundaries", () => {
+	it("interrupts active workers on extension shutdown and publishes one result to their parent", async () => {
+		const value = await fixture()
+		const rootTurn = value.queueTurn(value.root.taskId, "Root shutdown fixture")
+		value.root.start()
+		await rootTurn.entered
+		const child = await value.spawnChild("shutdown-interruption")
+		const nested = await value.spawnChild("nested-shutdown", child.task)
+		const results = [child, nested].map(({ taskId }) => value.runs.waitForResult(taskId))
+		const { AlphaProvider } = await import("../AlphaProvider")
+		await AlphaProvider.disposeAll()
+		await expect(Promise.all(results)).resolves.toMatchObject(
+			[child, nested].map(({ taskId }) => ({ taskId, status: "interrupted", stopReason: "interrupted" })),
+		)
+		const reports = value.store.getSnapshot().mailbox.filter((entry) => entry.kind === "result")
+		expect(reports).toHaveLength(2)
+		for (const [taskId, parentTaskId] of [
+			[nested.taskId, child.taskId],
+			[child.taskId, value.root.taskId],
+		]) {
+			expect(reports).toContainEqual(
+				expect.objectContaining({
+					senderTaskId: taskId,
+					recipientTaskId: parentTaskId,
+					name: "agent_interrupted",
+				}),
+			)
+		}
+		for (const taskId of [value.root.taskId, child.taskId, nested.taskId]) {
+			const taskDir = path.join(value.storagePath, "tasks", taskId)
+			const journal = await readFile(path.join(taskDir, GlobalFileNames.agentLifecycleEvents), "utf8")
+			const lifecycle = journal
+				.trim()
+				.split("\n")
+				.map((line) => agentLifecycleEventSchema.parse(JSON.parse(line)))
+			expect(lifecycle.filter((entry) => entry.type === "turn_terminal")).toMatchObject([
+				{ taskId, payload: { status: "interrupted", reason: "host_shutdown" } },
+			])
+			const diagnostics = await readAgentTurnEvents(taskId, value.storagePath)
+			expect(diagnostics.filter((entry) => entry.event.type === "cancelled")).toMatchObject([
+				{ taskId, event: { type: "cancelled", reason: "host_shutdown" } },
+			])
+		}
+	})
+
+	it("returns the interruption in the blocking delegate receipt without publishing duplicate parent mail", async () => {
+		const value = await fixture()
+		const prepared = await value.provider.prepareSubagentGroup(value.root, [
+			{ objective: "Review the blocking shutdown case", agent_kind: "review" },
+		])
+		const taskId = prepared.envelopes[0].id
+		const turn = value.queueTurn(taskId, "Blocking shutdown fixture")
+		const completion = value.provider.runSubagentGroup(value.root, prepared, value.root.getTaskCancellationSignal())
+		await turn.entered
+		const { AlphaProvider } = await import("../AlphaProvider")
+		await AlphaProvider.disposeAll()
+		await expect(completion).resolves.toMatchObject({
+			status: "interrupted",
+			agents: [{ taskId, status: "interrupted" }],
+		})
+		expect(value.store.getAgent(taskId)?.snapshot).toMatchObject({
+			stopReason: "interrupted",
+			metadata: { delivery: "delegate_task" },
+		})
+		expect(value.store.getSnapshot().mailbox.filter((entry) => entry.kind === "result")).toHaveLength(0)
+	})
+
+	it("rolls back an unpublished launch on shutdown without inventing an interrupted child turn", async () => {
+		const value = await fixture()
+		const prepared = await value.provider.prepareSubagentGroup(value.root, [
+			{ objective: "Review the held launch admission", agent_kind: "review" },
+		])
+		const taskId = prepared.envelopes[0].id
+		const entered = deferred()
+		const release = deferred()
+		const owner = value.provider as unknown as {
+			ensurePreparedSubagentControlRecords(...args: unknown[]): Promise<unknown>
+		}
+		const original = owner.ensurePreparedSubagentControlRecords.bind(value.provider)
+		vi.spyOn(owner, "ensurePreparedSubagentControlRecords").mockImplementationOnce(async (...args) => {
+			const records = await original(...args)
+			entered.resolve()
+			await release.promise
+			return records
+		})
+		const signal = value.root.getTaskLifetimeCancellationSignal()
+		const launch = value.provider.launchPreparedSubagentGroup(value.root, prepared, signal)
+		const settled = Promise.allSettled([launch])
+		await entered.promise
+		const { AlphaProvider } = await import("../AlphaProvider")
+		const closing = AlphaProvider.disposeAll()
+		release.resolve()
+		await closing
+		expect(await settled).toMatchObject([{ status: "rejected", reason: signal.reason }])
+		expect(value.runs.waitForResult(taskId)).toBeUndefined()
+		expect(value.store.getAgent(taskId)).toMatchObject({
+			status: "cancelled",
+			terminalResult: { stopReason: "parent_cancelled" },
+		})
+		expect(value.store.getSnapshot().mailbox.filter((entry) => entry.kind === "result")).toHaveLength(0)
+	})
+
 	it("coalesces disposal reentered synchronously from native task cancellation", async () => {
 		const value = await fixture()
 		const owner = value.provider as unknown as { disposeOwnedResources(): Promise<void> }

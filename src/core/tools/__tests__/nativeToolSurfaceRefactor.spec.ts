@@ -11,7 +11,6 @@ import { ToolScheduler, type ToolExecutionHost } from "../../agent/ToolScheduler
 import { ToolRegistry } from "../ToolRegistry"
 import { createTaskToolSurface } from "../TaskToolSurface"
 import { isToolAllowedForMode } from "../validateToolUse"
-import type { CodeIndexManager } from "../../../services/code-index/manager"
 import type { Task } from "../../task/Task"
 import { buildNativeToolsArrayWithRestrictions, type BuildToolsOptions } from "../../task/build-tools"
 import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
@@ -55,16 +54,13 @@ const crossTaskToolNames = [
 	"stop_task",
 ] as const
 
-const crossTaskMutationToolNames = [
+const planCrossTaskToolNames = new Set<string>([
+	"list_threads",
+	"list_archived_threads",
+	"read_thread",
+	"wait_threads",
 	"create_thread",
-	"fork_thread",
-	"send_message_to_thread",
-	"set_thread_title",
-	"set_thread_archived",
-	"steer_task",
-	"stop_task",
-] as const
-const planCrossTaskReadToolNames = ["list_threads", "list_archived_threads", "read_thread", "wait_threads"] as const
+])
 
 function namesOf(tools: ReturnType<typeof getNativeTools>): string[] {
 	return tools.flatMap((tool) => (tool.type === "function" ? [tool.function.name] : []))
@@ -139,11 +135,6 @@ describe("native tool-surface refactor contract", () => {
 	describe("phase 0: locked advertised surface", () => {
 		it("matches the exact Code catalog, including only the live browser tools", () => {
 			const liveBrowserToolNames = ["open_browser_page", "read_page", "run_playwright_code"] as const
-			const codeIndexManager = {
-				isFeatureEnabled: true,
-				isFeatureConfigured: true,
-				isInitialized: true,
-			} satisfies Partial<CodeIndexManager>
 			const names = namesOf(
 				filterNativeToolsForMode(
 					getNativeTools({
@@ -153,7 +144,7 @@ describe("native tool-surface refactor contract", () => {
 					"code",
 					undefined,
 					undefined,
-					codeIndexManager as unknown as CodeIndexManager,
+					true,
 					{
 						todoListEnabled: true,
 						modelInfo: { ...openAiModelInfoSaneDefaults, includedTools: ["apply_patch"] },
@@ -368,7 +359,11 @@ describe("native tool-surface refactor contract", () => {
 				context: {},
 				getMcpHub: () => ({ getServers: () => [] }),
 			}
-			const buildSurface = (mode: string, crossTaskRole: "root" | "child" | "none") =>
+			const buildSurface = (
+				mode: string,
+				crossTaskRole: "root" | "child" | "none",
+				userRequestText = "Create one independent task for parser review and fork this chat.",
+			) =>
 				buildNativeToolsArrayWithRestrictions({
 					provider: provider as unknown as BuildToolsOptions["provider"],
 					cwd: process.cwd(),
@@ -378,7 +373,7 @@ describe("native tool-surface refactor contract", () => {
 					apiConfiguration: { apiProvider: "openai" },
 					taskKind: "primary",
 					crossTaskRole,
-					userRequestText: "Create one independent task for parser review and fork this chat.",
+					userRequestText,
 				})
 
 			const rootCode = await buildSurface("code", "root")
@@ -400,24 +395,18 @@ describe("native tool-surface refactor contract", () => {
 			const unscopedCode = await buildSurface("code", "none")
 			for (const name of crossTaskToolNames) expect(unscopedCode.surface?.isCallable(name)).toBe(false)
 
-			const rootPlan = await buildSurface("architect", "root")
-			const rootPlanNames = new Set(namesOf(rootPlan.tools))
-			for (const name of crossTaskToolNames) {
-				const isPlanRead = (planCrossTaskReadToolNames as readonly string[]).includes(name)
-				expect(rootPlanNames.has(name)).toBe(isPlanRead)
-				expect(rootPlan.surface?.isCallable(name)).toBe(isPlanRead)
-				expect(rootPlan.surface?.resolve(name) !== undefined).toBe(isPlanRead)
-			}
-			for (const name of crossTaskMutationToolNames) {
-				expect(rootPlan.surface?.isCallable(name)).toBe(false)
-			}
-
-			const childPlan = await buildSurface("architect", "child")
-			const childPlanNames = new Set(namesOf(childPlan.tools))
-			for (const name of crossTaskToolNames) {
-				const isPlanRead = (planCrossTaskReadToolNames as readonly string[]).includes(name)
-				expect(childPlanNames.has(name)).toBe(isPlanRead)
-				expect(childPlan.surface?.isCallable(name)).toBe(isPlanRead)
+			for (const role of ["root", "child"] as const) {
+				const plan = await buildSurface("architect", role)
+				const names = new Set(namesOf(plan.tools))
+				for (const name of crossTaskToolNames) {
+					const allowed = planCrossTaskToolNames.has(name)
+					expect(names.has(name), name).toBe(allowed)
+					expect(plan.surface?.isCallable(name), name).toBe(allowed)
+					expect(plan.surface?.resolve(name) !== undefined, name).toBe(allowed)
+				}
+				const ordinary = await buildSurface("architect", role, "Review the parser.")
+				expect(namesOf(ordinary.tools)).not.toContain("create_thread")
+				expect(ordinary.surface?.isCallable("create_thread")).toBe(false)
 			}
 		})
 

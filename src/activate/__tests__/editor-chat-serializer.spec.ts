@@ -1,15 +1,19 @@
 import type * as vscode from "vscode"
+import { CancellationError } from "vscode"
+import type { ScheduledTaskService } from "../../services/scheduled-tasks"
 
 const mocks = vi.hoisted(() => {
 	const providers: Array<{
 		restoreEditorTask: ReturnType<typeof vi.fn>
 		resolveWebviewView: ReturnType<typeof vi.fn>
+		setScheduledTaskService: ReturnType<typeof vi.fn>
 		dispose: ReturnType<typeof vi.fn>
 	}> = []
 	const createProvider = vi.fn(function () {
 		const provider = {
 			restoreEditorTask: vi.fn().mockResolvedValue(true),
 			resolveWebviewView: vi.fn().mockResolvedValue(undefined),
+			setScheduledTaskService: vi.fn(),
 			dispose: vi.fn().mockResolvedValue(undefined),
 		}
 		providers.push(provider)
@@ -29,6 +33,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock("vscode", () => ({
 	commands: { executeCommand: mocks.executeCommand },
+	CancellationError: class CancellationError extends Error {},
 	window: {
 		registerWebviewPanelSerializer: mocks.registerSerializer,
 		createWebviewPanel: mocks.createWebviewPanel,
@@ -55,7 +60,10 @@ const barrier = () => {
 
 function panelFixture() {
 	const disposals = new Set<() => void>()
-	const close = vi.fn(() => disposals.forEach((listener) => listener()))
+	const close = vi.fn(() => {
+		disposals.forEach((listener) => listener())
+		disposals.clear()
+	})
 	const panel = {
 		webview: { html: "", options: {} },
 		active: true,
@@ -70,12 +78,12 @@ function panelFixture() {
 	return { panel, close }
 }
 
-function fixture() {
+function fixture(scheduledTaskService?: ScheduledTaskService) {
 	const context = { extensionUri: {}, subscriptions: [] } as unknown as vscode.ExtensionContext
 	const outputChannel = { appendLine: vi.fn() } as unknown as vscode.OutputChannel
-	registerEditorChatSerializer({ context, outputChannel })
+	registerEditorChatSerializer({ context, outputChannel, scheduledTaskService })
 	const serializer = mocks.registerSerializer.mock.calls[0][1] as vscode.WebviewPanelSerializer
-	return { context, outputChannel, serializer }
+	return { context, outputChannel, scheduledTaskService, serializer }
 }
 
 const savedTask = (taskId: string) => ({ alphaEditorChat: { version: 1, currentView: { type: "task", taskId } } })
@@ -105,6 +113,29 @@ describe("opening an editor chat", () => {
 		expect(mocks.executeCommand).toHaveBeenCalledExactlyOnceWith("workbench.action.lockEditorGroup")
 	})
 
+	it("attaches the same scheduler before resolving new and restored editors", async () => {
+		const service = { dispose: vi.fn() } as unknown as ScheduledTaskService
+		const options = fixture(service)
+		const opened = panelFixture()
+		mocks.createWebviewPanel.mockReturnValueOnce(opened.panel)
+		const opening = openAlphaInNewTab(options)
+		await vi.runAllTimersAsync()
+		await opening
+		const restored = panelFixture()
+		await options.serializer.deserializeWebviewPanel(restored.panel, savedTask("existing"))
+
+		for (const provider of mocks.providers) {
+			expect(provider.setScheduledTaskService).toHaveBeenCalledExactlyOnceWith(service)
+			expect(provider.setScheduledTaskService.mock.invocationCallOrder[0]).toBeLessThan(
+				provider.resolveWebviewView.mock.invocationCallOrder[0],
+			)
+		}
+		opened.close()
+		expect(mocks.providers[0].dispose).toHaveBeenCalledOnce()
+		expect(mocks.providers[1].dispose).not.toHaveBeenCalled()
+		expect(service.dispose).not.toHaveBeenCalled()
+	})
+
 	it("leaves another active group unlocked while the chat opens", async () => {
 		mocks.tabGroups.activeTabGroup = { viewColumn: 1 }
 		mocks.createWebviewPanel.mockReturnValueOnce(panelFixture().panel)
@@ -114,16 +145,48 @@ describe("opening an editor chat", () => {
 		expect(mocks.executeCommand).not.toHaveBeenCalledWith("workbench.action.lockEditorGroup")
 	})
 
-	it("does not lock a group after its newly opened chat closes", async () => {
+	it("cancels opening when its newly opened chat closes before the group locks", async () => {
 		const { panel, close } = panelFixture()
 		mocks.createWebviewPanel.mockReturnValueOnce(panel)
-		const opening = openAlphaInNewTab(fixture())
+		const opening = openAlphaInNewTab(fixture()).catch((error: unknown) => error)
 		await vi.advanceTimersByTimeAsync(0)
 		close()
 		await vi.runAllTimersAsync()
-		await expect(opening).resolves.toBe(mocks.providers[0])
+		expect(await opening).toBeInstanceOf(CancellationError)
 		expect(mocks.executeCommand).not.toHaveBeenCalledWith("workbench.action.lockEditorGroup")
+		expect(mocks.providers[0].dispose).toHaveBeenCalledOnce()
 	})
+
+	it("returns the attached chat when the host cannot lock its editor group", async () => {
+		const { panel, close } = panelFixture()
+		mocks.createWebviewPanel.mockReturnValueOnce(panel)
+		mocks.executeCommand.mockRejectedValueOnce(new Error("Editor group unavailable"))
+		const opening = openAlphaInNewTab(fixture()).catch((error: unknown) => error)
+		await vi.runAllTimersAsync()
+		expect(await opening).toBe(mocks.providers[0])
+		expect(getPanel()).toBe(panel)
+		expect(close).not.toHaveBeenCalled()
+	})
+
+	it.each(["success", "failure"])(
+		"cancels opening when its chat closes during a pending group lock (%s)",
+		async (outcome) => {
+			const locking = barrier()
+			mocks.executeCommand.mockImplementationOnce(async () => {
+				await locking.promise
+				if (outcome === "failure") throw new Error("Editor group unavailable")
+			})
+			const { panel, close } = panelFixture()
+			mocks.createWebviewPanel.mockReturnValueOnce(panel)
+			const opening = openAlphaInNewTab(fixture()).catch((error: unknown) => error)
+			await vi.runAllTimersAsync()
+			expect(mocks.executeCommand).toHaveBeenCalledWith("workbench.action.lockEditorGroup")
+			close()
+			locking.resolve()
+			expect(await opening).toBeInstanceOf(CancellationError)
+			expect(mocks.providers[0].dispose).toHaveBeenCalledOnce()
+		},
+	)
 
 	it("closes a newly created tab when attaching its chat fails", async () => {
 		const { panel, close } = panelFixture()
@@ -168,6 +231,35 @@ describe("editor chat panel serializer", () => {
 		expect(mocks.providers[1].dispose).not.toHaveBeenCalled()
 	})
 
+	it("releases closed chat panels when repeatedly reopening a saved editor", async () => {
+		const { context, serializer } = fixture()
+		const hostSubscriptions = [...context.subscriptions]
+		for (let index = 0; index < 3; index++) {
+			const { panel, close } = panelFixture()
+			await serializer.deserializeWebviewPanel(panel, savedTask("saved-task"))
+			expect(getPanel()).toBe(panel)
+			close()
+			expect(mocks.providers[index].dispose).toHaveBeenCalledOnce()
+			expect(getPanel()).not.toBe(panel)
+			expect(context.subscriptions).toEqual(hostSubscriptions)
+		}
+	})
+
+	it("keeps the preceding editor chat available for focus when the newest tab closes", async () => {
+		const { serializer } = fixture()
+		const first = panelFixture()
+		const second = panelFixture()
+		await serializer.deserializeWebviewPanel(first.panel, savedTask("first-task"))
+		await serializer.deserializeWebviewPanel(second.panel, savedTask("second-task"))
+		Object.assign(second.panel, { active: false })
+		expect(getPanel()).toBe(first.panel)
+		second.close()
+		expect(getPanel()).toBe(first.panel)
+		expect(mocks.providers[0].dispose).not.toHaveBeenCalled()
+		first.close()
+		expect(getPanel()).toBeUndefined()
+	})
+
 	it("restores a saved draft without starting or looking up a task", async () => {
 		const { serializer } = fixture()
 		const { panel } = panelFixture()
@@ -205,12 +297,13 @@ describe("editor chat panel serializer", () => {
 			const provider = {
 				restoreEditorTask: vi.fn().mockRejectedValue(new Error("SECRET missing saved provider")),
 				resolveWebviewView: vi.fn(),
+				setScheduledTaskService: vi.fn(),
 				dispose: vi.fn().mockResolvedValue(undefined),
 			}
 			mocks.providers.push(provider)
 			return provider
 		})
-		const { panel } = panelFixture()
+		const { panel, close } = panelFixture()
 		const state = savedTask("deleted-task")
 		await serializer.deserializeWebviewPanel(panel, state)
 		expect(mocks.providers[0].resolveWebviewView).not.toHaveBeenCalled()
@@ -218,6 +311,8 @@ describe("editor chat panel serializer", () => {
 		expect(panel.webview.html).toContain("common:editorChatRestore.unavailable")
 		expect(state).toEqual(savedTask("deleted-task"))
 		expect(JSON.stringify(vi.mocked(outputChannel.appendLine).mock.calls)).not.toContain("SECRET")
+		close()
+		expect(mocks.providers[0].dispose).toHaveBeenCalledOnce()
 	})
 
 	it("does not create a provider after the panel closes while setup is loading", async () => {
@@ -245,6 +340,7 @@ describe("editor chat panel serializer", () => {
 					return ready.promise
 				}),
 				resolveWebviewView: vi.fn(),
+				setScheduledTaskService: vi.fn(),
 				dispose: vi.fn().mockResolvedValue(undefined),
 			}
 			mocks.providers.push(provider)

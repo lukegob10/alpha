@@ -2,6 +2,7 @@ import * as vscode from "vscode"
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { randomBytes } from "node:crypto"
+import { pathToFileURL } from "node:url"
 import {
 	HTML_DOCUMENT_LIMITS,
 	HTML_DOCUMENT_VIEW_TYPE,
@@ -50,13 +51,27 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 	async open(
 		input: unknown,
 		restoredPanel?: vscode.WebviewPanel,
-		options: { automatic?: boolean; isCurrent?: () => boolean } = {},
+		options: { automatic?: boolean; isCurrent?: () => boolean; expectedWorkspaceRootUri?: string } = {},
 	): Promise<void> {
 		// Capture the tab group before file validation yields, including when an editor webview has focus.
 		const viewColumn = vscode.window.tabGroups.activeTabGroup.viewColumn
 		const target = htmlDocumentTargetSchema.parse(input)
-		const resolved = await resolveDocumentPath(target.uri, this.roots(), true)
-		if (this.disposed || options.isCurrent?.() === false) return
+		let restoredPanelClosed = false
+		const closeSubscription = restoredPanel?.onDidDispose(() => {
+			restoredPanelClosed = true
+		})
+		let resolved: Awaited<ReturnType<typeof resolveDocumentPath>>
+		try {
+			resolved = await resolveDocumentPath(target.uri, this.roots(), true)
+		} finally {
+			closeSubscription?.dispose()
+		}
+		if (this.disposed || restoredPanelClosed || options.isCurrent?.() === false) return
+		if (
+			options.expectedWorkspaceRootUri &&
+			pathToFileURL(resolved.root).toString() !== options.expectedWorkspaceRootUri
+		)
+			throw new Error("scope")
 		const existing = this.entries.get(resolved.uri)
 		if (existing) {
 			restoredPanel?.dispose()
@@ -90,7 +105,21 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 			disposables: [],
 			imageWatchers: new Map(),
 		}
-		this.entries.set(resolved.uri, entry)
+		try {
+			entry.disposables.push(panel.onDidDispose(() => this.close(entry)))
+			this.setupPanel(entry)
+			if (entry.closed) return
+			this.entries.set(resolved.uri, entry)
+			this.schedule(entry, true)
+		} catch (error) {
+			this.close(entry)
+			if (!restoredPanel) panel.dispose()
+			throw error
+		}
+	}
+
+	private setupPanel(entry: Entry): void {
+		const { panel } = entry
 		const assetRoot = vscode.Uri.joinPath(this.extensionUri, "webview-ui", "build")
 		panel.webview.options = {
 			enableScripts: true,
@@ -101,7 +130,6 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 				vscode.Uri.joinPath(assetRoot, "html-document"),
 			],
 		}
-		entry.disposables.push(panel.onDidDispose(() => this.close(entry)))
 		entry.disposables.push(
 			panel.webview.onDidReceiveMessage((message: unknown) => {
 				void this.message(entry, message).catch(() => {
@@ -120,21 +148,32 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 			}),
 		)
 		entry.disposables.push(vscode.workspace.onDidChangeWorkspaceFolders(() => this.schedule(entry)))
-		const watcher = vscode.workspace.createFileSystemWatcher(
-			new vscode.RelativePattern(path.dirname(entry.fsPath), path.basename(entry.fsPath)),
-		)
-		entry.disposables.push(
-			watcher,
-			watcher.onDidChange(() => this.schedule(entry)),
-			watcher.onDidCreate(() => this.schedule(entry)),
-			watcher.onDidDelete(() => this.schedule(entry)),
-		)
+		entry.disposables.push(this.watchFile(entry, entry.fsPath))
 		panel.webview.html = this.shell(entry, assetRoot)
-		this.schedule(entry, true)
 	}
 
 	private sameFile(a: string, b: string): boolean {
 		return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
+	}
+
+	private watchFile(entry: Entry, fsPath: string): vscode.Disposable {
+		const filename = path.basename(fsPath)
+		// A RelativePattern trims whitespace and interprets glob metacharacters.
+		// Listen in the immediate directory when it cannot match a literal name.
+		const pattern = filename.trim() !== filename || /[?*[\]{}]/.test(filename) ? "*" : filename
+		const watcher = vscode.workspace.createFileSystemWatcher(
+			new vscode.RelativePattern(path.dirname(fsPath), pattern),
+		)
+		const refresh = (uri: vscode.Uri) => {
+			if (uri.scheme === "file" && this.sameFile(uri.fsPath, fsPath)) this.schedule(entry)
+		}
+		const subscriptions = [watcher.onDidChange(refresh), watcher.onDidCreate(refresh), watcher.onDidDelete(refresh)]
+		return {
+			dispose: () => {
+				for (const subscription of subscriptions) subscription.dispose()
+				watcher.dispose()
+			},
+		}
 	}
 
 	private sourceChanged(entry: Entry, uri: vscode.Uri): void {
@@ -164,7 +203,7 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 			JSON.stringify({
 				documentId: entry.target.uri,
 				token: entry.token,
-				target: entry.target,
+				target: { ...entry.target, workspaceRootUri: pathToFileURL(entry.root).toString() },
 				labels,
 				sanitizer: {
 					tags: HTML_DOCUMENT_TAGS,
@@ -335,18 +374,7 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 			}
 			if (entry.closed || entry.revision !== revision) return
 			const absolute = path.join(entry.root, ...imagePath.split("/"))
-			const watcher = vscode.workspace.createFileSystemWatcher(
-				new vscode.RelativePattern(path.dirname(absolute), path.basename(absolute)),
-			)
-			const subscriptions = [
-				watcher,
-				watcher.onDidChange(() => this.schedule(entry)),
-				watcher.onDidCreate(() => this.schedule(entry)),
-				watcher.onDidDelete(() => this.schedule(entry)),
-			]
-			entry.imageWatchers.set(imagePath, {
-				dispose: () => subscriptions.forEach((subscription) => subscription.dispose()),
-			})
+			entry.imageWatchers.set(imagePath, this.watchFile(entry, absolute))
 		}
 	}
 
@@ -355,7 +383,7 @@ export class HtmlDocumentViewer implements vscode.Disposable {
 		entry.closed = true
 		entry.parser.dispose()
 		if (entry.timer) clearTimeout(entry.timer)
-		this.entries.delete(entry.target.uri)
+		if (this.entries.get(entry.target.uri) === entry) this.entries.delete(entry.target.uri)
 		for (const disposable of entry.disposables) disposable.dispose()
 		for (const watcher of entry.imageWatchers.values()) watcher.dispose()
 		entry.imageWatchers.clear()

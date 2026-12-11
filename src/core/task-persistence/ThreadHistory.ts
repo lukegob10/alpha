@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto"
-import type {
-	AgentLifecycleEvent,
-	AlphaMessage,
-	ThreadReadOptions,
-	ThreadReadResult,
-	ThreadRuntimeStatus,
-	ThreadTurnSummary,
-	ThreadVisibleItem,
+import {
+	normalizeAssistantMessageMetadata,
+	type AgentLifecycleEvent,
+	type AlphaMessage,
+	type ThreadReadOptions,
+	type ThreadReadResult,
+	type ThreadRuntimeStatus,
+	type ThreadTurnSummary,
+	type ThreadVisibleItem,
 } from "@alpha-code/types"
 
 import type { ApiMessage } from "./apiMessages"
@@ -289,22 +290,30 @@ function visibleItems(turn: HistoryTurn, options: ThreadReadOptions): ThreadVisi
 	)
 	for (let index = 0; index < turn.messages.length; index++) {
 		const message = turn.messages[index]
-		if (message.condenseParent || message.isSummary || message.type === "reasoning") continue
+		if (message.type === "reasoning") continue
 		const id = `${turn.id}:${index}`
-		const text = textContent(message.content)
-		if (text) {
-			if (message.role === "assistant") {
+		const content = blocks(message)
+		if (message.role === "user") {
+			const text = textContent(message.content)
+			if (text) items.push({ type: "userMessage", id, content: [{ type: "text", text: limitText(text, 2_000) }] })
+		} else if (typeof message.content === "string" && message.content) {
+			content.push({ type: "text", text: message.content })
+		}
+		let firstAssistantBlock = true
+		for (const [blockIndex, block] of content.entries()) {
+			if (message.role === "assistant" && block.type === "text" && typeof block.text === "string" && block.text) {
+				const metadata = normalizeAssistantMessageMetadata({ id: block.id, phase: block.phase })
+				const phase = metadata.phase ?? message.phase
 				items.push({
 					type: "agentMessage",
-					id,
-					text,
-					...(message.phase ? { phase: message.phase } : {}),
+					// A legacy envelope's first visible text keeps its existing synthetic ID.
+					id: metadata.id ?? (firstAssistantBlock ? id : `${id}:${blockIndex}`),
+					text: block.text,
+					...(phase ? { phase } : {}),
 				})
-			} else {
-				items.push({ type: "userMessage", id, content: [{ type: "text", text: limitText(text, 2_000) }] })
+				firstAssistantBlock = false
+				continue
 			}
-		}
-		for (const block of blocks(message)) {
 			const callId = getToolCallId(block)
 			const resultId = getToolResultId(block)
 			if (callId !== undefined && typeof block.name === "string") {
@@ -355,7 +364,11 @@ export function buildThreadReadResult(input: ThreadHistoryReadInput): ThreadRead
 		throw new Error("maxOutputCharsPerItem must be between 0 and 20000")
 	}
 	const completedText = completionTexts(input.uiMessages ?? [])
-	const all = partitionTurns(input.taskId, input.apiMessages, completedText, input.lifecycleEvents ?? [])
+	// Compaction retains the original conversation. Exclude its model-only additions before assigning turn IDs.
+	const conversation = input.apiMessages.filter(
+		(message) => !message.isSummary && !message.isTruncationMarker && !message.condenseCopyParent,
+	)
+	const all = partitionTurns(input.taskId, conversation, completedText, input.lifecycleEvents ?? [])
 	let end = all.length
 	if (options.cursor !== undefined) {
 		end = all.findIndex((turn) => turn.id === options.cursor)

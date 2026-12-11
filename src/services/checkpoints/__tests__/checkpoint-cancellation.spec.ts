@@ -7,6 +7,9 @@ const gitState = vi.hoisted(() => ({
 		signal?: AbortSignal
 		add: import("vitest").Mock
 		commit: import("vitest").Mock
+		revparse: import("vitest").Mock
+		clean: import("vitest").Mock
+		reset: import("vitest").Mock
 	}[],
 	addBarrier: undefined as Promise<void> | undefined,
 }))
@@ -109,5 +112,56 @@ describe("checkpoint operation cancellation", () => {
 		expect(gitState.clients[1].signal).toBeUndefined()
 		cancellation.abort()
 		await expect(service.restoreCheckpoint("a".repeat(40))).resolves.toBeUndefined()
+	})
+
+	it("skips a restore superseded while Git resolves its commit and releases the queue", async () => {
+		const service = createService()
+		await service.initShadowGit()
+		const git = gitState.clients[0]
+		const commitHash = "a".repeat(40)
+		const resolving = deferred()
+		const finishResolution = deferred()
+		git.revparse.mockImplementationOnce(async () => {
+			resolving.resolve()
+			await finishResolution.promise
+			return commitHash
+		})
+		const restored = vi.fn()
+		service.on("restore", restored)
+		const isCurrent = vi.fn(() => true)
+		const superseded = service.restoreCheckpoint(commitHash, isCurrent)
+		await resolving.promise
+		isCurrent.mockReturnValue(false)
+		finishResolution.resolve()
+
+		await expect(superseded).resolves.toBe(false)
+		expect(git.clean).not.toHaveBeenCalled()
+		expect(git.reset).not.toHaveBeenCalled()
+		expect(restored).not.toHaveBeenCalled()
+		await service.restoreCheckpoint(commitHash)
+		expect(git.clean).toHaveBeenCalledOnce()
+		expect(git.reset).toHaveBeenCalledExactlyOnceWith(["--hard", commitHash])
+		expect(restored).toHaveBeenCalledOnce()
+	})
+
+	it("finishes an admitted restore when it is superseded after the first workspace write starts", async () => {
+		const service = createService()
+		await service.initShadowGit()
+		const git = gitState.clients[0]
+		const commitHash = "a".repeat(40)
+		const cleaning = deferred()
+		const finishCleaning = deferred()
+		git.clean.mockImplementationOnce(() => {
+			cleaning.resolve()
+			return finishCleaning.promise
+		})
+		const isCurrent = vi.fn(() => true)
+		const restore = service.restoreCheckpoint(commitHash, isCurrent)
+		await cleaning.promise
+		isCurrent.mockReturnValue(false)
+		finishCleaning.resolve()
+
+		await expect(restore).resolves.toBeUndefined()
+		expect(git.reset).toHaveBeenCalledExactlyOnceWith(["--hard", commitHash])
 	})
 })

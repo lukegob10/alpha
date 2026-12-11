@@ -6,6 +6,7 @@ import { memorySettingsSchema, type HistoryItem, type MemorySettings } from "@al
 import type { MemoryCoordinatorOptions } from "../../../services/memory/MemoryCoordinator"
 import type { MemoryStore } from "../../../services/memory/MemoryStore"
 import { API } from "../../../extension/api"
+import type { Task } from "../../task/Task"
 import { AlphaProvider } from "../AlphaProvider"
 
 interface CoordinatorDouble {
@@ -116,6 +117,7 @@ function fixture(settings?: Partial<MemorySettings>, shared?: SharedFixture): Pr
 		taskHistoryStoreReady: Promise.resolve(),
 		taskHistoryStore: { getAll: () => history, dispose: historyDisposed },
 		taskSessions: {
+			getTask: vi.fn((id: string) => (id === task.taskId ? task : undefined)),
 			getLiveTaskIds: vi.fn(() => [task.taskId]),
 			getOwnedTasks: vi.fn(() => [task]),
 			disposeView: vi.fn(),
@@ -225,6 +227,29 @@ describe("AlphaProvider memory lifecycle", () => {
 		await provider.setValue("memorySettings", disabled)
 		expect(task.setMemoryGenerationEnabled).toHaveBeenCalledTimes(2)
 		expect(task.setMemoryGenerationEnabled).toHaveBeenLastCalledWith(false)
+	})
+
+	it("applies a generation change to the original thread when selection changes during persistence", async () => {
+		const first = fixture({ enabled: true })
+		const sibling = fixture(undefined, first)
+		await first.provider.refreshMemorySettings()
+		const entered = deferred()
+		const release = deferred()
+		first.contextProxy.setValue.mockImplementationOnce(async (key, value) => {
+			entered.resolve()
+			await release.promise
+			first.state[key] = value
+		})
+		const setting = memorySettingsSchema.parse({ enabled: true, generateMemories: false })
+		const changing = first.provider.setValue("memorySettings", setting)
+		await entered.promise
+		vi.mocked(first.provider.getCurrentTask).mockReturnValue(sibling.task as unknown as Task)
+		release.resolve()
+		await changing
+
+		expect(first.provider.getMemorySettings()).toEqual(setting)
+		expect(first.task.setMemoryGenerationEnabled).toHaveBeenCalledExactlyOnceWith(false)
+		expect(sibling.task.setMemoryGenerationEnabled).not.toHaveBeenCalled()
 	})
 
 	it("continues recording retrieval usage when generation is disabled", async () => {

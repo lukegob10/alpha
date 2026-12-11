@@ -46,6 +46,7 @@ vi.mock("vscode", () => {
 
 describe("AlphaIgnoreController", () => {
 	const TEST_CWD = "/test/path"
+	const malformedPolicy = Buffer.concat([Buffer.from("hidden-notes.md"), Buffer.from([0xff])])
 	let controller: AlphaIgnoreController
 	let mockLstat: Mock<typeof fs.lstat>
 	let mockReadFile: Mock<typeof fs.readFile>
@@ -86,23 +87,25 @@ describe("AlphaIgnoreController", () => {
 		 */
 		it("should load .alphaignore patterns on initialization when file exists", async () => {
 			// Setup mocks to simulate existing .alphaignore file
-			mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets.json")
+			const content = "node_modules\n.git\nsecrets.json\nnotes-\uFFFD.md"
+			mockReadFile.mockResolvedValue(Buffer.from(content))
 
 			// Initialize controller
 			await controller.initialize()
 
 			// Verify file was checked and read
 			expect(mockLstat).toHaveBeenCalledWith(path.join(TEST_CWD, ".alphaignore"))
-			expect(mockReadFile).toHaveBeenCalledWith(path.join(TEST_CWD, ".alphaignore"), "utf8")
+			expect(mockReadFile).toHaveBeenCalledWith(path.join(TEST_CWD, ".alphaignore"))
 
 			// Verify content was stored
-			expect(controller.alphaIgnoreContent).toBe("node_modules\n.git\nsecrets.json")
+			expect(controller.alphaIgnoreContent).toBe(content)
 
 			// Test that ignore patterns were applied
 			expect(controller.validateAccess("node_modules/package.json")).toBe(false)
 			expect(controller.validateAccess("src/app.ts")).toBe(true)
 			expect(controller.validateAccess(".git/config")).toBe(false)
 			expect(controller.validateAccess("secrets.json")).toBe(false)
+			expect(controller.validateAccess("notes-\uFFFD.md")).toBe(false)
 		})
 
 		/**
@@ -161,10 +164,22 @@ describe("AlphaIgnoreController", () => {
 			consoleSpy.mockRestore()
 		})
 
+		it("fails initialization when the policy contains malformed UTF-8", async () => {
+			mockReadFile.mockResolvedValueOnce(malformedPolicy)
+			const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				await expect(controller.initialize()).rejects.toThrow("Unable to load .alphaignore policy")
+				expect(controller.validateAccess("hidden-notes.md")).toBe(false)
+				expect(controller.alphaIgnoreContent).toBeUndefined()
+			} finally {
+				consoleSpy.mockRestore()
+			}
+		})
+
 		it("defers readiness to a watcher reload that supersedes the initial read", async () => {
-			let finishReload!: (content: string) => void
-			const reloadGate = new Promise<string>((resolve) => (finishReload = resolve))
-			mockReadFile.mockResolvedValueOnce("").mockReturnValueOnce(reloadGate)
+			let finishReload!: (content: Buffer) => void
+			const reloadGate = new Promise<Buffer>((resolve) => (finishReload = resolve))
+			mockReadFile.mockResolvedValueOnce(Buffer.alloc(0)).mockReturnValueOnce(reloadGate)
 			const ready = vi.fn()
 			const initializing = controller.initialize().then(ready)
 			const reload = mockWatcher.onDidChange.mock.calls[0][0]()
@@ -173,7 +188,7 @@ describe("AlphaIgnoreController", () => {
 				expect(ready).not.toHaveBeenCalled()
 				expect(controller.validateAccess("private-notes.md")).toBe(false)
 			} finally {
-				finishReload("private-notes.md")
+				finishReload(Buffer.from("private-notes.md"))
 				await Promise.all([initializing, reload])
 			}
 			expect(controller.validateAccess("private-notes.md")).toBe(false)
@@ -181,7 +196,7 @@ describe("AlphaIgnoreController", () => {
 		})
 
 		it("keeps the last known-good policy while a reload is pending or fails", async () => {
-			mockReadFile.mockResolvedValueOnce("secrets/**")
+			mockReadFile.mockResolvedValueOnce(Buffer.from("secrets/**"))
 			await controller.initialize()
 
 			let rejectReload!: (error: Error) => void
@@ -206,7 +221,7 @@ describe("AlphaIgnoreController", () => {
 		it.each(["EACCES", "EIO"])(
 			"retains known restrictions when the policy entry cannot be checked: %s",
 			async (code) => {
-				mockReadFile.mockResolvedValue("secrets/**")
+				mockReadFile.mockResolvedValue(Buffer.from("secrets/**"))
 				await controller.initialize()
 				mockReadFile.mockClear()
 				const error = Object.assign(new Error("Cannot inspect policy"), { code })
@@ -225,7 +240,7 @@ describe("AlphaIgnoreController", () => {
 		)
 
 		it("retains known restrictions when an existing policy link has a missing target", async () => {
-			mockReadFile.mockResolvedValue("secrets/**")
+			mockReadFile.mockResolvedValue(Buffer.from("secrets/**"))
 			await controller.initialize()
 			const error = Object.assign(new Error("Missing link target"), { code: "ENOENT" })
 			vi.mocked(fs.access).mockRejectedValueOnce(error)
@@ -241,8 +256,8 @@ describe("AlphaIgnoreController", () => {
 		})
 
 		it("does not let an older overlapping reload replace newer rules", async () => {
-			let resolveOlder!: (content: string) => void
-			let resolveNewer!: (content: string) => void
+			let resolveOlder!: (content: Buffer) => void
+			let resolveNewer!: (content: Buffer) => void
 			mockReadFile
 				.mockImplementationOnce(
 					() =>
@@ -262,9 +277,9 @@ describe("AlphaIgnoreController", () => {
 			const newerReload = controller.initialize()
 			await vi.waitFor(() => expect(mockReadFile).toHaveBeenCalledTimes(2))
 
-			resolveNewer("new-policy/**")
+			resolveNewer(Buffer.from("new-policy/**"))
 			await newerReload
-			resolveOlder("old-policy/**")
+			resolveOlder(Buffer.from("old-policy/**"))
 			await olderReload
 
 			expect(controller.alphaIgnoreContent).toBe("new-policy/**")
@@ -273,7 +288,7 @@ describe("AlphaIgnoreController", () => {
 		})
 
 		it("treats an existing empty .alphaignore as an active policy file", async () => {
-			mockReadFile.mockResolvedValue("")
+			mockReadFile.mockResolvedValue(Buffer.alloc(0))
 			await controller.initialize()
 
 			expect(controller.validateAccess(".alphaignore")).toBe(false)
@@ -284,7 +299,7 @@ describe("AlphaIgnoreController", () => {
 	describe("validateAccess", () => {
 		beforeEach(async () => {
 			// Setup .alphaignore content
-			mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets/**\n*.log")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git\nsecrets/**\n*.log"))
 			await controller.initialize()
 		})
 
@@ -393,7 +408,7 @@ describe("AlphaIgnoreController", () => {
 	describe("validateCommand", () => {
 		beforeEach(async () => {
 			// Setup .alphaignore content
-			mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets/**\n*.log")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git\nsecrets/**\n*.log"))
 			await controller.initialize()
 		})
 
@@ -524,7 +539,7 @@ describe("AlphaIgnoreController", () => {
 	describe("filterPaths", () => {
 		beforeEach(async () => {
 			// Setup .alphaignore content
-			mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets/**\n*.log")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git\nsecrets/**\n*.log"))
 			await controller.initialize()
 		})
 
@@ -589,7 +604,7 @@ describe("AlphaIgnoreController", () => {
 		 */
 		it("should generate formatted instructions when .alphaignore exists", async () => {
 			// Setup .alphaignore content
-			mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets/**")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git\nsecrets/**"))
 			await controller.initialize()
 
 			const instructions = controller.getInstructions()
@@ -638,10 +653,26 @@ describe("AlphaIgnoreController", () => {
 	})
 
 	describe("file watcher", () => {
+		it("preserves the last policy when a change contains malformed UTF-8", async () => {
+			mockReadFile.mockResolvedValueOnce(Buffer.from("hidden-notes.md"))
+			await controller.initialize()
+			mockReadFile.mockResolvedValueOnce(malformedPolicy)
+			const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+			try {
+				const reload = mockWatcher.onDidChange.mock.calls[0][0]
+				await reload()
+				expect(controller.validateAccess("hidden-notes.md")).toBe(false)
+				expect(controller.validateAccess("visible-notes.md")).toBe(true)
+				expect(controller.alphaIgnoreContent).toBe("hidden-notes.md")
+			} finally {
+				consoleSpy.mockRestore()
+			}
+		})
+
 		it.each(["onDidChange", "onDidCreate", "onDidDelete"] as const)(
 			"retains known restrictions and settles a failed %s reload",
 			async (event) => {
-				mockReadFile.mockResolvedValue("secrets/**")
+				mockReadFile.mockResolvedValue(Buffer.from("secrets/**"))
 				await controller.initialize()
 				const error = Object.assign(new Error("Cannot inspect policy"), { code: "EIO" })
 				vi.mocked(fs.access).mockRejectedValueOnce(error)
@@ -682,7 +713,7 @@ describe("AlphaIgnoreController", () => {
 
 			// Now simulate file creation
 			mockLstat.mockResolvedValue(Object.create(fsSync.Stats.prototype) as fsSync.Stats)
-			mockReadFile.mockResolvedValue("node_modules")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules"))
 
 			// Force reload of .alphaignore content manually
 			await controller.initialize()
@@ -699,7 +730,7 @@ describe("AlphaIgnoreController", () => {
 		 */
 		it("should reload .alphaignore when file is changed", async () => {
 			// Setup initial state with .alphaignore
-			mockReadFile.mockResolvedValue("node_modules")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules"))
 			await controller.initialize()
 
 			// Verify initial state
@@ -707,7 +738,7 @@ describe("AlphaIgnoreController", () => {
 			expect(controller.validateAccess(".git/config")).toBe(true)
 
 			// Simulate file change
-			mockReadFile.mockResolvedValue("node_modules\n.git")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git"))
 
 			// Instead of relying on the onChange handler, manually reload
 			// This is because the mock watcher doesn't actually trigger the reload in tests
@@ -726,7 +757,7 @@ describe("AlphaIgnoreController", () => {
 		 */
 		it("should reset when .alphaignore is deleted", async () => {
 			// Setup initial state with .alphaignore
-			mockReadFile.mockResolvedValue("node_modules")
+			mockReadFile.mockResolvedValue(Buffer.from("node_modules"))
 			await controller.initialize()
 
 			// Verify initial state

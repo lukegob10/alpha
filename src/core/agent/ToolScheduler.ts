@@ -50,6 +50,7 @@ import { AskIgnoredError } from "../task/AskIgnoredError"
 import { AlphaProtectedController } from "../protect/AlphaProtectedController"
 import type { Task } from "../task/Task"
 import { validateToolUse } from "../tools/validateToolUse"
+import type { TaskToolSurface } from "../tools/TaskToolSurface"
 import type { AgentResponse, AgentToolCall } from "./AgentResponse"
 import type { AgentTurnEvent } from "./AgentTurnEvents"
 import type {
@@ -84,10 +85,14 @@ export interface ToolSchedulerOptions {
 	disabledTools?: string[]
 	includedTools?: string[]
 	policy?: ToolPolicySnapshot
+	/** The captured incident surface authorizes its single host-scoped read independently of mode groups. */
+	diagnosticSurface?: TaskToolSurface
 	readGrant?: TaskReadGrant
 	/** Trusted extension adapter location; admits only the packaged authoring reference allowlist for read_file. */
 	bundledSkillExtensionPath?: string
 	signal?: AbortSignal
+	/** Closes new admissions and approvals on steer, independent of effect cancellation. */
+	admissionSignal?: AbortSignal
 	/** Optional test/host override for mode and disabled-tool validation. */
 	validateCall?: (call: AgentToolCall, toolCall: ToolUse<any>) => void
 	/** Revalidate the persisted assistant boundary immediately before an effect. */
@@ -826,6 +831,7 @@ export class ToolScheduler {
 	private batchController = new AbortController()
 	private approvalAbortRequested = false
 	private executionSignal: AbortSignal = this.batchController.signal
+	private admissionSignal: AbortSignal = this.executionSignal
 	private approvalRequestCount = 0
 	private approvalDeniedCount = 0
 	private approvalCancelledCount = 0
@@ -863,7 +869,7 @@ export class ToolScheduler {
 	}
 
 	private runApproval<T>(operation: () => Promise<T>): Promise<T | undefined> {
-		return this.approvalMutex.run(operation, this.executionSignal)
+		return this.approvalMutex.run(operation, this.admissionSignal)
 	}
 
 	private get executionHost(): ToolExecutionHost {
@@ -912,7 +918,7 @@ export class ToolScheduler {
 		// scoped retry gate before a user-installed hook can run a command.
 		const skipHook = () => {
 			if (
-				this.isCancelled() ||
+				this.admissionClosed() ||
 				this.executionHost.shouldStopRepeatedToolCall?.(
 					getSchedulerToolIdentity(this.options.registry, item.call.name),
 					item.toolCall?.nativeArgs ?? item.call.arguments,
@@ -933,10 +939,10 @@ export class ToolScheduler {
 		try {
 			outcome = await this.options.preToolUse(
 				{ ...item.call, name: item.toolCall.name, arguments: structuredClone(item.toolCall.nativeArgs ?? {}) },
-				this.executionSignal,
+				this.admissionSignal,
 			)
 		} catch (error) {
-			if (this.isCancelled()) return item
+			if (this.admissionClosed()) return item
 			item.validationError = t("common:lifecycleHooks.preToolAdapterFailed", { error: this.errorMessage(error) })
 			item.failure = createToolFailure({
 				reason: "pre_launch_rejected",
@@ -948,7 +954,7 @@ export class ToolScheduler {
 			})
 			return item
 		}
-		if (this.isCancelled()) return item
+		if (this.admissionClosed()) return item
 		if (outcome.denied !== undefined) {
 			item.validationError = outcome.denied
 			item.preparationDenied = true
@@ -1248,11 +1254,11 @@ export class ToolScheduler {
 		if (!policy || this.options.deferResultCommit || this.options.requirePreparedCommandRead) return
 		const end = Math.min(calls.length, start + Math.min(limit, this.maxConcurrency))
 		if (end - start < 2) return
-		const signal = this.executionSignal
+		const signal = this.admissionSignal
 		for (let index = start; index < end; index++) {
 			const item = calls[index]
 			if (
-				this.isCancelled() ||
+				this.admissionClosed() ||
 				item.readPrepared ||
 				item.validationError ||
 				!item.toolCall ||
@@ -1272,7 +1278,8 @@ export class ToolScheduler {
 	}
 
 	private async prepareRead(item: PreparedCall, preflight?: Promise<CommandReadApproval | undefined>): Promise<void> {
-		if (item.readPrepared || item.validationError || !item.toolCall || !item.descriptor) return
+		if (this.admissionClosed() || item.readPrepared || item.validationError || !item.toolCall || !item.descriptor)
+			return
 		item.readPrepared = true
 		if (this.options.requirePreparedCommandRead && canonicalizeToolName(item.call.name) === "exec_command") {
 			if (!this.canPrepareParallelCommand(item)) {
@@ -1331,17 +1338,17 @@ export class ToolScheduler {
 			// Canonical path preflight itself performs filesystem reads. Keep it
 			// behind the same per-call durability boundary as the eventual handler.
 			await this.checkEffectFence(item.call)
-			if (this.isCancelled()) return
+			if (this.admissionClosed()) return
 			try {
 				item.read = await item.descriptor.prepareParallelRead(
 					this.toolTask,
 					item.toolCall,
 					readGrant,
 					policy,
-					this.executionSignal,
+					this.admissionSignal,
 				)
 			} catch (error) {
-				if (!this.isCancelled())
+				if (!this.admissionClosed())
 					item.validationError = `Unable to prepare ${item.call.name}: ${this.errorMessage(error)}`
 				item.preparationDenied = error instanceof ToolReadDeniedError
 				return
@@ -1527,6 +1534,9 @@ export class ToolScheduler {
 			this.executionSignal = this.options.signal
 				? AbortSignal.any([this.options.signal, this.batchController.signal])
 				: this.batchController.signal
+			this.admissionSignal = this.options.admissionSignal
+				? AbortSignal.any([this.executionSignal, this.options.admissionSignal])
+				: this.executionSignal
 			const startedAt = performance.now()
 			const calls = (
 				Array.isArray(response)
@@ -1604,6 +1614,9 @@ export class ToolScheduler {
 				}
 				const preflight = commandPreflights.get(item)
 				await this.prepareRead(item, preflight)
+				// A denial can settle during lookahead, before an earlier call runs.
+				// Preserve it if that call aborts the batch. Publication stays in provider order.
+				if (item.preparationResult) results[index] = item.preparationResult
 				if (preflight) {
 					// Cancellation or a scoped retry stop can skip the approval path.
 					await preflight.catch(() => undefined)
@@ -1611,7 +1624,7 @@ export class ToolScheduler {
 				}
 			}
 			while (cursor < prepared.length) {
-				if (this.isCancelled()) {
+				if (this.admissionClosed()) {
 					this.fillCancelledResults(results, calls, cursor)
 					return await this.abortOutcome(results, calls, calls.length, parallelBatchCount, startedAt)
 				}
@@ -2094,9 +2107,8 @@ export class ToolScheduler {
 		}
 	}
 
-	private async raceCancellation<T>(operation: () => Promise<T>): Promise<T | undefined> {
-		// Sibling fence failures abort the batch while the task itself can remain active.
-		const signal = this.executionSignal
+	private async raceAdmissionCancellation<T>(operation: () => Promise<T>): Promise<T | undefined> {
+		const signal = this.admissionSignal
 		if (this.isCancelled() || signal.aborted) {
 			return undefined
 		}
@@ -2125,6 +2137,21 @@ export class ToolScheduler {
 				signal.removeEventListener("abort", abortListener)
 			}
 		}
+	}
+
+	private admitsDiagnosticReader(descriptor: ToolDescriptor): boolean {
+		const { diagnosticSurface, registry, policy, disabledTools } = this.options
+		const task = this.toolTask
+		return (
+			diagnosticSurface?.diagnosticSession === true &&
+			diagnosticSurface.policy === policy &&
+			diagnosticSurface.resolve(descriptor.name) === descriptor &&
+			task.taskKind === "primary" &&
+			task.diagnosticSession === true &&
+			!!task.diagnosticSourceTaskId &&
+			task.diagnosticSourceTaskId === diagnosticSurface.diagnosticSourceTaskId &&
+			!disabledTools?.some((name) => registry.canonicalName(name) === descriptor.name)
+		)
 	}
 
 	private async prepareCall(call: AgentToolCall, index: number): Promise<PreparedCall> {
@@ -2161,7 +2188,11 @@ export class ToolScheduler {
 		}
 
 		let canonicalName = this.options.registry.canonicalName(call.name)
-		if (!isToolAllowed(this.options.policy, canonicalName)) {
+		const diagnosticReader = canonicalName === "read_diagnostic_evidence"
+		if (
+			!isToolAllowed(this.options.policy, canonicalName) ||
+			(diagnosticReader && !this.admitsDiagnosticReader(descriptor))
+		) {
 			prepared.validationError = `Tool "${call.name}" is not allowed by the current step policy.`
 			reject("policy_denied", "capability")
 			prepared.descriptor = descriptor
@@ -2179,7 +2210,12 @@ export class ToolScheduler {
 			return prepared
 		}
 		const rawArgumentsValue = call.arguments === undefined ? {} : call.arguments
-		if (rawArgumentsValue === null || typeof rawArgumentsValue !== "object" || Array.isArray(rawArgumentsValue)) {
+		if (
+			rawArgumentsValue === null ||
+			typeof rawArgumentsValue !== "object" ||
+			Array.isArray(rawArgumentsValue) ||
+			(diagnosticReader && Object.keys(rawArgumentsValue).length !== 0)
+		) {
 			prepared.validationError = `Invalid arguments for tool "${call.name}".`
 			reject("invalid_arguments")
 			prepared.descriptor = descriptor
@@ -2392,7 +2428,7 @@ export class ToolScheduler {
 					interceptedPatch ? { ...call, name: canonicalName, arguments: argumentsValue } : call,
 					toolCall,
 				)
-			} else {
+			} else if (!diagnosticReader) {
 				if (interceptedPatch) {
 					validateToolUse(
 						call.name as never,
@@ -2430,7 +2466,7 @@ export class ToolScheduler {
 		const startedAt = performance.now()
 		const prepareCommand = preparation?.kind === "command"
 		const prepareMcpRead = preparation?.kind === "mcp"
-		if (this.isCancelled()) {
+		if (this.admissionClosed()) {
 			return this.cancelledResultFor(prepared.call)
 		}
 		const retryBlock = this.retryBlockResult(prepared.call)
@@ -2466,13 +2502,13 @@ export class ToolScheduler {
 				(!prepared.commandRead || prepared.commandRead.serialFallback))
 		const callId = sanitizeToolUseId(prepared.call.id)
 		const startEffect = async (): Promise<boolean> => {
+			if (this.effectStartedCallIds.has(callId)) return !this.isCancelled()
+			if (this.admissionClosed()) return false
 			if (!requiresEffectStart) return true
-			if (this.effectStartedCallIds.has(callId)) return true
-			if (this.isCancelled()) return false
 			try {
 				await this.options.onEffectStart?.(prepared.call)
 				this.effectStartedCallIds.add(callId)
-				return !this.isCancelled()
+				return !this.admissionClosed()
 			} catch (error) {
 				const failure =
 					error instanceof ToolEffectFenceError ? error : new ToolEffectFenceError(prepared.call, error)
@@ -2563,12 +2599,12 @@ export class ToolScheduler {
 			args: Parameters<ToolCallbacks["askApproval"]>,
 			responseMode: "boolean" | "structured",
 			captureCommandPresentation = false,
-		): Promise<ToolApprovalResponse | undefined> =>
-			this.runApproval(async () => {
+		): Promise<ToolApprovalResponse | undefined> => {
+			const decision = await this.runApproval<ToolApprovalResponse | undefined>(async () => {
 				try {
 					// A call stopped before this serialized lane opens has no approval
 					// request to resolve. Its cancelled tool receipt closes the call.
-					if (this.isCancelled()) return undefined
+					if (this.admissionClosed()) return undefined
 					const [type] = args
 					let commandExecutionId: string | undefined
 					const onCommandApproval =
@@ -2578,7 +2614,7 @@ export class ToolScheduler {
 								}
 							: undefined
 					if (prepared.mcpReadPrepared && type === "use_mcp_server" && responseMode === "boolean") {
-						if (this.isCancelled()) return undefined
+						if (this.admissionClosed()) return undefined
 						return (await startEffect()) ? { response: "yesButtonClicked" } : undefined
 					}
 					if (this.isSelectableParallel(prepared)) {
@@ -2711,9 +2747,9 @@ export class ToolScheduler {
 									name: approvalToolName,
 									arguments: structuredClone(prepared.toolCall?.nativeArgs ?? {}),
 								},
-								this.executionSignal,
+								this.admissionSignal,
 							)
-							if (this.isCancelled()) {
+							if (this.admissionClosed()) {
 								await recordApprovalCancellation(
 									requestId,
 									"Approval was cancelled while a permission hook was running.",
@@ -2747,12 +2783,12 @@ export class ToolScheduler {
 							return (await startEffect()) ? { response: "yesButtonClicked" } : undefined
 						}
 						if (typedApprovalHost && approvalRequest) {
-							const response = await this.raceCancellation(() =>
+							const response = await this.raceAdmissionCancellation(() =>
 								typedApprovalHost(
 									approvalRequest,
 									partialMessage,
 									onCommandApproval,
-									this.executionSignal,
+									this.admissionSignal,
 								),
 							)
 							if (response !== undefined) {
@@ -2761,7 +2797,7 @@ export class ToolScheduler {
 								typedDecision = parsed.data
 							}
 						} else {
-							approval = await this.raceCancellation(async () => {
+							approval = await this.raceAdmissionCancellation(async () => {
 								if (this.executionHost.askApproval) {
 									return this.executionHost.askApproval(
 										type,
@@ -2781,7 +2817,7 @@ export class ToolScheduler {
 										explicitApproval[0],
 										undefined,
 										onCommandApproval,
-										this.executionSignal,
+										this.admissionSignal,
 									)
 								}
 								throw new Error("Tool execution host does not provide an approval callback.")
@@ -2792,7 +2828,7 @@ export class ToolScheduler {
 						if (error instanceof AskIgnoredError) {
 							this.supersededAskCount += 1
 							this.approvalCancelledCount += 1
-							const status = this.isCancelled() ? "cancelled" : "error"
+							const status = this.admissionClosed() ? "cancelled" : "error"
 							collector.setStatus(status)
 							collector.pushApprovalResult(
 								formatFailureResult(`Approval request was superseded: ${error.message}`, status),
@@ -2811,7 +2847,7 @@ export class ToolScheduler {
 					// A host can settle the prompt in the same turn that task cancellation
 					// arrives. Cancellation wins over a late denial (and approval), so a
 					// stopped tool never reports the user's choice as the terminal outcome.
-					if (this.isCancelled()) {
+					if (this.admissionClosed()) {
 						await recordApprovalCancellation(
 							requestId,
 							"Approval was cancelled while waiting for a decision.",
@@ -2902,7 +2938,7 @@ export class ToolScheduler {
 							throw new Error("Tool approval host selected an unavailable persistent command rule.")
 						}
 						if (typedDecision.decision === "approve_persistently") {
-							if (this.isCancelled()) {
+							if (this.admissionClosed()) {
 								await recordApprovalCancellation(
 									requestId,
 									"Approval was cancelled before its persistent command rule was saved.",
@@ -2919,7 +2955,7 @@ export class ToolScheduler {
 								typedDecision.decision === "approve_with_amendment") &&
 							approvalSessionKey
 						) {
-							if (this.isCancelled()) {
+							if (this.admissionClosed()) {
 								await recordApprovalCancellation(
 									requestId,
 									"Approval was cancelled before its session grant was saved.",
@@ -2930,10 +2966,10 @@ export class ToolScheduler {
 								!grantTaskSessionApproval(
 									approvalSessionKey,
 									this.executionHost.taskId,
-									this.executionSignal!,
+									this.admissionSignal!,
 								)
 							) {
-								if (this.isCancelled()) {
+								if (this.admissionClosed()) {
 									await recordApprovalCancellation(
 										requestId,
 										"Approval was cancelled before its session grant was saved.",
@@ -3063,7 +3099,7 @@ export class ToolScheduler {
 						if (!collector.getMetadata().failure && !this.effectStartedCallIds.has(callId)) {
 							collector.setMetadata({
 								failure: createToolFailure({
-									reason: this.isCancelled() ? "cancelled" : "pre_launch_rejected",
+									reason: this.admissionClosed() ? "cancelled" : "pre_launch_rejected",
 									scopeKind: "operation",
 									scopeIdentity: [prepared.call.name, prepared.call.arguments],
 									effectsStarted: "no",
@@ -3096,8 +3132,21 @@ export class ToolScheduler {
 					throw error
 				}
 			})
+			if (!decision && this.admissionClosed() && !collector.hasResult()) {
+				// The prompt may still have been queued behind another tool's approval.
+				collector.setStatus("cancelled")
+				approvalFailure("cancelled")
+				collector.pushApprovalResult(formatFailureResult("Tool execution was cancelled.", "cancelled"))
+			}
+			return decision
+		}
+
+		// Prepared commands retain their callbacks through execution and output publication.
+		// Their preflight and approval use admissionSignal separately.
+		const toolSignal = prepared.toolCall?.name === "wait_threads" ? this.admissionSignal : this.executionSignal
 
 		const callbacks: ToolCallbacks = {
+			stepMode: this.options.mode,
 			askApproval: async (...args: Parameters<ToolCallbacks["askApproval"]>) => {
 				const approval = await requestApproval(args, "boolean")
 				const approved = approval?.response === "yesButtonClicked"
@@ -3159,7 +3208,7 @@ export class ToolScheduler {
 			},
 			toolCallId: prepared.call.id,
 			capturePostToolUse: this.options.postToolUse !== undefined,
-			signal: this.executionSignal,
+			signal: toolSignal,
 			resolveCommandTimeoutMs: (requestedTimeoutMs, command) =>
 				resolveCommandTimeoutMs(this.options.policy, requestedTimeoutMs ?? 0, command),
 		}
@@ -3189,12 +3238,12 @@ export class ToolScheduler {
 			}
 			let execution: Promise<void> | undefined
 			await this.admissionMutex.run(async () => {
-				if (this.isCancelled()) return
+				if (this.admissionClosed()) return
 				// Command preparation settles approval without launching a process.
 				// Publish running progress only when admitting the command to execute.
 				if (!prepareCommand) {
 					// Advisory progress must release admission when cancellation wins.
-					await this.raceCancellation(async () => {
+					await this.raceAdmissionCancellation(async () => {
 						await this.options.onEvent?.({
 							type: "progress",
 							callId: prepared.call.id,
@@ -3202,11 +3251,11 @@ export class ToolScheduler {
 						})
 					})
 				}
-				if (this.isCancelled()) return
+				if (this.admissionClosed()) return
 				await this.checkEffectFence(prepared.call)
 				// A sibling can fail its effect-start fence while this admission waits.
 				if (this.effectFenceFailure) throw this.effectFenceFailure
-				if (this.isCancelled()) return
+				if (this.admissionClosed()) return
 				assertPathIdentities(prepared)
 				if (
 					requiresEffectStart &&
@@ -3224,7 +3273,7 @@ export class ToolScheduler {
 				execution = prepareCommand
 					? (preparation.preflight
 							? preparation.preflight.then((approve) => {
-									if (this.isCancelled()) return undefined
+									if (this.admissionClosed()) return undefined
 									return approve?.(callbacks)
 								})
 							: prepared.descriptor!.prepareParallelCommand!(
@@ -3232,7 +3281,7 @@ export class ToolScheduler {
 										task: this.toolTask,
 										call: prepared.toolCall!,
 										mode: this.options.mode,
-										signal: this.executionSignal,
+										signal: this.admissionSignal,
 										callbacks,
 									},
 									this.options.policy!,
@@ -3256,22 +3305,25 @@ export class ToolScheduler {
 									task: this.toolTask,
 									call: prepared.toolCall!,
 									mode: this.options.mode,
-									signal: this.executionSignal,
+									signal: toolSignal,
 									callbacks,
 								})
 				// Observe an immediate rejection while the admission mutex releases.
 				void execution.catch(() => {})
 			})
 			await execution
+			if (!executionAdmitted && this.admissionClosed()) return this.cancelledResultFor(prepared.call)
 			if (this.effectFenceFailure?.call.id === prepared.call.id) throw this.effectFenceFailure
 		} catch (error) {
+			const fence = this.effectFenceFailure
+			// Node abortable APIs reject with an AbortError whose cause is the supplied signal reason.
 			const interruptedBySiblingFence =
-				error instanceof ToolEffectFenceError &&
-				error === this.effectFenceFailure &&
-				error === this.executionSignal.reason &&
-				error.call.id !== prepared.call.id &&
+				fence !== undefined &&
+				fence === this.executionSignal.reason &&
+				fence.call.id !== prepared.call.id &&
 				executionAdmitted &&
-				this.effectStartedCallIds.has(callId)
+				this.effectStartedCallIds.has(callId) &&
+				(error === fence || (error instanceof Error && error.name === "AbortError" && error.cause === fence))
 			if (error instanceof ToolEffectFenceError && !interruptedBySiblingFence) throw error
 			const cancelled = this.isCancelled() || interruptedBySiblingFence
 			const status = cancelled ? "cancelled" : error instanceof ToolReadDeniedError ? "denied" : "error"
@@ -3361,9 +3413,12 @@ export class ToolScheduler {
 				: undefined
 		const rawContent = collector.getContent()
 		const effectMayHaveStarted = this.effectStartedCallIds.has(callId)
-		const effectOutcomeUnknown =
-			effectMayHaveStarted && (status === "cancelled" || metadata.failure?.outcome === "unknown")
-		const content = effectOutcomeUnknown
+		// Keep structured errors parseable. Their failure metadata supplies separate recovery guidance.
+		const warnAboutUnknownEffect =
+			effectMayHaveStarted &&
+			(status === "cancelled" || metadata.failure?.outcome === "unknown") &&
+			(status !== "error" || metadata.outputFormat !== "json")
+		const content = warnAboutUnknownEffect
 			? ((): ToolResponse => {
 					const original = getToolResultContent(rawContent)
 					const warning =
@@ -3694,6 +3749,10 @@ export class ToolScheduler {
 			completedToolResultCount: results.length,
 			outputTruncatedCount: this.outputTruncatedCount,
 		}
+	}
+
+	private admissionClosed(): boolean {
+		return this.isCancelled() || this.options.admissionSignal?.aborted === true
 	}
 
 	private isCancelled(): boolean {

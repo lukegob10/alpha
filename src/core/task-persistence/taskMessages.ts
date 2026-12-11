@@ -2,7 +2,7 @@ import { safeWriteJson } from "../../utils/safeWriteJson"
 import * as path from "path"
 import * as fs from "fs/promises"
 
-import type { AlphaMessage } from "@alpha-code/types"
+import { subagentGroupStateSchema, type AlphaMessage } from "@alpha-code/types"
 
 import { GlobalFileNames } from "../../shared/globalFileNames"
 import { getTaskDirectoryPath, resolveExistingTaskDirectoryPathReadOnly } from "../../utils/storage"
@@ -31,8 +31,13 @@ function hasTaskMessageEnvelope(value: unknown): boolean {
 		Number.isFinite(message.ts) &&
 		(message.type === "ask" || message.type === "say") &&
 		(message.text === undefined || typeof message.text === "string") &&
-		(message.partial === undefined || typeof message.partial === "boolean")
+		(message.partial === undefined || typeof message.partial === "boolean") &&
+		(message.subagentGroup === undefined || subagentGroupStateSchema.safeParse(message.subagentGroup).success)
 	)
+}
+
+export function hasTaskMessageEnvelopes(value: unknown): value is AlphaMessage[] {
+	return Array.isArray(value) && value.every(hasTaskMessageEnvelope)
 }
 
 export async function readTaskMessages({
@@ -58,8 +63,7 @@ export async function readTaskMessages({
 	}
 	try {
 		const parsedData: unknown = JSON.parse(contents)
-		if (Array.isArray(parsedData) && (!requireExisting || parsedData.every(hasTaskMessageEnvelope)))
-			return parsedData
+		if ((!requireExisting && Array.isArray(parsedData)) || hasTaskMessageEnvelopes(parsedData)) return parsedData
 	} catch {
 		// Preserve the historical tolerant reader for non-resume consumers. The
 		// strict reopen path reports failure without exposing or replacing bytes.

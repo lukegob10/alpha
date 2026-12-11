@@ -5,6 +5,7 @@ import * as requestTimeout from "../utils/timeout-config"
 import type { ApiStreamChunk } from "../../transform/stream"
 import { convertAnthropicMessagesToGemini } from "../../transform/gemini-format"
 import { AgentResponseAccumulator } from "../../../core/agent/AgentResponseAccumulator"
+import { observeModelRequestStream } from "../../../core/agent/ModelRequestHooks"
 import { buildCanonicalAssistantHistoryContent } from "../../../core/task-persistence/canonicalAssistantHistory"
 import { GeminiHandler } from "../gemini-native"
 import { VertexHandler } from "../vertex"
@@ -382,6 +383,7 @@ describe("Gemini stream fidelity", () => {
 
 			expect(chunks.filter((chunk) => chunk.type === "usage")).toEqual([
 				expect.objectContaining({
+					usageSource: "provider",
 					inputTokens: 17,
 					outputTokens: ending === "completed" ? 11 : 8,
 					reasoningTokens: ending === "completed" ? 4 : 3,
@@ -477,7 +479,7 @@ describe("Gemini stream fidelity", () => {
 	)
 
 	describe.each(["native", "Vertex streaming", "Vertex nonstreaming"] as const)("%s finalization", (route) => {
-		async function collect(frames: readonly object[]): Promise<ApiStreamChunk[]> {
+		async function collect(frames: readonly object[], onEvent = vi.fn()): Promise<ApiStreamChunk[]> {
 			if (route === "Vertex nonstreaming") {
 				generateContent.mockResolvedValueOnce(frames[0] ?? {})
 			} else {
@@ -497,9 +499,91 @@ describe("Gemini stream fidelity", () => {
 							vertexStreamingEnabled: route === "Vertex streaming",
 						})
 			const chunks: ApiStreamChunk[] = []
-			for await (const chunk of handler.createMessage("System", messages)) chunks.push(chunk)
+			const stream = observeModelRequestStream(() => handler.createMessage("System", messages), {
+				signal: new AbortController().signal,
+				onEvent,
+				onError: vi.fn(),
+			})
+			for await (const chunk of stream) chunks.push(chunk)
 			return chunks
 		}
+
+		it.each([
+			{
+				usageMetadata: {
+					promptTokenCount: 17,
+					candidatesTokenCount: 7,
+					thoughtsTokenCount: 4,
+					cachedContentTokenCount: 2,
+				},
+				input: 17,
+				output: 11,
+				provider: true,
+			},
+			{ usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0 }, input: 0, output: 0, provider: true },
+			{ usageMetadata: { promptTokenCount: 17 }, input: 17, output: 0, provider: false },
+			{
+				usageMetadata: { promptTokenCount: 17, candidatesTokenCount: "7", thoughtsTokenCount: 4 },
+				input: 17,
+				output: 4,
+				provider: false,
+			},
+			{
+				usageMetadata: { promptTokenCount: -1, candidatesTokenCount: 7, thoughtsTokenCount: 0.5 },
+				input: 0,
+				output: 7,
+				provider: false,
+			},
+			{
+				usageMetadata: {
+					promptTokenCount: 0,
+					candidatesTokenCount: Number.MAX_SAFE_INTEGER,
+					thoughtsTokenCount: 1,
+				},
+				input: 0,
+				output: 0,
+				provider: false,
+			},
+			{
+				usageMetadata: { promptTokenCount: 17, candidatesTokenCount: 7, cachedContentTokenCount: 18 },
+				input: 17,
+				output: 7,
+				provider: false,
+			},
+		])(
+			"normalizes wire usage $usageMetadata before reporting hook totals",
+			async ({ usageMetadata, input, output, provider }) => {
+				const onEvent = vi.fn()
+				const chunks = await collect(
+					[{ candidates: [{ content: { parts: [{ text: "Done" }] }, finishReason: "STOP" }], usageMetadata }],
+					onEvent,
+				)
+				const usage = chunks.filter((chunk) => chunk.type === "usage")
+				expect(usage).toEqual([
+					expect.objectContaining({
+						inputTokens: input,
+						outputTokens: output,
+						usageSource: provider ? "provider" : "unknown",
+					}),
+				])
+				if (!provider) expect(usage[0]?.totalCost).toBeUndefined()
+				expect(onEvent).toHaveBeenLastCalledWith(
+					expect.objectContaining({
+						hook_event_name: "PostModelRequest",
+						status: "completed",
+						token_usage: provider
+							? {
+									input_tokens: input,
+									cached_input_tokens: usageMetadata.cachedContentTokenCount ?? 0,
+									output_tokens: output,
+									reasoning_output_tokens: usageMetadata.thoughtsTokenCount ?? 0,
+									total_tokens: input + output,
+								}
+							: null,
+					}),
+				)
+			},
+		)
 
 		it.each([
 			{ name: "empty reply", frames: [] },
@@ -517,7 +601,8 @@ describe("Gemini stream fidelity", () => {
 				frames: [{ promptFeedback: { blockReason: "BLOCKED_REASON_UNSPECIFIED" } }],
 			},
 		])("reports $name as a retryable incomplete response without assistant text", async ({ frames }) => {
-			const chunks = await collect(frames)
+			const onEvent = vi.fn()
+			const chunks = await collect(frames, onEvent)
 			expect(chunks.some((chunk) => chunk.type === "text")).toBe(false)
 			expect(chunks.at(-1)).toMatchObject({
 				type: "outcome",
@@ -528,9 +613,10 @@ describe("Gemini stream fidelity", () => {
 			})
 			if (frames.some((frame) => "usageMetadata" in frame)) {
 				expect(chunks.filter((chunk) => chunk.type === "usage")).toEqual([
-					expect.objectContaining({ inputTokens: 17 }),
+					expect.objectContaining({ inputTokens: 17, usageSource: "unknown" }),
 				])
-			}
+			} else expect(chunks.some((chunk) => chunk.type === "usage")).toBe(false)
+			expect(onEvent).toHaveBeenLastCalledWith(expect.objectContaining({ token_usage: null }))
 		})
 
 		it.each([
@@ -548,6 +634,18 @@ describe("Gemini stream fidelity", () => {
 				terminal: true,
 				semanticOutputObserved: false,
 				retryable: false,
+			})
+		})
+
+		it("preserves partial text and leaves recovery eligible when no finish reason arrived", async () => {
+			const chunks = await collect([{ candidates: [{ content: { parts: [{ text: "Partial answer." }] } }] }])
+			expect(chunks).toContainEqual({ type: "text", text: "Partial answer." })
+			expect(chunks.at(-1)).toMatchObject({
+				type: "outcome",
+				status: "incomplete",
+				terminal: false,
+				semanticOutputObserved: true,
+				retryable: true,
 			})
 		})
 	})

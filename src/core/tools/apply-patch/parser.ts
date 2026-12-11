@@ -108,28 +108,26 @@ function checkPatchBoundaries(lines: string[]): void {
  */
 function parseUpdateFileChunk(
 	lines: string[],
-	lineNumber: number,
+	offset: number,
 	allowMissingContext: boolean,
 ): { chunk: UpdateFileChunk; linesConsumed: number } {
-	if (lines.length === 0) {
-		throw new ParseError("Update hunk does not contain any lines", lineNumber)
-	}
-
+	const end = lines.length - 1 // Exclude the End Patch marker.
+	const lineNumber = offset + 1
+	const firstLine = lines[offset]!
 	let changeContext: string | null = null
-	let startIndex = 0
+	let headerLines = 0
 
 	// Check for context marker
-	if (lines[0] === EMPTY_CHANGE_CONTEXT_MARKER) {
-		changeContext = null
-		startIndex = 1
-	} else if (lines[0]?.startsWith(CHANGE_CONTEXT_MARKER)) {
-		changeContext = lines[0].substring(CHANGE_CONTEXT_MARKER.length)
-		startIndex = 1
+	if (firstLine === EMPTY_CHANGE_CONTEXT_MARKER) {
+		headerLines = 1
+	} else if (firstLine.startsWith(CHANGE_CONTEXT_MARKER)) {
+		changeContext = firstLine.substring(CHANGE_CONTEXT_MARKER.length)
+		headerLines = 1
 	} else if (!allowMissingContext) {
-		throw new ParseError(`Expected update hunk to start with a @@ context marker, got: '${lines[0]}'`, lineNumber)
+		throw new ParseError(`Expected update hunk to start with a @@ context marker, got: '${firstLine}'`, lineNumber)
 	}
 
-	if (startIndex >= lines.length) {
+	if (offset + headerLines >= end) {
 		throw new ParseError("Update hunk does not contain any lines", lineNumber + 1)
 	}
 
@@ -143,7 +141,7 @@ function parseUpdateFileChunk(
 	}
 
 	let parsedLines = 0
-	for (let i = startIndex; i < lines.length; i++) {
+	for (let i = offset + headerLines; i < end; i++) {
 		const line = lines[i]
 
 		if (line === EOF_MARKER) {
@@ -193,19 +191,21 @@ function parseUpdateFileChunk(
 					)
 				}
 				// Otherwise, assume this is the start of the next hunk
-				return { chunk, linesConsumed: parsedLines + startIndex }
+				return { chunk, linesConsumed: parsedLines + headerLines }
 		}
 	}
 
-	return { chunk, linesConsumed: parsedLines + startIndex }
+	return { chunk, linesConsumed: parsedLines + headerLines }
 }
 
 /**
  * Parse a single hunk (file operation) from lines.
  * Returns the parsed hunk and number of lines consumed.
  */
-function parseOneHunk(lines: string[], lineNumber: number): { hunk: Hunk; linesConsumed: number } {
-	const firstLine = lines[0]?.trim()
+function parseOneHunk(lines: string[], offset: number): { hunk: Hunk; linesConsumed: number } {
+	const end = lines.length - 1
+	const lineNumber = offset + 1
+	const firstLine = lines[offset]!.trim()
 
 	// Add File
 	if (firstLine?.startsWith(ADD_FILE_MARKER)) {
@@ -213,7 +213,7 @@ function parseOneHunk(lines: string[], lineNumber: number): { hunk: Hunk; linesC
 		let contents = ""
 		let parsedLines = 1
 
-		for (let i = 1; i < lines.length; i++) {
+		for (let i = offset + 1; i < end; i++) {
 			const line = lines[i]
 			if (line?.startsWith("+")) {
 				contents += line.substring(1) + "\n"
@@ -241,40 +241,36 @@ function parseOneHunk(lines: string[], lineNumber: number): { hunk: Hunk; linesC
 	// Update File
 	if (firstLine?.startsWith(UPDATE_FILE_MARKER)) {
 		const path = firstLine.substring(UPDATE_FILE_MARKER.length)
-		let remainingLines = lines.slice(1)
-		let parsedLines = 1
+		let cursor = offset + 1
 
 		// Check for optional Move to line
 		let movePath: string | null = null
-		if (remainingLines[0]?.startsWith(MOVE_TO_MARKER)) {
-			movePath = remainingLines[0].substring(MOVE_TO_MARKER.length)
-			remainingLines = remainingLines.slice(1)
-			parsedLines++
+		if (lines[cursor]?.startsWith(MOVE_TO_MARKER)) {
+			movePath = lines[cursor]!.substring(MOVE_TO_MARKER.length)
+			cursor++
 		}
 
 		const chunks: UpdateFileChunk[] = []
 
-		while (remainingLines.length > 0) {
+		while (cursor < end) {
 			// Skip blank lines between chunks
-			if (remainingLines[0]?.trim() === "") {
-				parsedLines++
-				remainingLines = remainingLines.slice(1)
+			if (lines[cursor]!.trim() === "") {
+				cursor++
 				continue
 			}
 
 			// Stop if we hit another file operation marker
-			if (remainingLines[0]?.startsWith("***")) {
+			if (lines[cursor]!.startsWith("***")) {
 				break
 			}
 
 			const { chunk, linesConsumed } = parseUpdateFileChunk(
-				remainingLines,
-				lineNumber + parsedLines,
+				lines,
+				cursor,
 				chunks.length === 0, // Allow missing context for first chunk
 			)
 			chunks.push(chunk)
-			parsedLines += linesConsumed
-			remainingLines = remainingLines.slice(linesConsumed)
+			cursor += linesConsumed
 		}
 
 		if (chunks.length === 0) {
@@ -283,7 +279,7 @@ function parseOneHunk(lines: string[], lineNumber: number): { hunk: Hunk; linesC
 
 		return {
 			hunk: { type: "UpdateFile", path, movePath, chunks },
-			linesConsumed: parsedLines,
+			linesConsumed: cursor - offset,
 		}
 	}
 
@@ -344,11 +340,11 @@ function parsePatchContent(patch: string, mapPath?: (filePath: string) => string
 
 	const hunks: Hunk[] = []
 	const lastLineIndex = effectiveLines.length - 1
-	let remainingLines = effectiveLines.slice(1, lastLineIndex) // Skip Begin and End markers
-	let lineNumber = 2 // Start at line 2 (after Begin Patch)
-
-	while (remainingLines.length > 0) {
-		const { hunk, linesConsumed } = parseOneHunk(remainingLines, lineNumber)
+	// Keep a cursor into the patch. Slicing the remaining lines per hunk or chunk
+	// would repeatedly copy the unparsed suffix on the extension host.
+	let cursor = 1
+	while (cursor < lastLineIndex) {
+		const { hunk, linesConsumed } = parseOneHunk(effectiveLines, cursor)
 		if (mapPath) {
 			hunk.path = mapPath(hunk.path)
 			const marker =
@@ -359,15 +355,14 @@ function parsePatchContent(patch: string, mapPath?: (filePath: string) => string
 						: UPDATE_FILE_MARKER
 			// Codex CLI 970111f6 accepts padded headers. These offsets belong to
 			// the parser, so scope checks and execution cannot disagree on targets.
-			effectiveLines[lineNumber - 1] = `${marker}${hunk.path}`
+			effectiveLines[cursor] = `${marker}${hunk.path}`
 			if (hunk.type === "UpdateFile" && hunk.movePath !== null) {
 				hunk.movePath = mapPath(hunk.movePath)
-				effectiveLines[lineNumber] = `${MOVE_TO_MARKER}${hunk.movePath}`
+				effectiveLines[cursor + 1] = `${MOVE_TO_MARKER}${hunk.movePath}`
 			}
 		}
 		hunks.push(hunk)
-		lineNumber += linesConsumed
-		remainingLines = remainingLines.slice(linesConsumed)
+		cursor += linesConsumed
 	}
 
 	return {

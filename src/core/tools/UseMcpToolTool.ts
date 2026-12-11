@@ -14,6 +14,7 @@ import type { ToolUse } from "../../shared/tools"
 import { toolNamesMatch } from "../../utils/mcp-name"
 
 import { BaseTool, ToolCallbacks } from "./BaseTool"
+import { createToolFailure, type ToolFailureMetadata } from "./ToolFailure"
 
 interface UseMcpToolParams {
 	server_name: string
@@ -72,6 +73,7 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 				type: "use_mcp_tool",
 				serverName,
 				source: callbacks.mcpSource,
+				projectPath: toolValidation.projectPath,
 				toolName: resolvedToolName,
 				annotations: toolValidation.annotations,
 				arguments: params.arguments ? JSON.stringify(params.arguments) : undefined,
@@ -196,6 +198,7 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 		availableTools?: string[]
 		resolvedToolName?: string
 		annotations?: McpToolAnnotations
+		projectPath?: string
 	}> {
 		// Get the MCP hub to access server information. Validation cannot be
 		// authoritative when the hub is absent, so fail before approval/dispatch.
@@ -304,12 +307,13 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 			availableTools: server.tools.map((t) => t.name),
 			resolvedToolName: tool.name,
 			annotations: tool.annotations,
+			projectPath: server.projectPath,
 		}
 	}
 
-	private markFailure(task: Task, callbacks: ToolCallbacks): void {
+	private markFailure(task: Task, callbacks: ToolCallbacks, failure?: ToolFailureMetadata): void {
 		task.didToolFailInCurrentTurn = true
-		callbacks.setResultMetadata?.({ status: "error" })
+		callbacks.setResultMetadata?.({ status: "error", ...(failure ? { failure } : {}) })
 	}
 
 	private async sendExecutionStatus(task: Task, status: McpExecutionStatus, toolCallId?: string): Promise<void> {
@@ -419,7 +423,7 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 		callbacks: ToolCallbacks,
 		supportsImages: boolean,
 	): Promise<void> {
-		const { beforeMcpDispatch, mcpSource: source, pushToolResult, signal } = callbacks
+		const { beforeMcpDispatch, mcpReadOnly, mcpSource: source, pushToolResult, signal } = callbacks
 		signal?.throwIfAborted()
 		await task.say("mcp_server_request_started")
 		signal?.throwIfAborted()
@@ -499,11 +503,23 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 			let toolResultPretty = "(No response)"
 			let images: string[] = []
 
+			const effectUncertain = toolResult.isError && mcpReadOnly === false
 			if (toolResult.isError) {
-				// MCP reports application-level failures in a successful JSON-RPC
-				// response. Preserve that failure in the scheduler receipt and task
-				// state instead of relying on the rendered "Error:" prefix.
-				this.markFailure(task, callbacks)
+				// An MCP execution error does not establish that the server rolled back its effects.
+				this.markFailure(
+					task,
+					callbacks,
+					effectUncertain
+						? createToolFailure({
+								reason: "outcome_unknown",
+								scopeKind: "operation",
+								scopeIdentity: [serverName, source, toolName, parsedArguments],
+								effectsStarted: "unknown",
+								outcome: "unknown",
+								recovery: { kind: "verify-outcome" },
+							})
+						: undefined,
+				)
 			}
 			const {
 				text: outputText,
@@ -530,6 +546,9 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 			signal?.throwIfAborted()
 			// Codex ac558e2a (protocol/models.rs, 2026-11-03) selects structured JSON for model input.
 			// Preserve the complete display evidence above without mixing it into that authoritative result.
+			if (effectUncertain && toolResult.structuredContent != null) {
+				callbacks.setResultMetadata?.({ outputFormat: "json" })
+			}
 			pushToolResult(
 				toolResult.structuredContent != null
 					? formatResponse.toolResult(JSON.stringify(toolResult.structuredContent))

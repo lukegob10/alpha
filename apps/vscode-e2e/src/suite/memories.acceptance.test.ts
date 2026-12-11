@@ -117,7 +117,7 @@ suite("Host-local memories acceptance", function () {
 			generateMemories: false,
 			dedicatedTools: true,
 		}
-		await globalThis.api.setConfiguration({ ...original, memorySettings: settings })
+		await globalThis.api.setConfiguration({ memorySettings: settings })
 		await provider.resetMemories()
 		await store.writeSummary(summary(SUMMARY_MARKER))
 		rolloutPath = await store.writeRolloutSummary("e2e", "reference", `${ROLLOUT_MARKER}\nRemembered evidence.\n`)
@@ -245,10 +245,7 @@ suite("Host-local memories acceptance", function () {
 			assert.ok(!request.system.includes(REVISED_MARKER), "A running task must retain its first summary snapshot")
 			if (request.ordinal === 1) {
 				settings = { ...settings, useMemories: false }
-				await globalThis.api.setConfiguration({
-					...globalThis.api.getConfiguration(),
-					memorySettings: settings,
-				})
+				await globalThis.api.setConfiguration({ memorySettings: settings })
 				assert.equal(provider.getMemorySettings().useMemories, false)
 				assert.equal(provider.getLiveTask(request.taskId)?.memory.useMemories, true)
 				await store.writeSummary(summary(REVISED_MARKER))
@@ -281,7 +278,7 @@ suite("Host-local memories acceptance", function () {
 
 	test("global off prevents new memory context and tools while preserving learned files", async () => {
 		settings = { ...settings, enabled: false }
-		await globalThis.api.setConfiguration({ ...globalThis.api.getConfiguration(), memorySettings: settings })
+		await globalThis.api.setConfiguration({ memorySettings: settings })
 		const model = new FeatureScriptedAI((request) => {
 			assertNoMemory(request)
 			assert.equal(provider.getLiveTask(request.taskId)?.memory.useMemories, false)

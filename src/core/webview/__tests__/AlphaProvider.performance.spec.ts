@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import * as vscode from "vscode"
 import {
 	scheduledTaskSchema,
 	TaskStatus,
@@ -66,6 +67,8 @@ const createProvider = () => {
 		taskHistoryMetadataReady: Promise.resolve(),
 		taskHistoryStoreReady: Promise.resolve(),
 		taskHistoryStoreInitialized: false,
+		agentControlStoreReady: Promise.resolve(),
+		globalStateWriteThroughQueue: Promise.resolve(),
 		taskHistoryStore: {
 			get: () => undefined,
 			getByWorkspace: () => [],
@@ -102,12 +105,13 @@ const createProvider = () => {
 }
 
 describe("webview state projection work", () => {
-	it("lists authoritative migrated metadata while compatibility writes and task recovery remain pending", async () => {
+	it("lists migrated metadata and gates recovery on agent control readiness while the mirror is pending", async () => {
 		const { provider, post } = createProvider()
 		const loading = barrier()
 		const migration = barrier()
 		const migrating = barrier()
 		const mirror = barrier()
+		const controlReady = barrier()
 		const history: HistoryItem[] = [
 			{
 				id: "saved",
@@ -121,6 +125,10 @@ describe("webview state projection work", () => {
 			},
 		]
 		const recover = vi.fn(async () => undefined)
+		const mirrorWrite = vi.fn(async () => {
+			await mirror.promise
+			throw new Error("Downgrade mirror unavailable")
+		})
 		Object.assign(provider, {
 			isViewLaunched: true,
 			context: {
@@ -135,11 +143,13 @@ describe("webview state projection work", () => {
 				migrateFromGlobalState: async () => {
 					migrating.resolve()
 					await migration.promise
+					return true
 				},
 				getAll: () => history,
 				getByWorkspace: () => history,
 			},
-			updateGlobalState: () => mirror.promise,
+			updateGlobalState: mirrorWrite,
+			agentControlStoreReady: controlReady.promise,
 			recoverManagedWorkerArtifacts: recover,
 			reconcileInterruptedSubagentState: vi.fn(async () => undefined),
 			reconcileIndependentTaskCompletions: vi.fn(async () => undefined),
@@ -148,6 +158,7 @@ describe("webview state projection work", () => {
 			initializeTaskHistoryMetadata(): Promise<void>
 			initializeTaskHistoryStore(): Promise<void>
 			taskHistoryStoreInitialized: boolean
+			globalStateWriteThroughQueue: Promise<void>
 		}
 		Object.assign(provider, { taskHistoryMetadataReady: startup.initializeTaskHistoryMetadata() })
 		const ready = startup.initializeTaskHistoryStore()
@@ -163,16 +174,53 @@ describe("webview state projection work", () => {
 			expect(post).toHaveBeenCalledExactlyOnceWith({ type: "taskHistoryUpdated", taskHistory: history })
 			expect(recover).not.toHaveBeenCalled()
 			expect(startup.taskHistoryStoreInitialized).toBe(false)
-			mirror.resolve()
+			expect(mirrorWrite).toHaveBeenCalledWith(
+				"taskHistory",
+				expect.arrayContaining([expect.objectContaining(history[0])]),
+			)
+			controlReady.resolve()
 			await ready
 			expect(recover).toHaveBeenCalledOnce()
 			expect(startup.taskHistoryStoreInitialized).toBe(true)
+			mirror.resolve()
+			await startup.globalStateWriteThroughQueue
+			expect(provider["log"]).toHaveBeenCalledWith(expect.stringContaining("Downgrade mirror unavailable"))
 		} finally {
 			loading.resolve()
 			migration.resolve()
 			mirror.resolve()
+			controlReady.resolve()
 			await ready
 		}
+	})
+
+	it("keeps original malformed legacy history through startup and subsequent mirror flushes", async () => {
+		const { provider } = createProvider()
+		const original = [null, { id: "malformed", task: 12 }]
+		const state = new Map<string, unknown>([["taskHistory", original]])
+		const update = vi.fn(async (key: string, value: unknown) => {
+			state.set(key, value)
+		})
+		const migrate = vi.fn(async () => false)
+		const recover = vi.fn(async () => undefined)
+		Object.assign(provider, {
+			context: { globalState: { get: (key: string) => state.get(key), update } },
+			taskHistoryStore: { initialize: async () => undefined, migrateFromGlobalState: migrate },
+			updateGlobalState: update,
+			recoverManagedWorkerArtifacts: recover,
+			reconcileInterruptedSubagentState: vi.fn(async () => undefined),
+			reconcileIndependentTaskCompletions: vi.fn(async () => undefined),
+		})
+		Object.assign(provider, { taskHistoryMetadataReady: provider["initializeTaskHistoryMetadata"]() })
+
+		await provider["initializeTaskHistoryStore"]()
+		await provider["flushGlobalStateWriteThrough"]()
+
+		expect(migrate).toHaveBeenCalledExactlyOnceWith(original)
+		expect(recover).toHaveBeenCalledOnce()
+		expect(state.get("taskHistory")).toBe(original)
+		expect(state.has("taskHistoryMigratedToFiles")).toBe(false)
+		expect(update).not.toHaveBeenCalled()
 	})
 
 	it.each(["disposed", "replaced", "unlaunched", "navigated"] as const)(
@@ -216,16 +264,26 @@ describe("webview state projection work", () => {
 			const recovery = barrier()
 			const stopped = new Error("Stop before accessing saved files")
 			Object.assign(provider, { taskHistoryStoreReady: recovery.promise })
-			const lookup = vi.spyOn(provider, "getTaskWithId").mockRejectedValue(stopped)
+			const lookup = vi.fn().mockRejectedValue(stopped)
+			Object.assign(provider, { [method === "exportTaskWithId" ? "lookupTaskHistory" : "getTaskWithId"]: lookup })
+			const showError = vi.spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined)
 			const action = provider[method]("saved")
-			const rejected = expect(action).rejects.toBe(stopped)
+			const settled =
+				method === "exportTaskWithId"
+					? expect(action).resolves.toBeUndefined()
+					: expect(action).rejects.toBe(stopped)
 			try {
-				expect(lookup).not.toHaveBeenCalled()
+				try {
+					expect(lookup).not.toHaveBeenCalled()
+				} finally {
+					recovery.resolve()
+					await settled
+				}
+				expect(lookup).toHaveBeenCalledOnce()
+				if (method === "exportTaskWithId") expect(showError).toHaveBeenCalledExactlyOnceWith(expect.any(String))
 			} finally {
-				recovery.resolve()
-				await rejected
+				showError.mockRestore()
 			}
-			expect(lookup).toHaveBeenCalledOnce()
 		},
 	)
 
@@ -444,16 +502,17 @@ describe("webview state projection work", () => {
 		expect(state.scheduledTaskRuns).toBe(current.runs)
 	})
 
-	it("enumerates settings only for the state and validated provider projections", async () => {
+	it("enumerates global settings once and reads the provider ID once for the provider projection", async () => {
 		const { provider, contextProxy, getValues } = createProvider()
 		const getProviderSettings = vi.spyOn(contextProxy, "getProviderSettings")
 
 		const state = await provider.getState()
 
 		expect(state.apiConfiguration.apiProvider).toBe("openai")
+		expect(state.apiConfiguration).not.toHaveProperty("autoSteer")
 		expect(getProviderSettings).toHaveBeenCalledOnce()
-		expect(getValues).toHaveBeenCalledTimes(2)
-		expect(contextProxy.getValue).not.toHaveBeenCalledWith("apiProvider")
+		expect(getValues).toHaveBeenCalledOnce()
+		expect(vi.mocked(contextProxy.getValue).mock.calls.filter(([key]) => key === "apiProvider")).toHaveLength(1)
 	})
 
 	it.each([

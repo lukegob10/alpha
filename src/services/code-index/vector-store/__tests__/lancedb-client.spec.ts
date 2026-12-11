@@ -11,6 +11,7 @@ vitest.mock("@lancedb/lancedb", () => ({
 
 vitest.mock("fs/promises", () => ({
 	mkdir: vitest.fn(),
+	realpath: vitest.fn(async (filePath: string) => filePath),
 }))
 
 vitest.mock("../../../../i18n", () => ({

@@ -473,6 +473,72 @@ it("uses the real durable steering boundary for the oldest queued input", async 
 	}
 })
 
+it.each(["steerNextQueuedMessage", "steerQueuedMessage"] as const)(
+	"reuses the %s receipt during persistence and after the first input is consumed",
+	async (type) => {
+		const saving = barrier()
+		const finishSave = barrier()
+		let holdClaimSave = false
+		const { task, queue, provider } = queuedSteeringFixture({
+			load: async () => [],
+			save: async () => {
+				if (holdClaimSave) {
+					holdClaimSave = false
+					saving.resolve()
+					await finishSave.promise
+				}
+			},
+		})
+		const handoff = vi.spyOn(task, "steerUserMessage").mockResolvedValue(undefined)
+		const request = {
+			...(type === "steerNextQueuedMessage" ? { type } : { type, text: "first" }),
+			taskId: task.taskId,
+			requestId: "press",
+			expectedTurnId: "original",
+		}
+		await queue.addMessageDurably("first", [], "first")
+		await queue.addMessageDurably("second", [], "second")
+		holdClaimSave = true
+		const original = webviewMessageHandler(provider, request)
+		try {
+			await Promise.race([saving.promise, original])
+			expect(queue.getClaimedMessageIds()).toEqual(["first"])
+			const concurrentReplay = webviewMessageHandler(provider, request)
+			expect(handoff).not.toHaveBeenCalled()
+			finishSave.resolve()
+			await Promise.all([original, concurrentReplay])
+
+			queue.acknowledgeMessages(["first"])
+			await queue.flush()
+			await webviewMessageHandler(provider, request)
+
+			expect(handoff.mock.calls.map((args) => args[3])).toEqual([["first"]])
+			expect(queue.messages.map(({ id }) => id)).toEqual(["second"])
+			const receipts = vi.mocked(provider.postMessageToWebview).mock.calls.map(([message]) => {
+				const result = message.chatCommandResult
+				return [result?.requestId, result?.status]
+			})
+			expect(receipts).toEqual([
+				["press", "accepted"],
+				["press", "accepted"],
+				["press", "accepted"],
+			])
+
+			await webviewMessageHandler(provider, {
+				type: "steerNextQueuedMessage",
+				taskId: task.taskId,
+				requestId: "new-press",
+				expectedTurnId: "original",
+			})
+			expect(handoff.mock.calls.map((args) => args[3])).toEqual([["first"], ["second"]])
+		} finally {
+			finishSave.resolve()
+			await original
+			queue.dispose()
+		}
+	},
+)
+
 it("selects distinct FIFO items when two views request steering during queue hydration", async () => {
 	const loaded = barrier()
 	const { task, queue, provider } = queuedSteeringFixture({

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { CampaignRunner } from "../runner"
 import { findRepositoryRoot } from "../cli"
 import { assertCommandAllowed, campaignConfigSchema, resolveContainedPath } from "../schema"
-import type { CampaignConfig, Clock, ProcessResult, ProcessRunner, ProcessSpec } from "../types"
+import type { CampaignConfig, Clock, CommandArtifact, ProcessResult, ProcessRunner, ProcessSpec } from "../types"
 
 const roots: string[] = []
 
@@ -285,6 +285,40 @@ describe("CampaignRunner", () => {
 		await runner.initialize()
 		await expect(runner.runValidation({ resume: true })).rejects.toThrow(/No running attempt/)
 		expect((await runner.readState()).attempts).toHaveLength(0)
+	})
+
+	it.each<[string, (receipt: CommandArtifact) => unknown[]]>([
+		["status alone", () => [{ status: "passed" }]],
+		["missing output digest", (receipt) => [{ ...receipt, stdoutDigest: undefined }]],
+		["nonzero exit code", (receipt) => [{ ...receipt, exitCode: 1 }]],
+		["wrong command id", (receipt) => [{ ...receipt, id: "different" }]],
+		["changed command arguments", (receipt) => [{ ...receipt, args: [] }]],
+		["extra command", (receipt) => [receipt, receipt]],
+	])("rejects a running checkpoint with %s before skipping any command", async (_label, change) => {
+		const root = await makeRoot()
+		const clock = new FakeClock()
+		const processRunner = new FakeProcessRunner([passedResult], clock)
+		const campaign = config()
+		const runner = new CampaignRunner({ repositoryRoot: root, config: campaign, processRunner, clock })
+		const original = await runner.runValidation()
+		const state = await runner.readState()
+		const checkpoint = JSON.stringify({
+			...state,
+			status: "running",
+			attempts: [
+				{
+					id: original.id,
+					startedAt: original.startedAt,
+					status: "running",
+					commands: change(original.commands[0]!),
+				},
+			],
+		})
+		const filename = path.join(root, campaign.artifactRoot, campaign.id, "campaign.json")
+		await fs.writeFile(filename, checkpoint)
+		await expect(runner.runValidation({ resume: true })).rejects.toThrow()
+		expect(processRunner.calls).toHaveLength(1)
+		expect(await fs.readFile(filename, "utf8")).toBe(checkpoint)
 	})
 
 	it("rejects silent configuration changes after initialization", async () => {

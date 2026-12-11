@@ -5,6 +5,7 @@ import * as fs from "fs/promises"
 
 import { getModelId } from "@alpha-code/types"
 
+import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
 import { ContextProxy } from "../../config/ContextProxy"
 import { Task, TaskOptions } from "../../task/Task"
 import { AlphaProvider } from "../AlphaProvider"
@@ -104,6 +105,7 @@ vi.mock("../../../utils/storage", async (importOriginal) => ({
 	getTaskDirectoryPath: vi.fn().mockResolvedValue("/test/task/path"),
 	getGlobalStoragePath: vi.fn().mockResolvedValue("/test/storage/path"),
 }))
+vi.mock("../../../utils/safeWriteJson")
 
 vi.mock("p-wait-for", () => ({
 	__esModule: true,
@@ -136,6 +138,7 @@ vi.mock("vscode", () => ({
 		onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
 	},
 	workspace: {
+		onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		getConfiguration: vi.fn().mockReturnValue({
 			get: vi.fn().mockReturnValue([]),
 			update: vi.fn(),
@@ -211,6 +214,9 @@ describe("AlphaProvider - API Handler Rebuild Guard", () => {
 
 	beforeEach(async () => {
 		vi.clearAllMocks()
+		vi.spyOn(AgentControlStore, "forGlobalStorage").mockImplementation(
+			() => new AgentControlStore(new InMemoryAgentControlPersistence()),
+		)
 		await fs.unlink("provider-profiles")
 
 		const globalState: Record<string, any> = {
@@ -272,7 +278,7 @@ describe("AlphaProvider - API Handler Rebuild Guard", () => {
 
 		// Mock providerSettingsManager
 		;(provider as any).providerSettingsManager = {
-			saveConfig: vi.fn().mockResolvedValue("test-id"),
+			saveConfig: vi.fn(async (name, configuration) => ({ id: "test-id", name, configuration })),
 			listConfig: vi
 				.fn()
 				.mockResolvedValue([
@@ -314,6 +320,13 @@ describe("AlphaProvider - API Handler Rebuild Guard", () => {
 		}
 
 		await provider.resolveWebviewView(mockWebviewView)
+	})
+	afterEach(async () => {
+		try {
+			await AlphaProvider.disposeAll()
+		} finally {
+			vi.mocked(AgentControlStore.forGlobalStorage).mockRestore()
+		}
 	})
 
 	describe("upsertProviderProfile", () => {

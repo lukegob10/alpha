@@ -13,6 +13,7 @@ import { AlertTriangle } from "lucide-react"
 
 import {
 	type CodebaseIndexEmbedderProvider,
+	type ExtensionMessage,
 	type IndexingStatus,
 	CODEBASE_INDEX_DEFAULTS,
 	VERTEX_REGIONS,
@@ -219,13 +220,46 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 }) => {
 	const SECRET_PLACEHOLDER = "••••••••••••••••"
 	const { t } = useAppTranslation()
-	const { codebaseIndexConfig, codebaseIndexModels, cwd, apiConfiguration } = useShellState()
+	const { codebaseIndexConfig, codebaseIndexModels, apiConfiguration } = useShellState()
 	const [open, setOpen] = useState(false)
 	const [isAdvancedSettingsOpen, setIsAdvancedSettingsOpen] = useState(false)
 	const [isSetupSettingsOpen, setIsSetupSettingsOpen] = useState(false)
 	const [isCustomModelSelected, setIsCustomModelSelected] = useState(false)
 
-	const [indexingStatus, setIndexingStatus] = useState<IndexingStatus>(externalIndexingStatus)
+	const [indexingOverride, setIndexingOverride] = useState<{
+		base: IndexingStatus
+		values: Pick<IndexingStatus, "autoEnableDefault" | "workspaceEnabled">
+	}>()
+	const indexingStatus =
+		indexingOverride?.base === externalIndexingStatus
+			? { ...externalIndexingStatus, ...indexingOverride.values }
+			: externalIndexingStatus
+	const workspacePath = externalIndexingStatus.workspacePath
+	const [clearWorkspacePath, setClearWorkspacePath] = useState<string>()
+	const pendingClearRequest = useRef<string>()
+	const [clearFailedWorkspace, setClearFailedWorkspace] = useState<string>()
+
+	useEffect(() => {
+		setClearWorkspacePath(undefined)
+		pendingClearRequest.current = undefined
+		setClearFailedWorkspace(undefined)
+	}, [workspacePath])
+
+	useEffect(() => {
+		const handleMessage = ({ data }: MessageEvent<ExtensionMessage>) => {
+			if (
+				data.type !== "indexCleared" ||
+				!pendingClearRequest.current ||
+				data.requestId !== pendingClearRequest.current ||
+				data.values?.workspacePath !== workspacePath
+			)
+				return
+			pendingClearRequest.current = undefined
+			if (data.values?.success === false) setClearFailedWorkspace(workspacePath)
+		}
+		window.addEventListener("message", handleMessage)
+		return () => window.removeEventListener("message", handleMessage)
+	}, [workspacePath])
 
 	const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle")
 	const [saveError, setSaveError] = useState<string | null>(null)
@@ -328,11 +362,6 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 		[SECRET_PLACEHOLDER],
 	)
 
-	// Update indexing status from parent
-	useEffect(() => {
-		setIndexingStatus(externalIndexingStatus)
-	}, [externalIndexingStatus])
-
 	// Initialize settings from global state
 	useEffect(() => {
 		// State broadcasts recreate these objects during chat activity. Keep edits until Save or Discard;
@@ -392,53 +421,16 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 			}
 			setInitialSettings(settings)
 			setCurrentSettings(settings)
-
-			// Request secret status to check if secrets exist
-			vscode.postMessage({ type: "requestCodeIndexSecretStatus" })
 		}
 	}, [apiConfiguration, codebaseIndexConfig, open])
-
-	// Request initial indexing status
-	useEffect(() => {
-		if (open) {
-			vscode.postMessage({ type: "requestIndexingStatus" })
-			vscode.postMessage({ type: "requestCodeIndexSecretStatus" })
-		}
-		const handleMessage = (event: MessageEvent) => {
-			if (event.data.type === "workspaceUpdated") {
-				// When workspace changes, request updated indexing status
-				if (open) {
-					vscode.postMessage({ type: "requestIndexingStatus" })
-					vscode.postMessage({ type: "requestCodeIndexSecretStatus" })
-				}
-			}
-		}
-
-		window.addEventListener("message", handleMessage)
-		return () => window.removeEventListener("message", handleMessage)
-	}, [open])
 
 	// Acknowledgements apply to the submitted snapshot, not edits made while saving.
 	const pendingSettingsRef = useRef<LocalCodeIndexSettings>()
 
-	// Listen for indexing status updates and save responses
+	// Listen for save responses.
 	useEffect(() => {
 		const handleMessage = (event: MessageEvent<any>) => {
-			if (event.data.type === "indexingStatusUpdate") {
-				if (!event.data.values.workspacePath || event.data.values.workspacePath === cwd) {
-					setIndexingStatus((prev) => ({
-						...prev,
-						systemStatus: event.data.values.systemStatus,
-						message: event.data.values.message || "",
-						processedItems: event.data.values.processedItems,
-						totalItems: event.data.values.totalItems,
-						currentItemUnit: event.data.values.currentItemUnit || "items",
-						workspacePath: event.data.values.workspacePath ?? prev.workspacePath,
-						workspaceEnabled: event.data.values.workspaceEnabled ?? prev.workspaceEnabled,
-						autoEnableDefault: event.data.values.autoEnableDefault ?? prev.autoEnableDefault,
-					}))
-				}
-			} else if (event.data.type === "codeIndexSettingsSaved") {
+			if (event.data.type === "codeIndexSettingsSaved") {
 				if (event.data.success) {
 					const submittedSettings = pendingSettingsRef.current
 					if (!submittedSettings) return
@@ -461,7 +453,7 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 						}
 						return next
 					})
-					vscode.postMessage({ type: "requestCodeIndexSecretStatus" })
+					if (open) vscode.postMessage({ type: "requestCodeIndexSecretStatus" })
 					setSaveStatus("idle")
 				} else {
 					pendingSettingsRef.current = undefined
@@ -473,7 +465,7 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 
 		window.addEventListener("message", handleMessage)
 		return () => window.removeEventListener("message", handleMessage)
-	}, [t, cwd, redactSavedSecrets])
+	}, [t, redactSavedSecrets, open])
 
 	// Listen for secret status
 	useEffect(() => {
@@ -512,6 +504,10 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 		window.addEventListener("message", handleMessage)
 		return () => window.removeEventListener("message", handleMessage)
 	}, [saveStatus])
+
+	useEffect(() => {
+		if (open) vscode.postMessage({ type: "requestCodeIndexSecretStatus" })
+	}, [open])
 
 	const updateSetting = (key: keyof LocalCodeIndexSettings, value: any) => {
 		setCurrentSettings((prev) => ({ ...prev, [key]: value }))
@@ -1459,7 +1455,13 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 									checked={indexingStatus.autoEnableDefault ?? true}
 									onChange={(e) => {
 										const enabled = e.target.checked
-										setIndexingStatus((prev) => ({ ...prev, autoEnableDefault: enabled }))
+										setIndexingOverride({
+											base: externalIndexingStatus,
+											values: {
+												workspaceEnabled: indexingStatus.workspaceEnabled,
+												autoEnableDefault: enabled,
+											},
+										})
 										vscode.postMessage({
 											type: "setAutoEnableDefault",
 											bool: enabled,
@@ -1476,7 +1478,7 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 						)}
 
 						{/* Workspace Toggle */}
-						{currentSettings.codebaseIndexEnabled && (
+						{currentSettings.codebaseIndexEnabled && workspacePath && (
 							<div className="flex items-center gap-2 pt-1 pb-2">
 								<input
 									type="checkbox"
@@ -1484,9 +1486,16 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 									checked={indexingStatus.workspaceEnabled ?? false}
 									onChange={(e) => {
 										const enabled = e.target.checked
-										setIndexingStatus((prev) => ({ ...prev, workspaceEnabled: enabled }))
+										setIndexingOverride({
+											base: externalIndexingStatus,
+											values: {
+												autoEnableDefault: indexingStatus.autoEnableDefault,
+												workspaceEnabled: enabled,
+											},
+										})
 										vscode.postMessage({
 											type: "toggleWorkspaceIndexing",
+											codeIndexWorkspacePath: workspacePath,
 											bool: enabled,
 										})
 									}}
@@ -1500,7 +1509,7 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 							</div>
 						)}
 
-						{currentSettings.codebaseIndexEnabled && !indexingStatus.workspaceEnabled && (
+						{currentSettings.codebaseIndexEnabled && workspacePath && !indexingStatus.workspaceEnabled && (
 							<p className="text-xs text-vscode-descriptionForeground pb-2">
 								{t("settings:codeIndex.workspaceDisabledMessage")}
 							</p>
@@ -1510,22 +1519,35 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 						<div className="flex items-center justify-between gap-2 pt-6">
 							<div className="flex gap-2">
 								{currentSettings.codebaseIndexEnabled &&
+									workspacePath &&
 									(indexingStatus.systemStatus === "Error" ||
 										indexingStatus.systemStatus === "Standby") && (
 										<Button
-											onClick={() => vscode.postMessage({ type: "startIndexing" })}
+											onClick={() =>
+												vscode.postMessage({
+													type: "startIndexing",
+													codeIndexWorkspacePath: workspacePath,
+												})
+											}
 											disabled={saveStatus === "saving" || hasUnsavedChanges}>
 											{t("settings:codeIndex.startIndexingButton")}
 										</Button>
 									)}
 
-								{currentSettings.codebaseIndexEnabled && indexingStatus.systemStatus === "Indexing" && (
-									<Button
-										variant="destructive"
-										onClick={() => vscode.postMessage({ type: "stopIndexing" })}>
-										{t("settings:codeIndex.stopIndexingButton")}
-									</Button>
-								)}
+								{currentSettings.codebaseIndexEnabled &&
+									workspacePath &&
+									indexingStatus.systemStatus === "Indexing" && (
+										<Button
+											variant="destructive"
+											onClick={() =>
+												vscode.postMessage({
+													type: "stopIndexing",
+													codeIndexWorkspacePath: workspacePath,
+												})
+											}>
+											{t("settings:codeIndex.stopIndexingButton")}
+										</Button>
+									)}
 
 								{currentSettings.codebaseIndexEnabled && indexingStatus.systemStatus === "Stopping" && (
 									<Button variant="destructive" disabled>
@@ -1534,9 +1556,14 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 								)}
 
 								{currentSettings.codebaseIndexEnabled &&
+									workspacePath &&
 									(indexingStatus.systemStatus === "Indexed" ||
 										indexingStatus.systemStatus === "Error") && (
-										<AlertDialog>
+										<AlertDialog
+											open={clearWorkspacePath === workspacePath}
+											onOpenChange={(next) =>
+												setClearWorkspacePath(next ? workspacePath : undefined)
+											}>
 											<AlertDialogTrigger asChild>
 												<Button variant="secondary">
 													{t("settings:codeIndex.clearIndexDataButton")}
@@ -1548,7 +1575,9 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 														{t("settings:codeIndex.clearDataDialog.title")}
 													</AlertDialogTitle>
 													<AlertDialogDescription>
-														{t("settings:codeIndex.clearDataDialog.description")}
+														{t("settings:codeIndex.clearDataDialog.description", {
+															workspace: workspacePath,
+														})}
 													</AlertDialogDescription>
 												</AlertDialogHeader>
 												<AlertDialogFooter>
@@ -1556,7 +1585,17 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 														{t("settings:codeIndex.clearDataDialog.cancelButton")}
 													</AlertDialogCancel>
 													<AlertDialogAction
-														onClick={() => vscode.postMessage({ type: "clearIndexData" })}>
+														onClick={() => {
+															if (clearWorkspacePath !== workspacePath) return
+															const requestId = crypto.randomUUID()
+															pendingClearRequest.current = requestId
+															setClearFailedWorkspace(undefined)
+															vscode.postMessage({
+																type: "clearIndexData",
+																codeIndexWorkspacePath: clearWorkspacePath,
+																requestId,
+															})
+														}}>
 														{t("settings:codeIndex.clearDataDialog.confirmButton")}
 													</AlertDialogAction>
 												</AlertDialogFooter>
@@ -1573,6 +1612,12 @@ export const CodeIndexPopover: React.FC<CodeIndexPopoverProps> = ({
 									: t("settings:codeIndex.saveSettings")}
 							</Button>
 						</div>
+
+						{clearFailedWorkspace && clearFailedWorkspace === workspacePath && (
+							<p role="alert" className="mt-2 text-sm text-vscode-errorForeground">
+								{t("settings:codeIndex.clearDataError")}
+							</p>
+						)}
 
 						{/* Save Status Messages */}
 						{saveStatus === "error" && (

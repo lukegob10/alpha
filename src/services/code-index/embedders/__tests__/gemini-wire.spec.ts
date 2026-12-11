@@ -162,6 +162,22 @@ describe("Gemini embedding wire contract", () => {
 		await expect(new GeminiEmbedder("test-key").createEmbeddings(["first", "second"])).rejects.toThrow()
 	})
 
+	it("cancels an active configuration probe and returns the validation error", async () => {
+		const controller = new AbortController()
+		const fetch = vi.fn(async (_url: string, _options: RequestInit) => {
+			controller.abort(new Error("Index manager disposed"))
+			return new Response(JSON.stringify({ embeddings: [{ values: [1, 0] }] }))
+		})
+		vi.stubGlobal("fetch", fetch)
+		const embedder = new GeminiEmbedder("test-key")
+		await expect(embedder.validateConfiguration(controller.signal)).resolves.toEqual({
+			valid: false,
+			error: "Index manager disposed",
+		})
+		expect(fetch.mock.calls[0][1].signal?.aborted).toBe(true)
+		expect(fetch).toHaveBeenCalledOnce()
+	})
+
 	it.each([
 		{ status: 429, attempts: 3 },
 		{ status: 503, attempts: 3 },

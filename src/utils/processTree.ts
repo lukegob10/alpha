@@ -9,7 +9,7 @@ type ProcessTreeOptions = {
 	detachedProcessGroup?: number
 	graceful?: boolean
 	// Legacy terminal callers also join their subprocess promise after an idempotent stop.
-	allowMissingWindowsRoots?: boolean
+	allowMissingWindowsRoots?: boolean | (() => boolean)
 }
 
 /** Callers retain ownership of every root and of the optional detached POSIX group until this settles. */
@@ -166,7 +166,7 @@ function throwTerminationErrors(errors: readonly unknown[]): void {
 	throw new AggregateError(errors, `Failed to terminate ${errors.length} process-tree targets`)
 }
 
-function terminateWindowsProcessTree(pid: number, allowMissingRoot: boolean): Promise<void> {
+function terminateWindowsProcessTree(pid: number, allowMissingRoot: boolean | (() => boolean)): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const systemRoot = process.env.SystemRoot ?? process.env.windir
 		if (!systemRoot || !windowsPath.isAbsolute(systemRoot)) {
@@ -187,7 +187,7 @@ function terminateWindowsProcessTree(pid: number, allowMissingRoot: boolean): Pr
 				// are real cleanup failures and must remain observable.
 				const launcherOrTimeoutFailure = error.code === "ENOENT" || error.killed || error.signal
 				if (!launcherOrTimeoutFailure && !isProcessAlive(pid)) {
-					if (allowMissingRoot) resolve()
+					if (typeof allowMissingRoot === "function" ? allowMissingRoot() : allowMissingRoot) resolve()
 					else reject(new Error(`Could not verify process-tree cleanup for exited Windows root PID ${pid}`))
 					return
 				}

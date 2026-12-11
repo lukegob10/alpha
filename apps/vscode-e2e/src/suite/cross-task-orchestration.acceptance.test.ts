@@ -16,7 +16,7 @@ import {
 
 import { waitFor, waitUntilCompleted } from "./utils"
 import { setDefaultSuiteTimeout } from "./test-utils"
-import { assertFeatureTicketListResult } from "../scenarios/featureWorkflowFixture"
+import { assertFeatureTicketListResult, FeatureScriptedAI } from "../scenarios/featureWorkflowFixture"
 
 import {
 	COLLECT_CHILD_RESULTS,
@@ -27,6 +27,7 @@ import {
 
 interface CrossTaskHostProvider {
 	closeTask(taskId: string): Promise<void>
+	setTaskMode(taskId: string, mode: "code" | "architect"): Promise<void>
 	createIndependentTask(
 		parent: HostTask,
 		objective: string,
@@ -142,7 +143,7 @@ class CrossTaskAcceptanceAI {
 					)
 					assert.ok(
 						!metadata?.tools?.some((tool) => tool.function?.name === "spawn_agent"),
-						"A standalone launch-thread request must exclude spawn_agent",
+						"A thread handoff without a delegation request must exclude spawn_agent",
 					)
 					chunk = {
 						type: "tool_call",
@@ -238,6 +239,11 @@ class CrossTaskAcceptanceAI {
 
 const TICKET_HANDOFF_PROMPT =
 	"Read Alpha parent ticket ALPHA-42 and all five child tickets; implement and verify their success criteria. Use subagents as needed."
+const TICKET_REVIEW_OUTLINE =
+	"I'll check verification evidence for Alpha ticket ALPHA-42 and each of its five children, then report any gaps. The review will leave workspace files unchanged."
+const TICKET_REVIEW_HANDOFF =
+	"Review Alpha ticket ALPHA-42 and its five child tickets for missing verification evidence. Report any gaps. Leave all files unchanged."
+const TICKET_THREAD_REQUEST = "Can we launch a new thread?"
 const TICKET_HANDOFF_ACK = "Ready. What should I work on?"
 const LAUNCHER_ONLY_NOTE = "HANDOFF_LAUNCHER_ONLY"
 
@@ -252,10 +258,17 @@ class CompletingChildAI {
 	childTaskId?: string
 	sawChildResult = false
 	childRequests = 0
-	constructor(private readonly performLookup = false) {}
+	constructor(
+		private readonly performLookup: boolean,
+		private readonly mode: "code" | "architect",
+	) {}
 
 	get childResult(): string {
 		return this.performLookup ? "Completed the assigned ticket lookup." : TICKET_HANDOFF_ACK
+	}
+
+	get handoffPrompt(): string {
+		return this.performLookup ? TICKET_REVIEW_HANDOFF : TICKET_HANDOFF_PROMPT
 	}
 
 	releaseChild(): void {
@@ -267,7 +280,8 @@ class CompletingChildAI {
 		messages: unknown[],
 		metadata?: {
 			taskId?: string
-			tools?: Array<{ type?: string; function?: { name?: string } }>
+			mode?: string
+			tools?: Array<{ type?: string; function?: { name?: string; description?: string } }>
 			instructionFragments?: readonly { role: string; origin?: string; content: string }[]
 		},
 	): AsyncGenerator<ScriptChunk> {
@@ -276,9 +290,19 @@ class CompletingChildAI {
 		this.rootTaskId ??= taskId
 		const turn = this.turns.get(taskId) ?? 0
 		this.turns.set(taskId, turn + 1)
+		const rootTurn = this.performLookup ? turn - 1 : turn
 		if (taskId !== this.rootTaskId) {
 			this.childRequests++
 			assert.equal(turn, this.performLookup ? this.childRequests - 1 : 0)
+			assert.equal(metadata?.mode, this.mode, "The independent chat must inherit the source mode")
+			if (this.mode === "architect") {
+				assert.ok(
+					!metadata?.tools?.some((tool) =>
+						["apply_patch", "edit", "write_to_file", "create_thread"].includes(tool.function?.name ?? ""),
+					),
+					"A Plan assignment must retain Plan's workspace and thread restrictions",
+				)
+			}
 			const assignment = metadata?.instructionFragments?.find(({ origin }) => origin === "alpha-task-assignment")
 			assert.ok(assignment, "A created independent task must receive host-owned assignment context")
 			assert.equal(assignment?.role, "developer", "The host must distinguish assigned work from ordinary mail")
@@ -292,13 +316,17 @@ class CompletingChildAI {
 			)
 			const transcript = JSON.stringify(messages)
 			assert.ok(
-				transcript.includes(TICKET_HANDOFF_PROMPT),
+				transcript.includes(this.handoffPrompt),
 				"The first request must retain the entire ticket assignment",
 			)
 			assert.ok(
 				!transcript.includes(LAUNCHER_ONLY_NOTE),
 				"A fresh thread must not copy the launcher's conversation",
 			)
+			if (this.performLookup) {
+				assert.ok(!transcript.includes(TICKET_REVIEW_OUTLINE))
+				assert.ok(!transcript.includes(TICKET_THREAD_REQUEST))
+			}
 			for (const name of ["read_ticket", "spawn_agent"]) {
 				assert.ok(
 					metadata?.tools?.some((tool) => tool.function?.name === name),
@@ -323,15 +351,32 @@ class CompletingChildAI {
 			// Codex 8801b9a8 (2026-10-30), core/src/session/turn.rs: an ordinary
 			// response with no continuation may end its turn even when it is only an acknowledgement.
 			yield { type: "text", text: this.childResult }
-		} else if (turn === 0) {
-			assert.ok(metadata?.tools?.some((tool) => tool.function?.name === "create_thread"))
+		} else if (rootTurn < 0) {
+			assert.ok(!metadata?.tools?.some((tool) => tool.function?.name === "create_thread"))
+			yield { type: "text", text: TICKET_REVIEW_OUTLINE }
+		} else if (rootTurn === 0) {
+			const threadTool = metadata?.tools?.find((tool) => tool.function?.name === "create_thread")
+			assert.ok(threadTool)
+			if (this.mode === "architect" || this.performLookup) {
+				assert.ok(
+					!metadata?.tools?.some((tool) =>
+						["spawn_agent", "fork_thread"].includes(tool.function?.name ?? ""),
+					),
+				)
+			}
+			if (this.performLookup) {
+				const transcript = JSON.stringify(messages)
+				assert.ok(transcript.includes(TICKET_THREAD_REQUEST))
+				assert.ok(transcript.includes(TICKET_REVIEW_OUTLINE), "The model must receive the preceding discussion")
+				assert.ok(threadTool.function?.description?.includes("work already outlined in this conversation"))
+			}
 			yield {
 				type: "tool_call",
 				id: `${taskId}-create-child`,
 				name: "create_thread",
-				arguments: JSON.stringify({ prompt: TICKET_HANDOFF_PROMPT, title: "Parent ticket and children" }),
+				arguments: JSON.stringify({ prompt: this.handoffPrompt, title: "Parent ticket and children" }),
 			}
-		} else if (turn === 1) {
+		} else if (rootTurn === 1) {
 			this.childTaskId = (JSON.parse(findLatestToolResult(messages)) as { threadId: string }).threadId
 			yield {
 				type: "tool_call",
@@ -339,7 +384,7 @@ class CompletingChildAI {
 				name: "wait_threads",
 				arguments: JSON.stringify({ targets: [{ threadId: this.childTaskId }], timeoutMs: 30_000 }),
 			}
-		} else if (turn === 2) {
+		} else if (rootTurn === 2) {
 			assert.ok(JSON.stringify(messages).includes(this.childResult), "The child result must reach the parent")
 			this.sawChildResult = true
 			yield { type: "text", text: "Observed the child turn result." }
@@ -851,7 +896,7 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 			}
 			taskIds.root = await api.startNewTask({
 				configuration,
-				text: "Can you do this in a new chat?",
+				text: "This chat is getting long. Can you continue this work in a new chat?",
 			})
 			await waitUntilCompleted({
 				api,
@@ -922,11 +967,102 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 		}
 	})
 
+	test("a new chat owns its requested sub-agent and accepts a human follow-up", async () => {
+		const api = globalThis.api
+		const provider = (api as unknown as { sidebarProvider: CrossTaskHostProvider }).sidebarProvider
+		const followup = "Keep the next step in this chat. Acknowledge the review."
+		let launcherId: string | undefined
+		let chatId: string | undefined
+		let agentId: string | undefined
+		let receivedFollowup = false
+		const model = new FeatureScriptedAI(({ taskId, messages, ordinal, tools }) => {
+			launcherId ??= taskId
+			if (taskId === launcherId) {
+				if (ordinal === 1) {
+					assert.ok(!tools.includes("spawn_agent"))
+					return { name: "create_thread", arguments: { prompt: "Use a sub-agent for one read-only review." } }
+				}
+				const receipt = JSON.parse(findLatestToolResult(messages)) as { threadId: string }
+				assert.ok(receipt.threadId)
+				if (chatId) assert.equal(receipt.threadId, chatId)
+				chatId = receipt.threadId
+			} else {
+				chatId ??= taskId
+				if (taskId === chatId && ordinal === 1) {
+					assert.ok(JSON.stringify(messages).includes("user_requested_subagents"))
+					return {
+						name: "spawn_agent",
+						arguments: {
+							task_name: "review",
+							message: "Report that the review is ready.",
+							fork_turns: "none",
+						},
+					}
+				}
+				if (taskId === chatId && ordinal === 2) {
+					const receipt = JSON.parse(findLatestToolResult(messages)) as { taskId: string }
+					assert.ok(receipt.taskId)
+					agentId = receipt.taskId
+				}
+				if (taskId === chatId && JSON.stringify(messages).includes(followup)) receivedFollowup = true
+			}
+			return undefined
+		})
+		try {
+			await api.startNewTask({
+				configuration: {
+					...api.getConfiguration(),
+					apiProvider: "fake-ai",
+					fakeAi: model,
+					mode: "code",
+					approvalMode: "auto",
+					autoApprovalEnabled: true,
+					alwaysAllowSubagents: true,
+					alwaysAllowReadOnly: true,
+					subagentsEnabled: true,
+					maxConcurrentTasks: 6,
+					requestDelaySeconds: 0,
+					enableCheckpoints: false,
+				},
+				text: "Create a new thread and then use sub agents to review this.",
+			})
+			await waitFor(
+				() => {
+					model.assertHealthy()
+					return Boolean(chatId && agentId && provider.getLiveTask(chatId)?.didComplete)
+				},
+				{ timeout: 60_000, description: "the new chat to receive its own managed-agent handle" },
+			)
+			assert.ok(chatId && agentId && launcherId)
+			const chat = provider.getLiveTask(chatId)!
+			await chat.waitForTermination()
+			const peer = await provider.getTaskWithId(chatId)
+			assert.equal(peer.historyItem.orchestrationParentTaskId, launcherId)
+			assert.equal(peer.historyItem.taskKind, "primary")
+			assert.equal((await provider.getTaskWithId(agentId)).historyItem.parentTaskId, chatId)
+			await chat.submitUserMessage(followup)
+			await waitFor(
+				() => {
+					model.assertHealthy()
+					return receivedFollowup && chat.didComplete
+				},
+				{ timeout: 60_000, description: "human steering to reach the same independent chat" },
+			)
+		} finally {
+			for (const id of [agentId, chatId, launcherId]) {
+				if (id && provider.getLiveTask(id))
+					await provider.removeTaskFromStack({ taskId: id, requireAbortSuccess: true })
+			}
+			model.dispose()
+		}
+	})
+
 	test("a fresh conversation controls an unrelated peer and persists an idle completed-history fork", async () => {
 		assert.equal(process.env.ALPHA_E2E_PROVIDER_MODE, "scripted")
 		const api = globalThis.api
 		const provider = (api as unknown as { sidebarProvider?: CrossTaskHostProvider }).sidebarProvider
 		assert.ok(provider)
+		const original = api.getConfiguration()
 		const scripted = new IndependentThreadAI()
 		const createdTaskIds: string[] = []
 		const onMessage = (event: { taskId: string; message: AlphaMessage }) => {
@@ -939,8 +1075,10 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 		}
 		api.on(AlphaCodeEventName.Message, onMessage)
 		try {
+			// A completed peer resumes through its saved provider profile.
+			await api.setConfiguration({ apiProvider: "fake-ai", fakeAi: scripted })
 			const configuration: AlphaCodeSettings = {
-				...api.getConfiguration(),
+				...original,
 				apiProvider: "fake-ai",
 				fakeAi: scripted,
 				mode: "code",
@@ -1077,23 +1215,31 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 				}
 			}
 			api.off(AlphaCodeEventName.Message, onMessage)
+			await api.setConfiguration(original)
 		}
 	})
 
-	for (const performLookup of [false, true]) {
+	for (const [mode, performLookup] of [
+		["code", false],
+		["code", true],
+		["architect", false],
+	] as const) {
 		test(
-			performLookup
-				? "starts permitted ticket work from an agent assignment without another human prompt"
-				: "preserves a ticket handoff and returns an acknowledgement without automatically restarting either task",
+			mode === "architect"
+				? "starts a separate Plan chat through create_thread and preserves its restrictions"
+				: performLookup
+					? "hands off the ticket review outlined in an earlier turn when asked to launch a new thread"
+					: "preserves a ticket handoff and returns an acknowledgement without automatically restarting either task",
 			async () => {
 				assert.equal(process.env.ALPHA_E2E_PROVIDER_MODE, "scripted")
 				const api = globalThis.api
 				const provider = (api as unknown as { sidebarProvider?: CrossTaskHostProvider }).sidebarProvider
 				assert.ok(provider)
-				const scripted = new CompletingChildAI(performLookup)
+				const scripted = new CompletingChildAI(performLookup, mode)
 				const completions: string[] = []
 				let rootTaskId: string | undefined
 				const onMessage = (event: { taskId: string; message: AlphaMessage }) => {
+					if (mode === "architect" && event.message.ask === "tool") return
 					if (
 						event.message.type === "ask" &&
 						(event.message.ask === "tool" || event.message.ask === "completion_result")
@@ -1109,7 +1255,8 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 						...api.getConfiguration(),
 						apiProvider: "fake-ai",
 						fakeAi: scripted,
-						mode: "code",
+						mode,
+						...(mode === "architect" ? { approvalMode: "ask" as const } : {}),
 						autoApprovalEnabled: false,
 						requestDelaySeconds: 0,
 						writeDelayMs: 0,
@@ -1118,8 +1265,31 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 					}
 					rootTaskId = await api.startNewTask({
 						configuration,
-						text: `Launch a new thread for Alpha parent ticket ALPHA-42 and all five children. Use subagents as needed. ${LAUNCHER_ONLY_NOTE}`,
+						text: performLookup
+							? `Outline a read-only review of verification evidence for Alpha ticket ALPHA-42 and its five children. ${LAUNCHER_ONLY_NOTE}`
+							: mode === "architect"
+								? `This chat is getting long. Let's create a new thread to plan Alpha ticket ALPHA-42. ${LAUNCHER_ONLY_NOTE}`
+								: `Launch a new thread for Alpha parent ticket ALPHA-42 and all five children. Use subagents as needed. ${LAUNCHER_ONLY_NOTE}`,
 					})
+					if (performLookup) {
+						await waitUntilCompleted({
+							api,
+							taskId: rootTaskId,
+							isCompleted: () => provider.getLiveTask(rootTaskId!)?.didComplete === true,
+						})
+						const root = provider.getLiveTask(rootTaskId)
+						assert.ok(root)
+						await root.waitForTermination()
+						completions.length = 0
+						await root.submitUserMessage(TICKET_THREAD_REQUEST)
+					}
+					if (mode === "architect") {
+						await waitFor(() => provider.getLiveTask(rootTaskId!)?.taskAsk?.ask === "tool", {
+							description: "the Plan thread handoff approval",
+						})
+						await provider.setTaskMode(rootTaskId, "code")
+						provider.getLiveTask(rootTaskId)?.approveAsk()
+					}
 					await waitFor(() => scripted.childTaskId !== undefined, {
 						description: "canonical child creation to finish",
 					})
@@ -1146,11 +1316,12 @@ suite("Cross-task deterministic Extension Host acceptance", function () {
 					const saved = await provider.getTaskWithId(scripted.childTaskId!)
 					assert.equal(
 						saved.historyItem.task,
-						TICKET_HANDOFF_PROMPT,
+						scripted.handoffPrompt,
 						"A display title must not replace the objective",
 					)
 					assert.equal((saved.apiConversationHistory[0] as { input_origin?: string })?.input_origin, "agent")
 					assert.equal(saved.historyItem.orchestrationParentTaskId, rootTaskId)
+					assert.equal(saved.historyItem.mode, mode)
 					if (performLookup) {
 						assertFeatureTicketListResult(
 							saved.apiConversationHistory,

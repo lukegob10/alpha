@@ -33,7 +33,7 @@ interface AsyncSubagentRunRecord {
 	state: SubagentRunState
 	completion: Promise<InternalTaskResult>
 	result?: InternalTaskResult
-	detachParentSignal?: () => void
+	detachRunSignal?: () => void
 }
 
 const isTerminalStatus = (status: SubagentRunState["status"]): boolean =>
@@ -119,8 +119,16 @@ export class AsyncSubagentRunManager {
 		this.runs.set(envelope.id, record)
 
 		let execution: Promise<InternalTaskResult>
+		let runSignal: AbortSignal | undefined
 		try {
-			execution = this.executor.run(envelope, parentSignal, () => this.markStarted(record))
+			execution = this.executor.run(
+				envelope,
+				parentSignal,
+				() => this.markStarted(record),
+				(signal) => {
+					runSignal = signal
+				},
+			)
 		} catch (error) {
 			execution = Promise.resolve(this.failureResult(envelope, errorMessage(error)))
 		}
@@ -144,21 +152,21 @@ export class AsyncSubagentRunManager {
 				// Lifecycle publication is best effort. The fulfilled completion remains
 				// retrievable even if an unexpected observer or cloning error occurs.
 				record.result = result
-				record.detachParentSignal?.()
+				record.detachRunSignal?.()
 			}
 		})
 
 		// Register the run with the bounded executor before making its pending
 		// state observable. A subscriber can therefore cancel synchronously from
 		// the first notification without racing executor registration.
-		this.publish("status", record)
-		const markParentCancellation = () => this.markCancelling(record)
-		if (parentSignal?.aborted) {
-			markParentCancellation()
-		} else if (parentSignal) {
-			parentSignal.addEventListener("abort", markParentCancellation, { once: true })
-			record.detachParentSignal = () => parentSignal.removeEventListener("abort", markParentCancellation)
+		if (runSignal && !runSignal.aborted) {
+			const signal = runSignal
+			const markCancelling = () => this.markCancelling(record)
+			signal.addEventListener("abort", markCancelling, { once: true })
+			record.detachRunSignal = () => signal.removeEventListener("abort", markCancelling)
 		}
+		this.publish("status", record)
+		if (runSignal?.aborted) this.markCancelling(record)
 
 		return handle
 	}
@@ -187,7 +195,7 @@ export class AsyncSubagentRunManager {
 			throw new Error(`Sub-agent follow-up cannot change retained agent identity: ${envelope.id}`)
 		}
 
-		previous.detachParentSignal?.()
+		previous.detachRunSignal?.()
 		this.runs.delete(envelope.id)
 		this.knownTaskIds.delete(envelope.id)
 		try {
@@ -217,18 +225,14 @@ export class AsyncSubagentRunManager {
 		const record = this.runs.get(taskId)
 		if (!record || isTerminalStatus(record.state.status) || record.state.status === "cancelling") return false
 
-		const cancelled = this.executor.cancel(taskId, reason, stopReason)
-		if (cancelled) this.markCancelling(record)
-		return cancelled
+		return this.executor.cancel(taskId, reason, stopReason)
 	}
 
 	interrupt(taskId: string, reason: string | Error = "Internal task interrupted by parent"): boolean {
 		const record = this.runs.get(taskId)
 		if (!record || isTerminalStatus(record.state.status) || record.state.status === "cancelling") return false
 
-		const interrupted = this.executor.interrupt(taskId, reason)
-		if (interrupted) this.markCancelling(record)
-		return interrupted
+		return this.executor.interrupt(taskId, reason)
 	}
 
 	getRunId(taskId: string): string | undefined {
@@ -250,7 +254,7 @@ export class AsyncSubagentRunManager {
 		const record = this.runs.get(taskId)
 		if (!record || record.handle.runId !== expectedRunId || !isTerminalStatus(record.state.status)) return false
 		this.acknowledgeEvents(taskId, expectedRunId)
-		record.detachParentSignal?.()
+		record.detachRunSignal?.()
 		this.runs.delete(taskId)
 		this.knownTaskIds.delete(taskId)
 		return true
@@ -299,7 +303,7 @@ export class AsyncSubagentRunManager {
 	forget(taskId: string): boolean {
 		const record = this.runs.get(taskId)
 		if (!record || !isTerminalStatus(record.state.status)) return false
-		record.detachParentSignal?.()
+		record.detachRunSignal?.()
 		this.runs.delete(taskId)
 		for (let index = this.events.length - 1; index >= 0; index--) {
 			if (this.events[index].taskId === taskId) this.events.splice(index, 1)
@@ -366,8 +370,8 @@ export class AsyncSubagentRunManager {
 		delete record.state.phase
 		delete record.state.phaseStartedAt
 		delete record.state.pendingApproval
-		record.detachParentSignal?.()
-		record.detachParentSignal = undefined
+		record.detachRunSignal?.()
+		record.detachRunSignal = undefined
 		this.publish("completed", record)
 	}
 

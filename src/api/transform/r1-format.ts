@@ -1,7 +1,14 @@
 import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI from "openai"
+import { usesOpenAiReasoningFamilyChat } from "@alpha-code/types"
 
 import { normalizeToolHistory, toToolArgumentsString } from "./tool-history"
+import { toOpenAiChatImage } from "./openai-format"
+import { getLifecycleHookContextFallback } from "./lifecycle-hook-context"
+
+export function usesR1ChatFormat(modelId: string, enabled?: boolean): boolean {
+	return !usesOpenAiReasoningFamilyChat(modelId) && (modelId.includes("deepseek-reasoner") || enabled === true)
+}
 
 type ContentPartText = OpenAI.Chat.ChatCompletionContentPartText
 type ContentPartImage = OpenAI.Chat.ChatCompletionContentPartImage
@@ -44,26 +51,28 @@ export function convertToR1Format(
 ): Message[] {
 	const result: Message[] = []
 
-	for (const message of normalizeToolHistory(messages)) {
+	for (const source of normalizeToolHistory(messages)) {
+		const hookContext = getLifecycleHookContextFallback(source)
+		const message = hookContext === undefined ? source : { role: "user" as const, content: hookContext }
 		// Check if the message has reasoning_content (for DeepSeek interleaved thinking)
-		const messageWithReasoning = message as AnthropicMessage & { reasoning_content?: string }
-		const reasoningContent = messageWithReasoning.reasoning_content
+		const reasoningContent =
+			message.role === "assistant" &&
+			"reasoning_content" in message &&
+			typeof message.reasoning_content === "string"
+				? message.reasoning_content
+				: undefined
 
 		if (message.role === "user") {
 			// Handle user messages - may contain tool_result blocks
 			if (Array.isArray(message.content)) {
-				const textParts: string[] = []
-				const imageParts: ContentPartImage[] = []
+				const userParts: (ContentPartText | ContentPartImage)[] = []
 				const toolResults: { tool_use_id: string; content: string }[] = []
 
 				for (const part of message.content) {
 					if (part.type === "text") {
-						textParts.push(part.text)
+						userParts.push({ type: "text", text: part.text })
 					} else if (part.type === "image") {
-						imageParts.push({
-							type: "image_url",
-							image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` },
-						})
+						userParts.push(toOpenAiChatImage(part))
 					} else if (part.type === "tool_result") {
 						// Convert tool_result to OpenAI tool message format
 						let content: string
@@ -74,7 +83,12 @@ export function convertToR1Format(
 								part.content
 									?.map((c) => {
 										if (c.type === "text") return c.text
-										if (c.type === "image") return "(image)"
+										if (c.type === "image") {
+											const image = toOpenAiChatImage(c)
+											if (image.type === "text") return image.text
+											userParts.push(image)
+											return "(see following user message for image)"
+										}
 										return ""
 									})
 									.join("\n") ?? ""
@@ -99,35 +113,25 @@ export function convertToR1Format(
 				}
 
 				// Handle text/image content after tool results
-				if (textParts.length > 0 || imageParts.length > 0) {
+				if (userParts.length > 0) {
+					const content = userParts.every((part) => part.type === "text")
+						? userParts.map((part) => part.text).join("\n")
+						: userParts
 					// For DeepSeek interleaved thinking: when mergeToolResultText is enabled and we have
 					// tool results followed by text, merge the text into the last tool message to avoid
 					// creating a user message that would cause reasoning_content to be dropped.
 					// This is critical because DeepSeek drops all reasoning_content when it sees a user message.
 					const shouldMergeIntoToolMessage =
-						options?.mergeToolResultText && toolResults.length > 0 && imageParts.length === 0
+						options?.mergeToolResultText && toolResults.length > 0 && typeof content === "string"
 
 					if (shouldMergeIntoToolMessage) {
 						// Merge text content into the last tool message
 						const lastToolMessage = result[result.length - 1] as ToolMessage
 						if (lastToolMessage?.role === "tool") {
-							const additionalText = textParts.join("\n")
-							lastToolMessage.content = `${lastToolMessage.content}\n\n${additionalText}`
+							lastToolMessage.content = `${lastToolMessage.content}\n\n${content}`
 						}
 					} else {
 						// Standard behavior: add user message with text/image content
-						let content: UserMessage["content"]
-						if (imageParts.length > 0) {
-							const parts: (ContentPartText | ContentPartImage)[] = []
-							if (textParts.length > 0) {
-								parts.push({ type: "text", text: textParts.join("\n") })
-							}
-							parts.push(...imageParts)
-							content = parts
-						} else {
-							content = textParts.join("\n")
-						}
-
 						// Check if we can merge with the last message
 						const lastMessage = result[result.length - 1]
 						if (lastMessage?.role === "user") {

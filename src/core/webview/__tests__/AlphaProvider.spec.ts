@@ -3,6 +3,7 @@
 import Anthropic from "@anthropic-ai/sdk"
 import EventEmitter from "events"
 import * as vscode from "vscode"
+import { getPanel } from "../../../activate/registerCommands"
 import axios from "axios"
 import fs from "fs/promises"
 
@@ -11,6 +12,7 @@ import {
 	type AlphaMessage,
 	type ExtensionMessage,
 	type ExtensionState,
+	type ModeConfig,
 	agentLifecycleEventSchema,
 	agentLifecycleSnapshotSchema,
 	DEFAULT_CHECKPOINT_TIMEOUT_SECONDS,
@@ -23,6 +25,7 @@ import { defaultModeSlug } from "../../../shared/modes"
 import { experimentDefault } from "../../../shared/experiments"
 import type { SystemPromptFragments } from "../../prompts/system"
 import { ContextProxy } from "../../config/ContextProxy"
+import { captureToolReviewPolicy } from "../../auto-approval"
 import { ProviderProfileSaveError } from "../../config/ProviderSettingsManager"
 import { Task, TaskOptions } from "../../task/Task"
 import type { McpHub } from "../../../services/mcp/McpHub"
@@ -36,6 +39,7 @@ import { TaskSessionRegistry } from "../TaskSessionRegistry"
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
 import type { CodeIndexManager } from "../../../services/code-index/manager"
 import { Terminal } from "../../../integrations/terminal/Terminal"
+import * as workspacePaths from "../../../utils/path"
 
 // These are individual provider unit cases. Host-wide sharing is exercised by
 // AlphaProvider.host-ownership.spec.ts with two simultaneously attached views.
@@ -264,6 +268,9 @@ vi.mock("vscode", () => ({
 	commands: {
 		executeCommand: vi.fn().mockResolvedValue(undefined),
 	},
+	lm: {
+		onDidChangeChatModels: vi.fn((_listener: () => void) => ({ dispose: vi.fn() })),
+	},
 	window: {
 		showInformationMessage: vi.fn(),
 		showWarningMessage: vi.fn(),
@@ -271,6 +278,7 @@ vi.mock("vscode", () => ({
 		onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
 	},
 	workspace: {
+		onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		getConfiguration: vi.fn().mockReturnValue({
 			get: vi.fn().mockReturnValue([]),
 			inspect: vi.fn().mockReturnValue({}),
@@ -696,7 +704,7 @@ describe("AlphaProvider", () => {
 		})
 		Reflect.get(provider, "publishDurableManagedTaskCompletion").call(provider, child.taskId, "completed")
 
-		expect(providerCompletion).toHaveBeenCalledWith(child.taskId, tokenUsage, {})
+		expect(providerCompletion).toHaveBeenCalledWith(child.taskId, tokenUsage, {}, { isSubtask: true })
 	})
 
 	test("does not let an already-prepared completion overwrite an immediate primary-task resume", async () => {
@@ -787,6 +795,69 @@ describe("AlphaProvider", () => {
 		expect(mockWebviewView.webview.html).toContain("<!DOCTYPE html>")
 	})
 
+	test("a visible split panel losing activity does not request composer focus", async () => {
+		const panel = Object.assign(replacementView(true), { visible: true, active: true })
+		await provider.resolveWebviewView(panel)
+		const visibility = Reflect.get(panel, "onDidChangeViewState").mock.calls[0][0]
+		const publish = vi.spyOn(provider, "postMessageToWebview").mockResolvedValue(undefined)
+		panel.active = false
+		visibility({ webviewPanel: panel })
+		expect(publish).not.toHaveBeenCalledWith({ type: "action", action: "didBecomeVisible" })
+		panel.active = true
+		visibility({ webviewPanel: panel })
+		expect(publish).toHaveBeenCalledExactlyOnceWith({ type: "action", action: "didBecomeVisible" })
+		visibility({ webviewPanel: panel })
+		expect(publish).toHaveBeenCalledTimes(1)
+	})
+
+	test("refreshes the draft scope when its native workspace changes", async () => {
+		const publish = vi.spyOn(provider, "postTaskStateToWebview").mockResolvedValue(undefined)
+		const getWorkspacePath = vi.spyOn(workspacePaths, "getWorkspacePath").mockReturnValue("/first-root")
+		try {
+			await provider.resolveWebviewView(mockWebviewView)
+			const [changed] = vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.calls.at(-1)!
+			changed({ added: [], removed: [] })
+			expect(publish).not.toHaveBeenCalled()
+
+			getWorkspacePath.mockReturnValue("/second-root")
+			changed({ added: [], removed: [] })
+			expect(publish).toHaveBeenCalledExactlyOnceWith({ transcript: "clear" })
+		} finally {
+			getWorkspacePath.mockRestore()
+			publish.mockRestore()
+		}
+	})
+
+	test("refreshes model catalog state only when a webview is attached", async () => {
+		const [catalogChanged] = vi.mocked(vscode.lm.onDidChangeChatModels).mock.calls[0]
+		await provider.getStateToPostToWebview({ includeTaskHistory: false })
+		expect(provider["draftReasoningCache"]).toBeDefined()
+		const refresh = vi.spyOn(provider, "postStateToWebviewWithoutAlphaMessages")
+		const readSecret = vi.mocked(mockContext.secrets.get)
+		readSecret.mockClear()
+
+		catalogChanged()
+		await refresh.mock.results[0]?.value
+
+		expect(readSecret).not.toHaveBeenCalled()
+		expect(refresh).not.toHaveBeenCalled()
+		expect(provider["draftReasoningCache"]).toBeUndefined()
+
+		await provider.resolveWebviewView(mockWebviewView)
+		readSecret.mockClear()
+		mockPostMessage.mockClear()
+
+		catalogChanged()
+		await refresh.mock.results[0]?.value
+
+		expect(refresh).toHaveBeenCalledOnce()
+		expect(readSecret).toHaveBeenCalled()
+		expect(mockPostMessage).toHaveBeenCalledWith({
+			type: "state",
+			state: expect.objectContaining({ settingsProviderProfile: expect.objectContaining({ name: "default" }) }),
+		})
+	})
+
 	test.each([
 		{
 			label: "persisted values",
@@ -799,13 +870,14 @@ describe("AlphaProvider", () => {
 				terminalZshP10k: true,
 				terminalPowershellCounter: true,
 				terminalZdotdir: true,
+				execaShellPath: "fixture-shell",
 			},
-			expected: [0, false, false, true, true, true],
+			expected: [0, false, false, true, true, true, "fixture-shell"],
 		},
 		{
 			label: "defaults",
 			settings: {},
-			expected: [Terminal.defaultShellIntegrationTimeout, true, true, false, false, false],
+			expected: [Terminal.defaultShellIntegrationTimeout, true, true, false, false, false, undefined],
 		},
 	])("hydrates terminal settings from $label without projecting extension state", async ({ settings, expected }) => {
 		await provider.contextProxy.setValues(settings)
@@ -817,6 +889,7 @@ describe("AlphaProvider", () => {
 			vi.spyOn(Terminal, "setTerminalZshOhMy").mockImplementation(() => undefined),
 			vi.spyOn(Terminal, "setTerminalZshP10k").mockImplementation(() => undefined),
 			vi.spyOn(Terminal, "setTerminalZdotdir").mockImplementation(() => undefined),
+			vi.spyOn(Terminal, "setExecaShellPath").mockImplementation(() => undefined),
 		]
 		try {
 			await provider.resolveWebviewView(mockWebviewView)
@@ -1010,10 +1083,12 @@ describe("AlphaProvider", () => {
 		await provider.postTaskStateToWebview({ clearManagedAgentTree: true })
 
 		expect(getFullState).not.toHaveBeenCalled()
+		const draft = provider.captureNativeChatInputTarget()
+		if (draft?.kind !== "draft") throw new Error("Expected the native input target to identify the current draft")
 		expect(mockPostMessage).toHaveBeenCalledWith({
 			type: "state",
 			state: expect.objectContaining({
-				currentView: { type: "newTaskDraft" },
+				currentView: { type: "newTaskDraft", draftId: draft.draftId },
 				alphaMessages: [],
 				mode: "code",
 				managedAgentTree: undefined,
@@ -1040,7 +1115,7 @@ describe("AlphaProvider", () => {
 		await expect(provider.focusTask(firstTask.taskId)).resolves.toBe(true)
 
 		expect(provider.getActiveTask()).toBe(firstTask)
-		expect(postTaskState).toHaveBeenCalledWith({ clearManagedAgentTree: true, includeTranscript: false })
+		expect(postTaskState).toHaveBeenCalledWith({ clearManagedAgentTree: true, transcript: "clear" })
 		expect(postBackgroundState).toHaveBeenCalledOnce()
 		expect(postTranscriptState).not.toHaveBeenCalled()
 
@@ -1098,6 +1173,8 @@ describe("AlphaProvider", () => {
 	})
 
 	test("processes webview messages in arrival order", async () => {
+		const workspace = "/receipt-workspace"
+		vi.spyOn(workspacePaths, "getWorkspacePath").mockReturnValue(workspace)
 		await provider.resolveWebviewView(mockWebviewView)
 		const messageHandler = (mockWebviewView.webview.onDidReceiveMessage as any).mock.calls[0][0]
 
@@ -1124,6 +1201,8 @@ describe("AlphaProvider", () => {
 			{
 				taskId: undefined,
 				preserveExisting: true,
+				workspacePath: workspace,
+				isAdmissionCurrent: expect.any(Function),
 			},
 			undefined,
 		)
@@ -1483,6 +1562,110 @@ describe("AlphaProvider", () => {
 		expect(provider.getActiveTask()).toBeUndefined()
 	})
 
+	test.each(["opened", "declined", "closed", "superseded", "dropped-state"])(
+		"settles a worktree request against the current draft destination (%s)",
+		async (outcome) => {
+			const candidate = new Task(defaultTaskOptions)
+			await provider.addTaskToStack(candidate)
+			await provider.resolveWebviewView(mockWebviewView)
+			const receive = vi.mocked(mockWebviewView.webview.onDidReceiveMessage).mock.calls[0][0]
+			await receive({ type: "webviewDidLaunch" })
+
+			let sendRequest!: (id: string) => void
+			const sent = new Promise<string>((resolve) => (sendRequest = resolve))
+			mockPostMessage.mockImplementation(async (message: ExtensionMessage) => {
+				if (message.type === "requestWorktreeDraft" && message.requestId) sendRequest(message.requestId)
+				return (
+					outcome !== "dropped-state" ||
+					message.type !== "state" ||
+					message.state?.currentView?.type !== "newTaskDraft"
+				)
+			})
+			const isMarkerCurrent = vi.fn(() => true)
+			const opening = provider.requestWorktreeDraft(isMarkerCurrent)
+			const requestId = await sent
+
+			let beginFinalization!: () => void
+			const finalizing = new Promise<void>((resolve) => (beginFinalization = resolve))
+			let releaseFinalization!: () => void
+			const finalization = new Promise<void>((resolve) => (releaseFinalization = resolve))
+			const finalize = vi.spyOn(provider as any, "finalizeActiveCompletionCandidate").mockImplementation(() => {
+				beginFinalization()
+				return finalization
+			})
+			try {
+				await receive({ type: "worktreeDraftDecision", requestId: crypto.randomUUID(), accepted: true })
+				expect(finalize).not.toHaveBeenCalled()
+				if (outcome === "declined") {
+					await receive({ type: "worktreeDraftDecision", requestId, accepted: false })
+					expect(await opening).toBe(false)
+					expect(provider.getActiveTask()).toBe(candidate)
+					return
+				}
+
+				let opened: boolean | undefined
+				void opening.then((result) => (opened = result))
+				const applying = receive({ type: "worktreeDraftDecision", requestId, accepted: true })
+				await finalizing
+				expect(opened).toBeUndefined()
+				expect(provider.getActiveTask()).toBe(candidate)
+				if (outcome === "closed") {
+					const close = vi.mocked(mockWebviewView.onDidDispose).mock.calls[0][0]
+					await close()
+					await expect(opening).resolves.toBe(false)
+				}
+				if (outcome === "superseded") isMarkerCurrent.mockReturnValue(false)
+				releaseFinalization()
+				await applying
+
+				expect(await opening).toBe(outcome === "opened")
+				if (outcome === "opened") {
+					expect(provider.getActiveTask()).toBeUndefined()
+					expect(mockPostMessage).toHaveBeenCalledWith({ type: "invoke", invoke: "newChat" })
+				} else if (outcome !== "dropped-state") {
+					expect(provider.getActiveTask()).toBe(candidate)
+				}
+			} finally {
+				releaseFinalization()
+				finalize.mockRestore()
+			}
+		},
+	)
+
+	test("keeps the draft receipt pending only while the worktree request is deliverable", async () => {
+		await provider.resolveWebviewView(mockWebviewView)
+		const receive = vi.mocked(mockWebviewView.webview.onDidReceiveMessage).mock.calls[0][0]
+		await receive({ type: "webviewDidLaunch" })
+		mockPostMessage.mockImplementation(async (message: ExtensionMessage) => message.type !== "requestWorktreeDraft")
+
+		await expect(provider.requestWorktreeDraft(() => true)).resolves.toBe(false)
+		expect(mockPostMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "requestWorktreeDraft" }))
+	})
+
+	test("ignores a worktree draft receipt from a replaced view even if it names the current request", async () => {
+		await provider.resolveWebviewView(mockWebviewView)
+		const receivePrevious = vi.mocked(mockWebviewView.webview.onDidReceiveMessage).mock.calls[0][0]
+		const replacement = replacementView()
+		await provider.resolveWebviewView(replacement)
+		const receiveCurrent = vi.mocked(replacement.webview.onDidReceiveMessage).mock.calls[0][0]
+		await receiveCurrent({ type: "webviewDidLaunch" })
+
+		let sendRequest!: (id: string) => void
+		const sent = new Promise<string>((resolve) => (sendRequest = resolve))
+		mockPostMessage.mockImplementation(async (message: ExtensionMessage) => {
+			if (message.type === "requestWorktreeDraft" && message.requestId) sendRequest(message.requestId)
+			return true
+		})
+		const opening = provider.requestWorktreeDraft(() => true)
+		const requestId = await sent
+		const startBlankTask = vi.spyOn(provider, "startBlankTask")
+		await receivePrevious({ type: "worktreeDraftDecision", requestId, accepted: true })
+		expect(startBlankTask).not.toHaveBeenCalled()
+		await receiveCurrent({ type: "worktreeDraftDecision", requestId, accepted: true })
+		await expect(opening).resolves.toBe(true)
+		expect(startBlankTask).toHaveBeenCalledOnce()
+	})
+
 	test("dispose is idempotent — second call is a no-op", async () => {
 		await provider.resolveWebviewView(mockWebviewView)
 
@@ -1496,7 +1679,73 @@ describe("AlphaProvider", () => {
 		expect(disposeCalls).toHaveLength(1)
 	})
 
-	test("joins MCP startup without registering a client after disposal begins", async () => {
+	test("releases the focused sidebar when its webview detaches", async () => {
+		await provider.resolveWebviewView(mockWebviewView)
+		expect(getPanel()).toBe(mockWebviewView)
+		await vi.mocked(mockWebviewView.onDidDispose).mock.calls[0][0]()
+		expect(getPanel()).toBeUndefined()
+	})
+
+	test.each([true, false])("acquires MCP after startup imports mcpEnabled=%s", async (importedEnabled) => {
+		const contextProxy = new ContextProxy(mockContext)
+		await contextProxy.setValue("mcpEnabled", !importedEnabled)
+		let completeStartup!: () => void
+		const startupReady = new Promise<void>((resolve) => {
+			completeStartup = resolve
+		})
+		const registerClient = vi.fn()
+		const hub = { registerClient } as unknown as McpHub
+		const enabledAtAcquisition = vi.fn()
+		const acquire = vi
+			.spyOn(McpServerManager, "getInstance")
+			.mockClear()
+			.mockImplementationOnce(async (_context, owner) => {
+				enabledAtAcquisition(owner.getValue("mcpEnabled"))
+				return hub
+			})
+		const waiting = new AlphaProvider(mockContext, mockOutputChannel, "sidebar", contextProxy, startupReady)
+		try {
+			await contextProxy.setValue("mcpEnabled", importedEnabled)
+			expect(acquire).not.toHaveBeenCalled()
+			completeStartup()
+			await Reflect.get(waiting, "mcpHubInitialization")
+			expect(enabledAtAcquisition).toHaveBeenCalledExactlyOnceWith(importedEnabled)
+			expect(registerClient).toHaveBeenCalledOnce()
+			expect(waiting.getMcpHub()).toBe(hub)
+		} finally {
+			completeStartup()
+			await waiting.dispose()
+			acquire.mockRestore()
+		}
+	})
+
+	test("does not acquire MCP when disposed before startup settings are ready", async () => {
+		let completeStartup!: () => void
+		const startupReady = new Promise<void>((resolve) => {
+			completeStartup = resolve
+		})
+		const acquire = vi.spyOn(McpServerManager, "getInstance").mockClear()
+		const waiting = new AlphaProvider(
+			mockContext,
+			mockOutputChannel,
+			"sidebar",
+			new ContextProxy(mockContext),
+			startupReady,
+		)
+		try {
+			await waiting.dispose()
+			completeStartup()
+			await Reflect.get(waiting, "mcpHubInitialization")
+			expect(acquire).not.toHaveBeenCalled()
+			expect(waiting.getMcpHub()).toBeUndefined()
+		} finally {
+			completeStartup()
+			await waiting.dispose()
+			acquire.mockRestore()
+		}
+	})
+
+	test("releases the pending MCP lease without registering a client after disposal begins", async () => {
 		let releaseHub!: (hub: McpHub) => void
 		const readiness = new Promise<McpHub>((resolve) => {
 			releaseHub = resolve
@@ -1505,7 +1754,7 @@ describe("AlphaProvider", () => {
 			registerClient: vi.fn(),
 			unregisterClient: vi.fn().mockResolvedValue(undefined),
 		} as unknown as McpHub
-		const acquire = vi.spyOn(McpServerManager, "getInstance").mockReturnValueOnce(readiness)
+		const acquire = vi.spyOn(McpServerManager, "getInstance").mockClear().mockReturnValueOnce(readiness)
 		const release = vi.spyOn(McpServerManager, "unregisterProvider").mockImplementation(async () => {})
 		const retiring = new AlphaProvider(mockContext, mockOutputChannel, "sidebar", new ContextProxy(mockContext))
 		let reachedMcpCleanup!: () => void
@@ -1514,24 +1763,22 @@ describe("AlphaProvider", () => {
 		})
 		const tracker = (retiring as unknown as { _workspaceTracker: { dispose(): void } })._workspaceTracker
 		vi.spyOn(tracker, "dispose").mockImplementation(reachedMcpCleanup)
-		let disposed = false
-		const disposal = retiring.dispose().then(() => {
-			disposed = true
-		})
 		try {
-			await cleanupReached
 			await Promise.resolve()
-			const disposedBeforeReady = disposed
-			releaseHub(hub)
+			expect(acquire).toHaveBeenCalledOnce()
+			const disposal = retiring.dispose()
+			await cleanupReached
+			expect(release).toHaveBeenCalledExactlyOnceWith(retiring, undefined)
 			await disposal
+			releaseHub(hub)
 			await readiness
 			await Promise.resolve()
-			expect(disposedBeforeReady).toBe(false)
 			expect(hub.registerClient).not.toHaveBeenCalled()
 			expect(hub.unregisterClient).not.toHaveBeenCalled()
-			expect(release).toHaveBeenCalledOnce()
 			expect(retiring.getMcpHub()).toBeUndefined()
 		} finally {
+			releaseHub(hub)
+			await retiring.dispose()
 			acquire.mockRestore()
 			release.mockRestore()
 		}
@@ -1574,6 +1821,68 @@ describe("AlphaProvider", () => {
 
 		// Should post state and theme to webview
 		expect(mockPostMessage).toHaveBeenCalled()
+	})
+
+	test("hydrates launch with scoped modes without waiting for a second mirror write", async () => {
+		await (provider as unknown as { taskHistoryStoreReady: Promise<void> }).taskHistoryStoreReady
+		await provider.resolveWebviewView(mockWebviewView)
+		const modes: ModeConfig[] = [
+			{
+				slug: "workspace-plan",
+				name: "Workspace plan",
+				roleDefinition: "Plan work in this workspace",
+				groups: ["read"],
+				source: "project",
+			},
+		]
+		const persist = vi.mocked(mockContext.globalState.update)
+		const originalPersist = persist.getMockImplementation()
+		let mirrorWrites = 0
+		let duplicateWriteStarted!: () => void
+		const duplicateStarted = new Promise<void>((resolve) => (duplicateWriteStarted = resolve))
+		let releaseDuplicateWrite!: () => void
+		const duplicateCanFinish = new Promise<void>((resolve) => (releaseDuplicateWrite = resolve))
+		persist.mockImplementation(async (key, value) => {
+			if (key === "customModes" && ++mirrorWrites > 1) {
+				duplicateWriteStarted()
+				await duplicateCanFinish
+				throw new Error("Unexpected duplicate mode write")
+			}
+			await originalPersist?.(key, value)
+		})
+		const loadModes = vi.mocked(provider.customModesManager.getCustomModes).mockClear()
+		loadModes
+			.mockImplementationOnce(async () => {
+				await mockContext.globalState.update("customModes", modes)
+				return modes
+			})
+			.mockResolvedValue(modes)
+
+		const receive = vi.mocked(mockWebviewView.webview.onDidReceiveMessage).mock.calls[0][0]
+		const workspacePath = "/test/project"
+		const selectedWorkspace = vi.spyOn(workspacePaths, "getWorkspacePath").mockReturnValue(workspacePath)
+		const launching = Promise.resolve(receive({ type: "webviewDidLaunch" }))
+		try {
+			const first = await Promise.race([
+				launching.then(() => "launched"),
+				duplicateStarted.then(() => "duplicate"),
+			])
+			expect(first).toBe("launched")
+			expect(mockPostMessage).toHaveBeenCalledWith({
+				type: "state",
+				state: expect.objectContaining({
+					customModes: modes,
+					currentView: expect.objectContaining({ type: "newTaskDraft" }),
+				}),
+			})
+			expect(provider.viewLaunched).toBe(true)
+			expect(loadModes).toHaveBeenCalledExactlyOnceWith(workspacePath)
+			expect(mirrorWrites).toBe(1)
+		} finally {
+			releaseDuplicateWrite()
+			selectedWorkspace.mockRestore()
+			await launching
+		}
 	})
 
 	test("launches the new-chat sidebar while saved-history recovery is held", async () => {
@@ -1772,6 +2081,23 @@ describe("AlphaProvider", () => {
 				type: "indexingStatusUpdate",
 				values: manager.getCurrentStatus(),
 			})
+
+			const activeProgress = vi.mocked(manager.onProgressUpdate).mock.results[1].value
+			const publishProgress = vi.mocked(manager.onProgressUpdate).mock.calls[1][0]
+			const [workspaceChanged] = vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.calls.at(-1)!
+			mockPostMessage.mockClear()
+			workspaceManager.mockReturnValue(undefined)
+			workspaceChanged({ added: [], removed: [] })
+			expect(mockPostMessage).toHaveBeenCalledExactlyOnceWith({
+				type: "indexingStatusUpdate",
+				codeIndexWorkspaceSelected: true,
+				values: { systemStatus: "Standby", message: expect.any(String), processedItems: 0, totalItems: 0 },
+			})
+			mockPostMessage.mockClear()
+			publishProgress(progressUpdate)
+			expect(mockPostMessage).not.toHaveBeenCalled()
+			await vi.mocked(current.onDidDispose).mock.calls[0][0]()
+			expect(activeProgress.dispose).toHaveBeenCalledOnce()
 		} finally {
 			workspaceManager.mockRestore()
 		}
@@ -1835,21 +2161,27 @@ describe("AlphaProvider", () => {
 	test("does not post initial state when a view is replaced during mode loading", async () => {
 		const previous = replacementView()
 		await provider.resolveWebviewView(previous)
+		let startModes!: () => void
+		const modesStarted = new Promise<void>((resolve) => (startModes = resolve))
 		let finishModes!: () => void
 		vi.spyOn(provider.customModesManager, "getCustomModes").mockImplementationOnce(
-			() => new Promise((resolve) => (finishModes = () => resolve([]))),
+			() =>
+				new Promise((resolve) => {
+					finishModes = () => resolve([])
+					startModes()
+				}),
 		)
-		const initialState = vi.spyOn(provider, "postStateToWebview")
 		const receivePrevious = vi.mocked(previous.webview.onDidReceiveMessage).mock.calls[0][0]
 		const launching = receivePrevious({ type: "webviewDidLaunch" })
 		try {
+			await modesStarted
 			await provider.resolveWebviewView(replacementView())
 		} finally {
 			finishModes()
 			await launching
 		}
 
-		expect(initialState).not.toHaveBeenCalled()
+		expect(mockPostMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "state" }))
 		expect(provider.viewLaunched).toBe(false)
 	})
 
@@ -1911,7 +2243,7 @@ describe("AlphaProvider", () => {
 	})
 
 	test("contains persisted terminal-setting hydration failures during view resolution", async () => {
-		const cachedSetting = vi.spyOn(provider.contextProxy, "getValue").mockImplementationOnce(() => {
+		const cachedSetting = vi.spyOn(provider.contextProxy, "getCommittedGlobalState").mockImplementationOnce(() => {
 			throw new Error("settings unavailable")
 		})
 
@@ -2102,6 +2434,41 @@ describe("AlphaProvider", () => {
 		expect(state).toHaveProperty("writeDelayMs")
 	})
 
+	test("keeps the selected profile name and provider settings from one snapshot", async () => {
+		const first = {
+			currentApiConfigName: "first",
+			apiProvider: "openai",
+			openAiBaseUrl: "https://first.example",
+		} as const
+		const next = {
+			currentApiConfigName: "next",
+			apiProvider: "openai",
+			openAiBaseUrl: "https://next.example",
+		} as const
+		await provider.contextProxy.setValues(first)
+		let finishModes!: (modes: Awaited<ReturnType<typeof provider.customModesManager.getCustomModes>>) => void
+		const pendingModes = new Promise<Awaited<ReturnType<typeof provider.customModesManager.getCustomModes>>>(
+			(resolve) => {
+				finishModes = resolve
+			},
+		)
+		vi.spyOn(provider.customModesManager, "getCustomModes").mockReturnValueOnce(pendingModes)
+
+		const pendingState = provider.getState()
+		try {
+			await provider.contextProxy.setValues(next)
+		} finally {
+			finishModes([])
+		}
+
+		const firstState = await pendingState
+		expect(firstState.currentApiConfigName).toBe(first.currentApiConfigName)
+		expect(firstState.apiConfiguration.openAiBaseUrl).toBe(first.openAiBaseUrl)
+		const nextState = await provider.getState()
+		expect(nextState.currentApiConfigName).toBe(next.currentApiConfigName)
+		expect(nextState.apiConfiguration.openAiBaseUrl).toBe(next.openAiBaseUrl)
+	})
+
 	test.each(["default", "friendly", "pragmatic", "none"])(
 		"does not project the retired setting %s to the runtime or Settings",
 		async (personality) => {
@@ -2181,6 +2548,24 @@ describe("AlphaProvider", () => {
 			expect(state.alwaysAllowTickets).toBe(approvalMode !== "ask")
 		},
 	)
+
+	test.each([false, true])("preserves saved optional grants (%s) under a Full Access default", async (granted) => {
+		await provider.contextProxy.setValues({
+			approvalMode: "bypass",
+			alwaysAllowWriteProtected: granted,
+			alwaysAllowMcp: granted,
+		})
+		const state = await provider.getState()
+		expect(await provider.getStateToPostToWebview()).toMatchObject({
+			alwaysAllowWriteProtected: granted,
+			alwaysAllowMcp: granted,
+		})
+		expect(captureToolReviewPolicy(state)).toMatchObject({ protectedWriteAllowed: true, mcp: { enabled: true } })
+		expect(captureToolReviewPolicy({ ...state, approvalMode: "auto" })).toMatchObject({
+			protectedWriteAllowed: granted,
+			mcp: { enabled: granted },
+		})
+	})
 
 	test("getState uses merged command lists for runtime auto-approval", async () => {
 		await provider.contextProxy.setValue("allowedCommands", ["git", "npm"])
@@ -2551,6 +2936,57 @@ describe("AlphaProvider", () => {
 				initialSettings,
 			)
 			expect(provider.contextProxy.getValue("currentApiConfigName")).toBe(created.name)
+		})
+
+		test("keeps the activated save selected when deleting an unrelated profile", async () => {
+			vi.spyOn(provider, "postStateToWebview").mockResolvedValue(undefined)
+			await provider.upsertProviderProfile("previous", initialSettings, false)
+			await provider.activateProviderProfile({ name: "previous" })
+			const selected = await provider.upsertProviderProfile(
+				{ name: "selected", createOnly: true },
+				{ ...initialSettings, openAiModelId: "selected-model" },
+			)
+			const unrelated = await provider.upsertProviderProfile(
+				{ name: "unrelated", createOnly: true },
+				initialSettings,
+				false,
+			)
+			expect(provider.contextProxy.getValue("currentApiConfigName")).toBe(selected.name)
+
+			await provider.deleteProviderProfile(unrelated)
+
+			expect(provider.contextProxy.getValue("currentApiConfigName")).toBe(selected.name)
+			expect(provider.contextProxy.getProviderSettings()).toMatchObject({ openAiModelId: "selected-model" })
+		})
+
+		test("applies only the validated provider settings from an activated save", async () => {
+			vi.spyOn(provider, "postStateToWebview").mockResolvedValue(undefined)
+			await provider.contextProxy.setValue("customInstructions", "existing instructions")
+			const draft = { ...initialSettings, customInstructions: "draft-only instructions" }
+			const task = Object.assign(new Task(defaultTaskOptions), { updateApiConfiguration: vi.fn() })
+			await provider.addTaskToStack(task)
+
+			await provider.upsertProviderProfile({ name: "selected", createOnly: true }, draft)
+
+			expect(provider.contextProxy.getValue("customInstructions")).toBe("existing instructions")
+			expect(task.updateApiConfiguration).toHaveBeenCalledWith(initialSettings)
+		})
+
+		test("preserves a retired profile saved for reference without allowing its activation", async () => {
+			vi.spyOn(provider, "postStateToWebview").mockResolvedValue(undefined)
+			await provider.upsertProviderProfile("active", initialSettings)
+			const configuration = { apiProvider: "ollama" as const, legacyEndpoint: "http://example.test" }
+			const retired = await provider.upsertProviderProfile(
+				{ name: "retired", createOnly: true },
+				configuration,
+				false,
+			)
+
+			await expect(provider.upsertProviderProfile({ id: retired.id }, configuration)).rejects.toMatchObject({
+				code: "invalid",
+			})
+			expect(await provider.providerSettingsManager.getProfile({ id: retired.id })).toMatchObject(configuration)
+			expect(provider.contextProxy.getValue("currentApiConfigName")).toBe("active")
 		})
 
 		test("rejects an initial save after the selected profile name changes", async () => {
@@ -3128,7 +3564,11 @@ describe("AlphaProvider", () => {
 
 		;(provider as any).providerSettingsManager = {
 			listConfig: vi.fn().mockResolvedValue([{ name: "test-config", id: "test-id", apiProvider: "openai" }]),
-			saveConfig: vi.fn().mockResolvedValue("test-id"),
+			saveConfig: vi.fn().mockResolvedValue({
+				id: "test-id",
+				name: "test-config",
+				configuration: { apiProvider: "openai" },
+			}),
 			setModeConfig: vi.fn(),
 		} as any
 
@@ -3590,6 +4030,82 @@ describe("AlphaProvider", () => {
 			expect(getCustomModes).not.toHaveBeenCalled()
 		})
 
+		test.each([false, true])(
+			"keeps the legacy mode profile local to a restore with background=%s",
+			async (background) => {
+				await provider.resolveWebviewView(mockWebviewView)
+				const manager = provider.providerSettingsManager
+				const activeConfiguration = { apiProvider: "openai" as const, openAiModelId: "active-model" }
+				const savedConfiguration = { apiProvider: "openai" as const, openAiModelId: "saved-model" }
+				await manager.saveConfig("current-config", activeConfiguration)
+				await manager.activateProfile({ name: "current-config" })
+				await provider.contextProxy.setProviderSettings(activeConfiguration, {
+					currentApiConfigName: "current-config",
+				})
+				await provider.contextProxy.setValue("mode", "architect")
+				const savedId = await manager.saveConfig("saved-profile", savedConfiguration)
+				await manager.setModeConfig("code", savedId)
+				const readProfile = vi.spyOn(manager, "getProfile")
+				const activeTask = Object.assign(new Task(defaultTaskOptions), {
+					taskId: "active-task",
+					apiConfiguration: activeConfiguration,
+					updateApiConfiguration: vi.fn(),
+				})
+				await provider.addTaskToStack(activeTask)
+
+				const restored = await provider.createTaskWithHistoryItem(
+					{
+						id: "legacy-task",
+						ts: 1,
+						task: "Restore",
+						mode: "code",
+						number: 1,
+						tokensIn: 0,
+						tokensOut: 0,
+						totalCost: 0,
+					},
+					{ preserveExisting: true, background, startTask: false },
+				)
+
+				const restoredOptions = vi.mocked(Task).mock.lastCall?.[0]
+				expect(readProfile).toHaveBeenCalledExactlyOnceWith({ id: savedId })
+				expect(restoredOptions).toMatchObject({
+					apiConfiguration: savedConfiguration,
+					taskApiConfigName: "saved-profile",
+					historyItem: { apiConfigName: "saved-profile" },
+				})
+				expect(activeTask.updateApiConfiguration).not.toHaveBeenCalled()
+				expect(provider.contextProxy.getValue("currentApiConfigName")).toBe("current-config")
+				expect(provider.contextProxy.getProviderSettings()).toMatchObject(activeConfiguration)
+				expect(provider.contextProxy.getValue("mode")).toBe(background ? "architect" : "code")
+				expect(restored.taskId).toBe("legacy-task")
+				if (background) expect(provider.getCurrentTask()).toBe(activeTask)
+			},
+		)
+
+		test("refuses to restore a legacy mode bound to an unsupported profile", async () => {
+			const profile = { name: "unsupported-profile", id: "unsupported-id", availability: "unsupported" } as const
+			const manager = provider.providerSettingsManager
+			vi.spyOn(manager, "getModeConfigId").mockResolvedValue(profile.id)
+			vi.spyOn(manager, "listConfig").mockResolvedValue([profile])
+			vi.mocked(Task).mockClear()
+
+			await expect(
+				provider.createTaskWithHistoryItem({
+					id: "legacy-task",
+					ts: 1,
+					task: "Restore",
+					mode: "code",
+					number: 1,
+					tokensIn: 0,
+					tokensOut: 0,
+					totalCost: 0,
+				}),
+			).rejects.toMatchObject({ code: "unsupported", profile: { id: profile.id, name: profile.name } })
+			expect(Task).not.toHaveBeenCalled()
+			expect(updateGlobalStateSpy).not.toHaveBeenCalledWith("mode", "code")
+		})
+
 		test("settles retained automatic-result claims before constructing a replacement Task", async () => {
 			await provider.resolveWebviewView(mockWebviewView)
 			let finishSettlement!: (count: number) => void
@@ -3640,7 +4156,7 @@ describe("AlphaProvider", () => {
 				listConfig: vi
 					.fn()
 					.mockResolvedValue([{ name: "test-config", id: "config-id", apiProvider: "openai" }]),
-				activateProfile: vi.fn().mockRejectedValue(new Error("Failed to load config")),
+				getProfile: vi.fn().mockRejectedValue(new Error("Failed to load config")),
 			}
 
 			// Spy on log method
@@ -3766,7 +4282,11 @@ describe("AlphaProvider", () => {
 
 			;(provider as any).providerSettingsManager = {
 				setModeConfig: vi.fn(),
-				saveConfig: vi.fn().mockResolvedValue(undefined),
+				saveConfig: vi.fn(async (_target, configuration) => ({
+					id: "test-id",
+					name: "test-config",
+					configuration,
+				})),
 				listConfig: vi.fn().mockResolvedValue([{ name: "test-config", id: "test-id", apiProvider: "openai" }]),
 			} as any
 
@@ -3782,8 +4302,12 @@ describe("AlphaProvider", () => {
 				apiConfiguration: testApiConfig,
 			})
 
-			// Verify config was saved
-			expect(provider.providerSettingsManager.saveConfig).toHaveBeenCalledWith("test-config", testApiConfig)
+			// A name absent when the request arrived cannot overwrite a profile created while it waited.
+			expect(provider.providerSettingsManager.saveConfig).toHaveBeenCalledWith(
+				{ name: "test-config", createOnly: true },
+				testApiConfig,
+				{ activate: true },
+			)
 
 			// Verify state updates
 			expect(mockContext.globalState.update).toHaveBeenCalledWith("listApiConfigMeta", [
@@ -3807,7 +4331,11 @@ describe("AlphaProvider", () => {
 			})
 			;(provider as any).providerSettingsManager = {
 				setModeConfig: vi.fn(),
-				saveConfig: vi.fn().mockResolvedValue(undefined),
+				saveConfig: vi.fn(async (_target, configuration) => ({
+					id: "test-id",
+					name: "test-config",
+					configuration,
+				})),
 				listConfig: vi.fn().mockResolvedValue([{ name: "test-config", id: "test-id", apiProvider: "openai" }]),
 			} as any
 
@@ -4085,6 +4613,21 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 	let mockPostMessage: any
 	let defaultTaskOptions: TaskOptions
 
+	function stubEditedTaskRestore(original: Task) {
+		// The focused cases can run without the earlier suite's Task fixture.
+		if (!original.messageManager) {
+			Object.defineProperty(original, "messageManager", { value: new MessageManager(original) })
+		}
+		const resumeWithEditedMessage = vi.fn(async () => undefined)
+		const restored = Object.assign(new Task(defaultTaskOptions), { resumeWithEditedMessage })
+		vi.spyOn(provider, "createTaskWithHistoryItem").mockImplementationOnce(async (_, options) => {
+			expect(options?.isRestoreCurrent?.()).toBe(true)
+			provider["taskSessions"].replaceTask(original, restored, { focus: !options?.background })
+			return restored
+		})
+		return resumeWithEditedMessage
+	}
+
 	beforeEach(() => {
 		vi.clearAllMocks()
 
@@ -4190,10 +4733,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 			mockAlphaTask.apiConversationHistory = [{ ts: 1000 }, { ts: 2000 }, { ts: 3000 }] as any[]
 			mockAlphaTask.overwriteAlphaMessages = vi.fn()
 			mockAlphaTask.overwriteApiConversationHistory = vi.fn()
-			const resumeWithEditedMessage = vi.fn()
-			vi.spyOn(provider, "createTaskWithHistoryItem").mockResolvedValue({
-				resumeWithEditedMessage,
-			} as unknown as Task)
+			const resumeWithEditedMessage = stubEditedTaskRestore(mockAlphaTask)
 
 			await provider.addTaskToStack(mockAlphaTask)
 			;(provider as any).getTaskWithId = vi.fn().mockResolvedValue({
@@ -4220,6 +4760,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 			// Simulate confirmation
 			await messageHandler({
 				type: "editMessageConfirm",
+				taskId: mockAlphaTask.taskId,
 				messageTs: 3000,
 				text: "Edited message with preserved images",
 			})
@@ -4250,10 +4791,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 			mockAlphaTask.apiConversationHistory = [{ ts: 1000 }, { ts: 2000 }, { ts: 3000 }] as any[]
 			mockAlphaTask.overwriteAlphaMessages = vi.fn()
 			mockAlphaTask.overwriteApiConversationHistory = vi.fn()
-			const resumeWithEditedMessage = vi.fn()
-			vi.spyOn(provider, "createTaskWithHistoryItem").mockResolvedValue({
-				resumeWithEditedMessage,
-			} as unknown as Task)
+			const resumeWithEditedMessage = stubEditedTaskRestore(mockAlphaTask)
 
 			await provider.addTaskToStack(mockAlphaTask)
 			;(provider as any).getTaskWithId = vi.fn().mockResolvedValue({
@@ -4280,6 +4818,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 			// Simulate user confirming the edit
 			await messageHandler({
 				type: "editMessageConfirm",
+				taskId: mockAlphaTask.taskId,
 				messageTs: 3000,
 				text: "Edited message with file attachment",
 			})
@@ -4787,10 +5326,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 				mockAlphaTask.apiConversationHistory = [{ ts: 1000 }, { ts: 2000 }] as any[]
 				mockAlphaTask.overwriteAlphaMessages = vi.fn()
 				mockAlphaTask.overwriteApiConversationHistory = vi.fn()
-				const resumeWithEditedMessage = vi.fn()
-				vi.spyOn(provider, "createTaskWithHistoryItem").mockResolvedValue({
-					resumeWithEditedMessage,
-				} as unknown as Task)
+				const resumeWithEditedMessage = stubEditedTaskRestore(mockAlphaTask)
 
 				await provider.addTaskToStack(mockAlphaTask)
 				;(provider as any).getTaskWithId = vi.fn().mockResolvedValue({
@@ -4817,7 +5353,12 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 				})
 
 				// Simulate user confirming the edit
-				await messageHandler({ type: "editMessageConfirm", messageTs: 2000, text: largeEditedContent })
+				await messageHandler({
+					type: "editMessageConfirm",
+					taskId: mockAlphaTask.taskId,
+					messageTs: 2000,
+					text: largeEditedContent,
+				})
 
 				expect(mockAlphaTask.overwriteAlphaMessages).toHaveBeenCalled()
 				expect(resumeWithEditedMessage).toHaveBeenCalledWith(largeEditedContent, [])
@@ -5003,10 +5544,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 				] as any[]
 				mockAlphaTask.overwriteAlphaMessages = vi.fn()
 				mockAlphaTask.overwriteApiConversationHistory = vi.fn()
-				const resumeWithEditedMessage = vi.fn()
-				vi.spyOn(provider, "createTaskWithHistoryItem").mockResolvedValue({
-					resumeWithEditedMessage,
-				} as unknown as Task)
+				const resumeWithEditedMessage = stubEditedTaskRestore(mockAlphaTask)
 
 				await provider.addTaskToStack(mockAlphaTask)
 				;(provider as any).getTaskWithId = vi.fn().mockResolvedValue({
@@ -5034,6 +5572,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 				// Simulate user confirming the edit
 				await messageHandler({
 					type: "editMessageConfirm",
+					taskId: mockAlphaTask.taskId,
 					messageTs: futureTimestamp + 1000,
 					text: "Edited future message",
 				})
@@ -5236,14 +5775,17 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 	})
 
 	describe("getTaskWithId", () => {
-		it("returns empty apiConversationHistory when file is missing", async () => {
-			const historyItem = { id: "missing-api-file-task", task: "test task", ts: Date.now() }
-			vi.mocked(mockContext.globalState.get).mockImplementation((key: string) => {
-				if (key === "taskHistory") {
-					return [historyItem]
-				}
-				return undefined
+		const savedHistory = (id: string) => {
+			const historyItem = { id, number: 1, ts: 1, task: "test task", tokensIn: 0, tokensOut: 0, totalCost: 0 }
+			vi.spyOn(provider.taskHistoryStore, "readExistingTask").mockResolvedValue({
+				historyItem,
+				taskDirPath: "test-task-storage",
 			})
+			return historyItem
+		}
+
+		it("returns empty apiConversationHistory when file is missing", async () => {
+			const historyItem = savedHistory("missing-api-file-task")
 
 			const deleteTaskSpy = vi.spyOn(provider, "deleteTaskFromState")
 
@@ -5255,13 +5797,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 		})
 
 		it("returns empty apiConversationHistory when file contains invalid JSON", async () => {
-			const historyItem = { id: "corrupt-api-task", task: "test task", ts: Date.now() }
-			vi.mocked(mockContext.globalState.get).mockImplementation((key: string) => {
-				if (key === "taskHistory") {
-					return [historyItem]
-				}
-				return undefined
-			})
+			const historyItem = savedHistory("corrupt-api-task")
 
 			// Make fileExistsAtPath return true so the read path is exercised
 			const fsUtils = await import("../../../utils/fs")
@@ -5284,13 +5820,7 @@ describe("AlphaProvider - Comprehensive Edit/Delete Edge Cases", () => {
 		})
 
 		it("skips reading provider history when reopen only needs the history item", async () => {
-			const historyItem = { id: "reopen-skip-api", task: "test task", ts: Date.now() }
-			vi.mocked(mockContext.globalState.get).mockImplementation((key: string) => {
-				if (key === "taskHistory") {
-					return [historyItem]
-				}
-				return undefined
-			})
+			const historyItem = savedHistory("reopen-skip-api")
 
 			const fsUtils = await import("../../../utils/fs")
 			const fileExists = vi.spyOn(fsUtils, "fileExistsAtPath")

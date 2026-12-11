@@ -19,6 +19,9 @@ import { worktreeService, worktreeIncludeService, type CopyProgressCallback } fr
 
 import type { AlphaProvider } from "../AlphaProvider"
 import { getGlobalConfigDirectory } from "../../../services/config-paths/index.js"
+import { isCurrentWorktreeAutoOpenMarker, worktreeAutoOpenKey } from "./autoOpenMarker"
+
+const pendingWorktreeSwitches = new WeakMap<vscode.Memento, Promise<WorktreeResult>>()
 
 /**
  * Generate a random alphanumeric suffix for branch/folder names.
@@ -185,11 +188,31 @@ export async function handleSwitchWorktree(
 	worktreePath: string,
 	newWindow: boolean,
 ): Promise<WorktreeResult> {
+	const { globalState } = provider.context
+	const previousSwitch = pendingWorktreeSwitches.get(globalState)
+	const start = () => switchWorktree(globalState, worktreePath, newWindow)
+	// The saved path is shared within this host, including requests for the same folder.
+	const switching = Promise.resolve(previousSwitch).then(start, start)
+	pendingWorktreeSwitches.set(globalState, switching)
+	try {
+		return await switching
+	} finally {
+		if (pendingWorktreeSwitches.get(globalState) === switching) pendingWorktreeSwitches.delete(globalState)
+	}
+}
+
+async function switchWorktree(
+	globalState: vscode.Memento,
+	worktreePath: string,
+	newWindow: boolean,
+): Promise<WorktreeResult> {
+	const previousMarker = globalState.get<unknown>(worktreeAutoOpenKey)
+	const marker = { path: worktreePath, requestId: crypto.randomUUID() }
 	try {
 		const worktreeUri = vscode.Uri.file(worktreePath)
 
-		// Persist the auto-open path before opening a folder can reload the current window.
-		await provider.contextProxy.setValue("worktreeAutoOpenPath", worktreePath)
+		// Persist the request before opening a folder can reload the current window.
+		await globalState.update(worktreeAutoOpenKey, marker)
 		await vscode.commands.executeCommand("vscode.openFolder", worktreeUri, { forceNewWindow: newWindow })
 
 		return {
@@ -198,6 +221,17 @@ export async function handleSwitchWorktree(
 		}
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error)
+		if (isCurrentWorktreeAutoOpenMarker(globalState, marker)) {
+			try {
+				await globalState.update(worktreeAutoOpenKey, previousMarker)
+			} catch (restoreError) {
+				const restoreMessage = restoreError instanceof Error ? restoreError.message : String(restoreError)
+				return {
+					success: false,
+					message: `Failed to switch worktree: ${errorMessage}. Failed to restore the pending sidebar path: ${restoreMessage}`,
+				}
+			}
+		}
 		return {
 			success: false,
 			message: `Failed to switch worktree: ${errorMessage}`,

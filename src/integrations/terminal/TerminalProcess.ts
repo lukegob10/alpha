@@ -35,6 +35,7 @@ export class TerminalProcess extends BaseTerminalProcess {
 	private pendingShellEvents?: (() => void)[]
 	private shellExecutionStarted = false
 	private shellExecutionReported = false
+	private exitObserverFailure?: Error
 	private terminationPromise?: Promise<void>
 	private completion?: Promise<void>
 
@@ -65,6 +66,10 @@ export class TerminalProcess extends BaseTerminalProcess {
 	private finishCompletion(output: string, beforeCompletion?: () => void): Promise<void> {
 		this.completion ??= Promise.resolve().then(async () => {
 			beforeCompletion?.()
+			if (this.exitObserverFailure) {
+				this.emit("error", this.exitObserverFailure)
+				return
+			}
 			const failure = await this.emitCompletedAndWait(output)
 			if (failure) throw failure
 			this.continue()
@@ -112,7 +117,13 @@ export class TerminalProcess extends BaseTerminalProcess {
 	public observeShellExecutionEnd(execution: vscode.TerminalShellExecution, exitCode: number | undefined): void {
 		this.handleShellExecutionEvent(execution, () => {
 			this.shellExecution = undefined
-			this.terminal.shellExecutionComplete(TerminalProcess.interpretExitCode(exitCode))
+			try {
+				this.terminal.shellExecutionComplete(TerminalProcess.interpretExitCode(exitCode))
+			} catch (error) {
+				// A late shell exit has no pending reader to report an observer failure.
+				if (this.isSettled) throw error
+				this.exitObserverFailure = error instanceof Error ? error : new Error(String(error))
+			}
 		})
 	}
 
@@ -139,7 +150,9 @@ export class TerminalProcess extends BaseTerminalProcess {
 			t(
 				this.shellExecutionReported
 					? "common:errors.command_terminal_closed_output"
-					: "common:errors.command_terminal_closed",
+					: this.commandSubmitted
+						? "common:errors.command_terminal_closed"
+						: "common:errors.command_terminal_closed_before_submission",
 			),
 		)
 		this.terminalClosedController.abort(error)
@@ -249,7 +262,8 @@ export class TerminalProcess extends BaseTerminalProcess {
 		let onShellExecutionComplete: ((details: ExitCodeDetails) => void) | undefined
 		const shellExecutionComplete = new Promise<ExitCodeDetails>((resolve) => {
 			onShellExecutionComplete = resolve
-			this.once("shell_execution_complete", onShellExecutionComplete)
+			// Public observers can throw synchronously. Record physical exit before dispatching them.
+			this.prependOnceListener("shell_execution_complete", onShellExecutionComplete)
 		})
 		this.disposeRunResources = () => {
 			clearTimeout(streamTimeoutId)
@@ -501,11 +515,6 @@ export class TerminalProcess extends BaseTerminalProcess {
 		return this.finishCompletion("", () => {
 			this.emit("shell_execution_complete", { exitCode: 130, signalName: "SIGINT" })
 		})
-	}
-
-	public override hasUnretrievedOutput(): boolean {
-		// If the process is still active or has unretrieved content, return true
-		return this.lastRetrievedIndex < this.fullOutput.length
 	}
 
 	protected override getUnretrievedOutputRange(

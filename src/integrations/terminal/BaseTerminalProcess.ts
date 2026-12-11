@@ -24,6 +24,20 @@ type OutputReceiptReservation = {
 
 type OutputOmission = { start: number; end: number; bytes: number }
 
+type CompactedUnreadOutput = {
+	head: string
+	headBytes: number
+	marker: string
+	tail: TerminalOutputBuffer
+	pending: string
+	initialOmittedBytes: number
+}
+
+// Reserve space for an omission count through Number.MAX_SAFE_INTEGER.
+const UNREAD_OUTPUT_RETAINED_BYTES = MAX_TERMINAL_OUTPUT_BUFFER_BYTES - 96
+const UNREAD_OUTPUT_HEAD_BYTES = Math.floor(UNREAD_OUTPUT_RETAINED_BYTES / 2)
+const unpairedSurrogate = /[\uD800-\uDFFF]/u
+
 const EMPTY_TERMINAL_OUTPUT_RECEIPT: TerminalOutputReceipt = Object.freeze({
 	output: "",
 	hasMoreOutput: false,
@@ -45,10 +59,15 @@ export abstract class BaseTerminalProcess
 
 	protected isListening: boolean = true
 	protected lastEmitTime_ms: number = 0
-	protected fullOutput: string = ""
+	private unreadOutputText: string | undefined = ""
+	private unreadOutputBytes = 0
+	private unreadOutputEndsWithHighSurrogate = false
+	private compactedUnreadOutput?: CompactedUnreadOutput
 	protected lastRetrievedIndex: number = 0
 	private outputBufferGeneration = 0
 	private activeOutputReceipt?: OutputReceiptReservation
+	// Cleaning a split terminal escape can emit a bounded prefix from the previous raw receipt.
+	private pendingRenderedOutput = ""
 	protected outputOmissions: OutputOmission[] = []
 	private readonly outputTranscript = new TerminalOutputBuffer()
 	private outputWriter?: (chunk: string, signal: AbortSignal) => void | Promise<void>
@@ -70,6 +89,20 @@ export abstract class BaseTerminalProcess
 		void this.outputFinalizationCompletion.catch(() => undefined)
 		this.once("completed", () => (this.isSettled = true))
 		this.once("error", () => (this.isSettled = true))
+	}
+
+	protected get fullOutput(): string {
+		const compacted = this.compactedUnreadOutput
+		return (this.unreadOutputText ??= compacted
+			? compacted.head + compacted.marker + compacted.tail.getTailOutput() + compacted.pending
+			: "")
+	}
+
+	protected set fullOutput(output: string) {
+		this.compactedUnreadOutput = undefined
+		this.unreadOutputText = output
+		this.unreadOutputBytes = Buffer.byteLength(output, "utf8")
+		this.unreadOutputEndsWithHighSurrogate = endsWithHighSurrogate(output)
 	}
 
 	public setOutputWriter(writer: (chunk: string, signal: AbortSignal) => void | Promise<void>): void {
@@ -124,9 +157,8 @@ export abstract class BaseTerminalProcess
 			if (transcriptChunk) this.appendOutputTranscript(transcriptChunk)
 			return
 		}
-		this.fullOutput += chunk
+		this.appendUnreadOutput(chunk)
 		this.appendOutputTranscript(transcriptChunk)
-		this.boundUnreadOutput()
 		this.emit("output_available")
 		if (!this.outputWriter) return
 		this.outputWritePending = true
@@ -156,10 +188,10 @@ export abstract class BaseTerminalProcess
 	}
 
 	/** Keep each bounded receipt at a Unicode scalar boundary. */
-	protected safeOutputRangeEnd(endIndex: number): number {
-		if (endIndex <= 0 || endIndex >= this.fullOutput.length) return endIndex
-		const previous = this.fullOutput.charCodeAt(endIndex - 1)
-		const next = this.fullOutput.charCodeAt(endIndex)
+	protected safeOutputRangeEnd(endIndex: number, output = this.fullOutput): number {
+		if (endIndex <= 0 || endIndex >= output.length) return endIndex
+		const previous = output.charCodeAt(endIndex - 1)
+		const next = output.charCodeAt(endIndex)
 		return previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? endIndex - 1 : endIndex
 	}
 
@@ -208,12 +240,49 @@ export abstract class BaseTerminalProcess
 		return undefined
 	}
 
+	private appendUnreadOutput(chunk: string): void {
+		const initialUnit = chunk.charCodeAt(0)
+		const joinsSurrogatePair =
+			this.unreadOutputEndsWithHighSurrogate && initialUnit >= 0xdc00 && initialUnit <= 0xdfff
+		// Two separately encoded lone surrogates take six bytes, a joined pair takes four.
+		this.unreadOutputBytes += Buffer.byteLength(chunk, "utf8") - (joinsSurrogatePair ? 2 : 0)
+		this.unreadOutputEndsWithHighSurrogate = endsWithHighSurrogate(chunk)
+
+		const compacted = this.compactedUnreadOutput
+		if (
+			compacted &&
+			this.lastRetrievedIndex === 0 &&
+			(this.activeOutputReceipt?.endIndex ?? 0) <= compacted.head.length &&
+			!unpairedSurrogate.test(chunk)
+		) {
+			this.unreadOutputText = undefined
+			compacted.pending += chunk
+			if (this.unreadOutputBytes <= MAX_TERMINAL_OUTPUT_BUFFER_BYTES) return
+
+			compacted.tail.append(compacted.pending)
+			compacted.pending = ""
+			const bytes = compacted.initialOmittedBytes + compacted.tail.omittedTailBytes
+			compacted.marker = terminalOutputOmissionMarker(bytes)
+			this.outputOmissions[this.outputOmissions.length - 1] = {
+				start: compacted.head.length,
+				end: compacted.head.length + compacted.marker.length,
+				bytes,
+			}
+			this.unreadOutputBytes = compacted.headBytes + compacted.marker.length + compacted.tail.retainedTailBytes
+			return
+		}
+
+		this.unreadOutputText = this.fullOutput + chunk
+		this.compactedUnreadOutput = undefined
+		this.boundUnreadOutput()
+	}
+
 	/**
 	 * Keep pending head/tail bytes bounded without changing an in-flight receipt.
 	 * Delivered prefixes can be reclaimed; a reservation pins only its raw range.
 	 */
 	private boundUnreadOutput(): void {
-		if (Buffer.byteLength(this.fullOutput, "utf8") <= MAX_TERMINAL_OUTPUT_BUFFER_BYTES) return
+		if (this.unreadOutputBytes <= MAX_TERMINAL_OUTPUT_BUFFER_BYTES) return
 		const retrieved = this.clampRetrievedIndex()
 		if (retrieved > 0) {
 			this.fullOutput = this.fullOutput.slice(retrieved)
@@ -228,19 +297,16 @@ export abstract class BaseTerminalProcess
 					: [{ ...omission, start: Math.max(0, omission.start - retrieved), end: omission.end - retrieved }],
 			)
 		}
-		if (Buffer.byteLength(this.fullOutput, "utf8") <= MAX_TERMINAL_OUTPUT_BUFFER_BYTES) return
+		if (this.unreadOutputBytes <= MAX_TERMINAL_OUTPUT_BUFFER_BYTES) return
 
-		// Reserve enough room for an omission count through Number.MAX_SAFE_INTEGER.
-		const retainedBudget = MAX_TERMINAL_OUTPUT_BUFFER_BYTES - 96
-		let headEnd = Math.max(
-			this.activeOutputReceipt?.endIndex ?? 0,
-			terminalOutputPrefix(this.fullOutput, Math.floor(retainedBudget / 2)).length,
-		)
+		const headLimit = terminalOutputPrefix(this.fullOutput, UNREAD_OUTPUT_HEAD_BYTES).length
+		let headEnd = Math.max(this.activeOutputReceipt?.endIndex ?? 0, headLimit)
 		for (const omission of this.outputOmissions) {
 			if (headEnd > omission.start && headEnd < omission.end) headEnd = omission.end
 		}
 		const head = copyTerminalOutput(this.fullOutput.slice(0, headEnd))
-		const tailBudget = Math.max(0, retainedBudget - Buffer.byteLength(head, "utf8"))
+		const headBytes = Buffer.byteLength(head, "utf8")
+		const tailBudget = Math.max(0, UNREAD_OUTPUT_RETAINED_BYTES - headBytes)
 		let tailStart = this.fullOutput.length - terminalOutputSuffix(this.fullOutput, tailBudget).length
 		for (const omission of this.outputOmissions) {
 			if (tailStart > omission.start && tailStart < omission.end) tailStart = omission.end
@@ -255,14 +321,38 @@ export abstract class BaseTerminalProcess
 		}
 		const marker = terminalOutputOmissionMarker(omittedBytes)
 		const tailShift = headEnd + marker.length - tailStart
+		const headOmissions = this.outputOmissions.filter((omission) => omission.end <= headEnd)
+		const tailOmissions = this.outputOmissions.filter((omission) => omission.start >= tailStart)
 		this.outputOmissions = [
-			...this.outputOmissions.filter((omission) => omission.end <= headEnd),
+			...headOmissions,
 			{ start: headEnd, end: headEnd + marker.length, bytes: omittedBytes },
-			...this.outputOmissions
-				.filter((omission) => omission.start >= tailStart)
-				.map((omission) => ({ ...omission, start: omission.start + tailShift, end: omission.end + tailShift })),
+			...tailOmissions.map((omission) => ({
+				...omission,
+				start: omission.start + tailShift,
+				end: omission.end + tailShift,
+			})),
 		]
-		this.fullOutput = head + marker + tail
+		this.unreadOutputText = head + marker + tail
+		this.unreadOutputBytes = headBytes + marker.length + Buffer.byteLength(tail, "utf8")
+		this.unreadOutputEndsWithHighSurrogate = endsWithHighSurrogate(tail)
+		// A prefix can extend past the byte limit to preserve an existing marker.
+		// Once that prefix is stable and the tail contains no markers, only the tail rolls.
+		const lastHeadOmission = headOmissions.at(-1)
+		const stableHead =
+			headBytes === UNREAD_OUTPUT_HEAD_BYTES ||
+			(lastHeadOmission?.end === headEnd && lastHeadOmission.start < headLimit)
+		if (stableHead && tailOmissions.length === 0 && !unpairedSurrogate.test(tail)) {
+			const rollingTail = new TerminalOutputBuffer(tailBudget, 0)
+			rollingTail.append(tail)
+			this.compactedUnreadOutput = {
+				head,
+				headBytes,
+				marker,
+				tail: rollingTail,
+				pending: "",
+				initialOmittedBytes: omittedBytes,
+			}
+		}
 	}
 
 	static interpretExitCode(exitCode: number | undefined): ExitCodeDetails {
@@ -380,7 +470,9 @@ export abstract class BaseTerminalProcess
 	 * Checks if this process has unretrieved output.
 	 * @returns true if there is output that hasn't been fully retrieved yet
 	 */
-	abstract hasUnretrievedOutput(): boolean
+	public hasUnretrievedOutput(): boolean {
+		return this.pendingRenderedOutput.length > 0 || this.lastRetrievedIndex < this.fullOutput.length
+	}
 
 	/**
 	 * Returns the next provider-specific raw range and its cleaned output without advancing the cursor.
@@ -407,7 +499,7 @@ export abstract class BaseTerminalProcess
 	 * an empty receipt and can retry after the active receipt is committed or
 	 * released.
 	 */
-	public captureUnretrievedOutput(maxCharacters?: number): TerminalOutputReceipt {
+	public captureUnretrievedOutput(maxCharacters?: number, boundRenderedOutput = false): TerminalOutputReceipt {
 		const limit = this.normalizeReceiptLimit(maxCharacters)
 
 		if (limit === 0 || this.activeOutputReceipt) {
@@ -417,11 +509,13 @@ export abstract class BaseTerminalProcess
 		}
 
 		const startIndex = this.clampRetrievedIndex()
-		const range = this.getUnretrievedOutputRange(limit, true)
+		const range: UnretrievedOutputRange = this.pendingRenderedOutput
+			? { output: this.pendingRenderedOutput, endIndex: startIndex }
+			: this.getUnretrievedOutputRange(limit, true)
 		const maxEndIndex = this.safeOutputRangeEnd(Math.min(this.fullOutput.length, startIndex + limit))
 		const endIndex = Math.min(maxEndIndex, Math.max(startIndex, range.endIndex))
 
-		if (endIndex <= startIndex) {
+		if (endIndex <= startIndex && !this.pendingRenderedOutput) {
 			return this.hasUnretrievedOutput()
 				? { ...EMPTY_TERMINAL_OUTPUT_RECEIPT, hasMoreOutput: true }
 				: EMPTY_TERMINAL_OUTPUT_RECEIPT
@@ -433,6 +527,11 @@ export abstract class BaseTerminalProcess
 			endIndex,
 		}
 		this.activeOutputReceipt = reservation
+		const renderedEnd = boundRenderedOutput
+			? this.safeOutputRangeEnd(Math.min(range.output.length, limit), range.output)
+			: range.output.length
+		const remainingOutput =
+			renderedEnd < range.output.length ? copyTerminalOutput(range.output.slice(renderedEnd)) : ""
 
 		let state: "active" | "committed" | "released" = "active"
 		const finish = (commit: boolean): void => {
@@ -451,6 +550,7 @@ export abstract class BaseTerminalProcess
 				if (this.fullOutput.length < reservation.endIndex) return
 
 				this.lastRetrievedIndex = reservation.endIndex
+				this.pendingRenderedOutput = remainingOutput
 				range.onCommit?.()
 			} finally {
 				this.emit("output_receipt_released")
@@ -458,8 +558,8 @@ export abstract class BaseTerminalProcess
 		}
 
 		return Object.freeze({
-			output: copyTerminalOutput(range.output),
-			hasMoreOutput: endIndex < this.fullOutput.length,
+			output: copyTerminalOutput(range.output.slice(0, renderedEnd)),
+			hasMoreOutput: Boolean(remainingOutput) || endIndex < this.fullOutput.length,
 			commit: () => finish(true),
 			release: () => finish(false),
 		})
@@ -473,10 +573,12 @@ export abstract class BaseTerminalProcess
 		const startIndex = this.clampRetrievedIndex()
 		const range = this.getUnretrievedOutputRange(Number.POSITIVE_INFINITY, false)
 
-		if (range.endIndex <= startIndex) {
+		if (range.endIndex <= startIndex && !this.pendingRenderedOutput) {
 			return range.output
 		}
 
+		const output = this.pendingRenderedOutput + range.output
+		this.pendingRenderedOutput = ""
 		this.lastRetrievedIndex = Math.min(this.fullOutput.length, range.endIndex)
 		range.onCommit?.()
 
@@ -487,7 +589,7 @@ export abstract class BaseTerminalProcess
 			this.emit("output_receipt_released")
 		}
 
-		return range.output
+		return output
 	}
 
 	/**
@@ -502,6 +604,7 @@ export abstract class BaseTerminalProcess
 	 */
 	public trimRetrievedOutput(): void {
 		if (
+			!this.pendingRenderedOutput &&
 			this.lastRetrievedIndex >= this.fullOutput.length &&
 			(this.fullOutput.length > 0 || this.activeOutputReceipt !== undefined)
 		) {
@@ -518,6 +621,7 @@ export abstract class BaseTerminalProcess
 		this.lastRetrievedIndex = 0
 		this.outputBufferGeneration += 1
 		this.activeOutputReceipt = undefined
+		this.pendingRenderedOutput = ""
 		this.outputOmissions = []
 		if (resetTranscript) this.outputTranscript.clear()
 		this.onOutputBufferReset()
@@ -537,4 +641,9 @@ export abstract class BaseTerminalProcess
 	private clampRetrievedIndex(): number {
 		return Math.min(Math.max(0, this.lastRetrievedIndex), this.fullOutput.length)
 	}
+}
+
+function endsWithHighSurrogate(output: string): boolean {
+	const unit = output.charCodeAt(output.length - 1)
+	return unit >= 0xd800 && unit <= 0xdbff
 }

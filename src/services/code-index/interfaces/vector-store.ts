@@ -10,6 +10,8 @@ export type PointStruct = {
 }
 
 export interface IVectorStore {
+	/** Fingerprint of the physical target and its index format, excluding credentials. */
+	getCacheIdentity(): Promise<string>
 	/** Reads one file's current chunks, including vectors, for exact-input embedding reuse. */
 	getPointsByFilePath(filePath: string): Promise<PointStruct[]>
 	/** Replaces one file after embeddings are ready. Failed writes must not eagerly erase old chunks. */
@@ -109,5 +111,6 @@ export interface Payload {
 	codeChunk: string
 	startLine: number
 	endLine: number
+	context?: string
 	[key: string]: any
 }

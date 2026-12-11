@@ -7,7 +7,7 @@ import {
 import { getAdjacentReasoningPreference, resolveTaskReasoning } from "../agent/TaskReasoning"
 import { ChatGptAuthService } from "../../services/chatgpt/ChatGptAuthService"
 import { TaskHistoryNavigator } from "./TaskHistoryNavigator"
-import { isExplicitIndependentTaskRequest, isExplicitThreadForkRequest } from "../agent/independentTaskAuthorization"
+import { getChatHandoffIntent, isExplicitThreadForkRequest } from "../agent/independentTaskAuthorization"
 import { extractUserRequestText } from "../agent/requestWorkClass"
 import { arePathsEqual } from "../../utils/path"
 import { terminateProcessTree } from "../../utils/processTree"
@@ -22,6 +22,7 @@ import {
 	AGENT_RESULT_NOTIFICATION_STATUSES,
 	getPersistedAgentNotificationIds,
 	isAgentResultNotification,
+	recoverLegacyWaitAgentNotifications,
 } from "../task-persistence/agentNotifications"
 import { isWorkerWritePathAllowed, redactTaskPrivatePaths } from "../tools/taskPathPresentation"
 import { isDeepStrictEqual } from "util"
@@ -66,6 +67,7 @@ import {
 	type TokenUsage,
 	type ToolUsage,
 	type ExtensionMessage,
+	type NativeChatInputTarget,
 	type ChatGptAuthStatus,
 	type ExtensionState,
 	type CommandRuleSettings,
@@ -97,7 +99,10 @@ import {
 	type AgentLifecycleDegradedSignal,
 	agentLifecycleEventSchema,
 	agentLifecyclePhaseSchema,
+	apiDraftSendResponseSchema,
 	webviewErrorMessageSchema,
+	worktreeDraftDecisionSchema,
+	openAiModelDiscoveryRequestIdSchema,
 	type ManagedAgentTreeProjection,
 	type ManagedAgentTreeNodeProjection,
 	type SubagentUsage,
@@ -116,6 +121,8 @@ import {
 	getProviderDefaultModelId,
 	getCuratedModelInfo,
 	isCuratedProvider,
+	alphaCodeSettingsSchema,
+	codebaseIndexProviderSchema,
 	PROVIDER_SETTINGS_KEYS,
 	vertexModels,
 	vertexDefaultModelId,
@@ -150,6 +157,7 @@ import { Package } from "../../shared/package"
 import { findLast } from "../../shared/array"
 import { GlobalFileNames } from "../../shared/globalFileNames"
 import { Mode, defaultModeSlug, getAllModes, planModeSlug } from "../../shared/modes"
+import { parsePlanModeCommand } from "../../shared/plan-mode"
 import { experimentDefault } from "../../shared/experiments"
 import { formatLanguage } from "../../shared/language"
 import { WebviewMessage } from "../../shared/WebviewMessage"
@@ -167,14 +175,13 @@ import { McpHub } from "../../services/mcp/McpHub"
 import { McpServerManager } from "../../services/mcp/McpServerManager"
 import { ShadowCheckpointService } from "../../services/checkpoints/ShadowCheckpointService"
 import { CodeIndexManager } from "../../services/code-index/manager"
-import type { IndexProgressUpdate } from "../../services/code-index/interfaces/manager"
 import { SkillsManager } from "../../services/skills/SkillsManager"
 import type { ProjectInstructionDiscoveryOptions } from "../../services/config-paths"
 import { captureProjectInstructionDiscoveryOptions } from "../../services/config-paths/project-instruction-settings"
 import type { ScheduledTaskService } from "../../services/scheduled-tasks"
 
 import { fileExistsAtPath } from "../../utils/fs"
-import { getWorkspacePath } from "../../utils/path"
+import { getNativeWorkspaceFolder, getWorkspacePath } from "../../utils/path"
 import { getToolCallId, getToolResultId, sanitizeToolUseId } from "../../utils/tool-id"
 
 import { setPanel } from "../../activate/registerCommands"
@@ -182,6 +189,7 @@ import { setPanel } from "../../activate/registerCommands"
 import { t } from "../../i18n"
 
 import { assertSupportedApiProvider } from "../../shared/api"
+import { checkExistKey } from "../../shared/checkExistApiConfig"
 import { buildApiHandler, type ApiHandler } from "../../api"
 import { getApiProtocol, historyItemSchema } from "@alpha-code/types"
 
@@ -202,6 +210,7 @@ import { CustomModesManager } from "../config/CustomModesManager"
 import { Task, getSubagentAllowedToolNames } from "../task/Task"
 import { WorkspaceMutationCancelledError, WorkspaceMutationGate } from "../task/WorkspaceMutationGate"
 import { AsyncSubagentRunManager } from "../agent/AsyncSubagentRunManager"
+import { PendingAsyncHookContextError } from "../agent/AsyncLifecycleHooks"
 import {
 	AgentControlStore,
 	type AgentControlTransactionOptions,
@@ -218,8 +227,10 @@ import { reconcileSubagentGroupAfterReload } from "../agent/SubagentGroupRecover
 import { AgentLifecycleJournal, readAgentLifecycleEvents, type AgentLifecycleEventInput } from "../agent/lifecycle"
 import {
 	getStorageBasePath,
+	getStorageBasePathReadOnly,
 	resolveExistingTaskDirectoryInStorage,
 	resolveExistingTaskDirectoryPathReadOnly,
+	resolveTaskDirectoryPath,
 } from "../../utils/storage"
 import {
 	formatParentVerificationContext,
@@ -230,6 +241,7 @@ import {
 import {
 	BoundedDelegationManager,
 	InternalTaskCancellationError,
+	HostShutdownInterruption,
 	InternalTaskNeverLaunchedError,
 	type InternalTaskResult,
 } from "../agent/BoundedDelegationManager"
@@ -270,8 +282,11 @@ import {
 } from "../agent/SubagentDelegation"
 
 import { webviewMessageHandler } from "./webviewMessageHandler"
+import { applyConfigurationRuntimeSettings, applyStoredTerminalSettings } from "./settingsSaveHandler"
+import { captureCheckpointRestoreTarget, type CheckpointRestoreTarget } from "./checkpointRestoreHandler"
 import type { AlphaMessage, LiveTaskMetadata, TodoItem } from "@alpha-code/types"
 import {
+	type ApiMessage,
 	compactTaskHistoryForGlobalState,
 	readApiMessages,
 	saveApiMessages,
@@ -288,7 +303,7 @@ import {
 import type { ApiMessagesWritePrecondition } from "../task-persistence/apiMessages"
 import { resolveWorkerArtifactRecoveryTarget } from "../task-persistence/workerArtifactRecovery"
 import { buildThreadReadResult, ChatForkEmptyError, forkTaskHistory } from "../task-persistence/ThreadHistory"
-import { readThreadApiMessages } from "./ThreadTaskStorage"
+import { readThreadApiMessages, readThreadApiMessagesFromDirectory } from "./ThreadTaskStorage"
 import { invalidateOpaqueProviderStateReplay } from "../task-persistence/providerStateScope"
 import {
 	assertIndependentTaskModelSelectionRequest,
@@ -320,6 +335,7 @@ import {
 } from "./AgentLifecycleProjection"
 import { awaitTaskCancellationBoundary, hasTaskCancellationBoundary } from "./TaskCancellationBoundary"
 import {
+	cancelOpenAiModelDiscovery,
 	cancelWebviewSearches,
 	enqueueCommitSearch,
 	enqueueFileSearch,
@@ -339,6 +355,8 @@ import { digestValue } from "../agent/StepContext"
 export type AlphaProviderEvents = {
 	alphaCreated: [alphaTask: Task]
 }
+
+export type ProviderProfileActionTarget = { task: Task | undefined; mode: Mode }
 
 interface LegacyHandoffInputBuffer {
 	phase: "preparing" | "committing" | "recovering"
@@ -453,8 +471,8 @@ type TaskMessagePost = {
 	type: "messageCreated" | "messageUpdated"
 	taskId: string
 	alphaMessage: AlphaMessage
-	previousTranscriptRevision?: number
 	alphaMessagesSeq: number
+	previousTranscriptRevision?: number
 	liveTask?: LiveTaskMetadata
 }
 
@@ -465,7 +483,23 @@ type AssistantPreviewDelivery = {
 	pendingMetadata?: TaskMetadataPost | "resync"
 }
 
+type PendingApiDraftSend = {
+	requestId: string
+	taskId?: string
+	text: string
+	images?: string[]
+	workspacePath: string
+	webview: vscode.Webview
+	draft: CurrentTaskView
+	navigationGeneration: number
+	admitting: boolean
+	timer: ReturnType<typeof setTimeout>
+	finish: (error?: Error) => void
+}
+
 type ManagedCreateTaskOptions = CreateTaskOptions & {
+	initialHandoffDelegation?: boolean
+	isAdmissionCurrent?: () => boolean
 	goalAccountingBinding?: Promise<GoalAccountingBinding | undefined>
 	subagentInitialContext?: string
 	subagentFrozenInstructions?: string
@@ -596,7 +630,7 @@ export class AlphaProvider
 	private readonly subagentResidencyEvictions = new Map<string, Promise<void>>()
 	/** Tasks whose legacy transcript remains authoritative after a canonical failure. */
 	private readonly agentLifecycleDegradedSignals = new Map<string, AgentLifecycleDegradedSignal>()
-	private currentView: CurrentTaskView = { type: "newTaskDraft" }
+	private currentView: CurrentTaskView = { type: "newTaskDraft", draftId: crypto.randomUUID() }
 	private detachedSidebarSelection?: string
 	private sidebarSelectionInitialized = false
 	private pendingSidebarSelection?: CurrentTaskView
@@ -645,8 +679,12 @@ export class AlphaProvider
 	private parentVerificationProjectionRuns?: WeakMap<Task, { dirty: boolean; historyIds: Set<string> }>
 	private readonly pendingManagedTaskCompletions = new Map<string, { tokenUsage: TokenUsage; toolUsage: ToolUsage }>()
 	private readonly legacyHandoffInputBuffers = new Map<string, LegacyHandoffInputBuffer>()
-	private codeIndexStatusSubscription?: vscode.Disposable
-	private codeIndexManager?: CodeIndexManager
+	private codeIndexStatus?: {
+		view: vscode.WebviewView | vscode.WebviewPanel
+		workspacePath?: string
+		manager?: CodeIndexManager
+		subscription?: vscode.Disposable
+	}
 	private _workspaceTracker?: WorkspaceTracker // workSpaceTracker read-only for access outside this class
 	protected mcpHub?: McpHub // Change from private to protected
 	private readonly mcpHubInitialization: Promise<void>
@@ -661,6 +699,7 @@ export class AlphaProvider
 	private currentWorkspacePath: string | undefined
 	private _disposed = false
 	private disposal?: Promise<void>
+	private pendingProviderResourceDisposals?: Array<() => void | Promise<void>>
 	private memoryStore?: MemoryStore
 	private memoryCoordinator?: MemoryCoordinator
 	private memorySettingsSnapshot?: MemorySettings
@@ -672,6 +711,7 @@ export class AlphaProvider
 	private readonly taskHistoryMetadataReady: Promise<void>
 	private readonly taskHistoryStoreReady: Promise<void>
 	private taskHistoryStoreInitialized = false
+	private legacyTaskHistoryMigrationComplete = false
 	private globalStateWriteThroughTimer: ReturnType<typeof setTimeout> | null = null
 	private globalStateWriteThroughQueue: Promise<void> = Promise.resolve()
 	private webviewMessageQueue: Promise<void> = Promise.resolve()
@@ -688,11 +728,11 @@ export class AlphaProvider
 	private taskStateSeq = 0
 	/** Latest task open wins. Older navigations must not focus or publish over it. */
 	private taskNavigationGeneration = 0
-	private pendingHistoryOpen?: { id: string; generation: number }
+	private pendingApiDraftSend?: PendingApiDraftSend
 	private taskHistoryNavigator?: TaskHistoryNavigator
-	private transcriptDeliveryEpoch = {}
-	private openingReadPreview?: { task: WeakRef<Task>; visible: boolean; failed: boolean }
 	private readonly publishedTaskTranscriptRevisions = new Map<string, number>()
+	private openingReadPreview?: { task: WeakRef<Task>; visible: boolean; failed: boolean }
+	private transcriptDeliveryEpoch?: object
 	private get configurationQueue(): Promise<void> {
 		return AlphaProvider.configurationQueues.get(this.context.secrets) ?? Promise.resolve()
 	}
@@ -750,16 +790,21 @@ export class AlphaProvider
 		return this.memoryPeers().find((peer) => peer.memoryCoordinator)
 	}
 
-	/** Settings are persisted before this updates the displayed thread's generation preference. */
-	public refreshMemorySettings(): Promise<void> {
+	/** Settings persist future-task defaults and apply generation changes to an explicitly captured thread. */
+	public refreshMemorySettings(task?: Task | null): Promise<void> {
 		return this.enqueueMemoryOperation(async () => {
 			if (this._disposed) return
 			const settings = this.getMemorySettings()
 			const previous = this.memorySettingsSnapshot
 			let preferenceFailure: { error: unknown } | undefined
 			try {
-				if (previous && previous.generateMemories !== settings.generateMemories) {
-					await this.getCurrentTask()?.setMemoryGenerationEnabled(settings.generateMemories)
+				if (
+					task &&
+					previous &&
+					previous.generateMemories !== settings.generateMemories &&
+					this.getLiveTask(task.taskId) === task
+				) {
+					await task.setMemoryGenerationEnabled(settings.generateMemories)
 				}
 			} catch (error) {
 				preferenceFailure = { error }
@@ -1145,21 +1190,27 @@ export class AlphaProvider
 		return state
 	}
 	/** Apply a task-scoped approval choice, including its pending prompt, to exactly the addressed task. */
-	public updateTaskApprovalMode(update: TaskApprovalModeUpdate): TaskApprovalModeUpdateResult {
+	public async updateTaskApprovalMode(update: TaskApprovalModeUpdate): Promise<TaskApprovalModeUpdateResult> {
 		const { requestId, taskId, approvalMode } = update
 		const task = this.getLiveTask(taskId)
 		if (!task || !this.canAcceptTaskInput(taskId)) {
 			return { requestId, taskId, status: "targetUnavailable" }
 		}
 
-		// Task owns the override; the optional shape keeps this bridge compile-safe while older live tasks are present.
-		const taskController = task as unknown as Pick<TaskLike, "setTaskApprovalMode">
-		if (typeof taskController.setTaskApprovalMode !== "function") {
+		if (typeof task.setTaskApprovalMode !== "function") {
 			return { requestId, taskId, status: "rejected", error: "notMutable" }
 		}
 
 		try {
-			if (!taskController.setTaskApprovalMode(approvalMode)) {
+			const isCurrent = () => task === this.getLiveTask(taskId) && this.canAcceptTaskInput(taskId)
+			const applied = await task.setTaskApprovalMode(approvalMode, {
+				waitForPersistence: true,
+				isCurrent,
+			})
+			if (!isCurrent()) {
+				return { requestId, taskId, status: "targetUnavailable" }
+			}
+			if (!applied) {
 				return { requestId, taskId, status: "rejected", error: "notMutable" }
 			}
 		} catch (error) {
@@ -1180,8 +1231,13 @@ export class AlphaProvider
 	private webviewLaunched = false
 	private webviewAcceptsTaskMessages = false
 	private webviewLaunchWaiters?: Set<() => void>
+	private worktreeDraftRequest?: {
+		requestId: string
+		apply: (accepted: boolean) => Promise<void>
+		finish: (opened: boolean) => void
+	}
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "december-2026-v3.2.51-subagent-performance"
+	public readonly latestAnnouncementId = "december-2026-v3.2.52-ux-diagrams"
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 
@@ -1198,6 +1254,7 @@ export class AlphaProvider
 			this.disposables.push(
 				vscode.lm.onDidChangeChatModels(() => {
 					this.draftReasoningCache = undefined
+					if (!this.view) return
 					void this.postStateToWebviewWithoutAlphaMessages().catch(() => undefined)
 				}),
 			)
@@ -1256,15 +1313,17 @@ export class AlphaProvider
 			await this.postStateToWebviewWithoutAlphaMessages()
 		})
 
-		// Initialize MCP Hub through the singleton manager
-		this.mcpHubInitialization = McpServerManager.getInstance(this.context, this)
-			.then((hub) => {
+		// Imported settings determine whether MCP transports may start.
+		this.mcpHubInitialization = startupConfigurationReady
+			.then(async () => {
+				if (this._disposed) return
+				const hub = await McpServerManager.getInstance(this.context, this, () => !this._disposed)
 				if (this._disposed) return
 				this.mcpHub = hub
 				this.mcpHub.registerClient()
 			})
 			.catch((error) => {
-				this.log(`Failed to initialize MCP Hub: ${error}`)
+				if (!this._disposed) this.log(`Failed to initialize MCP Hub: ${error}`)
 			})
 
 		// Initialize Skills Manager for skill discovery
@@ -1298,7 +1357,10 @@ export class AlphaProvider
 				}
 				const parentWasWaiting = this.independentTaskWaiters.has(taskId)
 				const completion = this.getIndependentCompletionMessage(instance.alphaMessages)
-				void this.completeTaskLifecycle(taskId, tokenUsage, toolUsage, { rootAlreadyPrepared: true }).then(
+				void this.completeTaskLifecycle(taskId, tokenUsage, toolUsage, {
+					rootAlreadyPrepared: true,
+					isSubtask: Boolean(instance.parentTaskId),
+				}).then(
 					() => {
 						if (instance.orchestrationParentTaskId) {
 							void this.notifyIndependentTaskCompletion(instance, parentWasWaiting, completion).catch(
@@ -1391,37 +1453,33 @@ export class AlphaProvider
 	private async initializeTaskHistoryMetadata(): Promise<void> {
 		await this.taskHistoryStore.initialize()
 
-		// Migration: backfill per-task files from globalState on first run
 		const migrationKey = "taskHistoryMigratedToFiles"
-		const alreadyMigrated = this.context.globalState.get<boolean>(migrationKey)
+		if (this.context.globalState.get<unknown>(migrationKey) === true) {
+			this.legacyTaskHistoryMigrationComplete = true
+			return
+		}
 
-		if (!alreadyMigrated) {
-			const legacyHistory = this.context.globalState.get<HistoryItem[]>("taskHistory") ?? []
-
-			if (legacyHistory.length > 0) {
-				this.log(`[initializeTaskHistoryMetadata] Migrating ${legacyHistory.length} entries from globalState`)
-				await this.taskHistoryStore.migrateFromGlobalState(legacyHistory)
-			}
-
+		const legacyHistory = this.context.globalState.get<unknown>("taskHistory")
+		if (!(await this.taskHistoryStore.migrateFromGlobalState(legacyHistory))) {
+			this.log("[initializeTaskHistoryMetadata] Retained malformed legacy task history for a future migration")
+			return
+		}
+		try {
 			await this.context.globalState.update(migrationKey, true)
-			this.log("[initializeTaskHistoryMetadata] Migration complete")
+			this.legacyTaskHistoryMigrationComplete = true
+		} catch (error) {
+			this.log(`[initializeTaskHistoryMetadata] Could not record legacy migration: ${String(error)}`)
 		}
 	}
 
-	/** Finish compatibility writes and recovery before saved tasks can be opened. */
+	/** Finish authoritative recovery before saved tasks can be opened. */
 	private async initializeTaskHistoryStore(): Promise<void> {
 		try {
 			await this.taskHistoryMetadataReady
 
-			// Per-task files are authoritative. Keep only a bounded, root-only
-			// downgrade mirror in globalState so managed-child payloads cannot grow
-			// every extension-host state write into a near-megabyte operation.
-			await this.updateGlobalState(
-				"taskHistory",
-				compactTaskHistoryForGlobalState(this.taskHistoryStore.getAll()),
-			)
-
+			void this.enqueueGlobalStateWriteThrough("initializeTaskHistoryStore")
 			await this.taskSessions.runStartupRecovery(async (hasTaskOwner) => {
+				await this.agentControlStoreReady
 				await this.recoverManagedWorkerArtifacts(hasTaskOwner)
 				await this.reconcileInterruptedSubagentState()
 				await this.reconcileIndependentTaskCompletions()
@@ -1537,8 +1595,6 @@ export class AlphaProvider
 			ownedDelegationHandoff?: boolean
 		},
 	): Promise<void> {
-		const taskStack = this.taskStack ?? []
-
 		const ownedDelegationHandoff = options?.ownedDelegationHandoff === true
 		if (
 			ownedDelegationHandoff &&
@@ -1547,6 +1603,11 @@ export class AlphaProvider
 				this.legacyHandoffInputBuffers.get(currentTask.taskId)?.phase !== "committing")
 		) {
 			throw new Error("Only a committing delegated-child handoff may defer its own lifecycle join")
+		}
+		// Codex 68015075 drains ready hook feedback before completion. A legacy child can
+		// receive it while staging the parent or waiting for this session ownership boundary.
+		if (ownedDelegationHandoff && currentTask.hasPendingAsyncLifecycleHookContext?.()) {
+			throw new PendingAsyncHookContextError()
 		}
 		this.taskSessions.markLifecycle(currentTask.taskId, TaskLifecycleState.Closing)
 		{
@@ -1578,20 +1639,26 @@ export class AlphaProvider
 			}
 		}
 
-		this.taskStack = taskStack.filter((alphaTask) => alphaTask.taskId !== currentTask.taskId)
 		let task: Task | undefined = this.taskSessions?.unregister(currentTask.taskId, currentTask) ?? currentTask
-		await this.releaseScopedSkillsManager(currentTask.taskId)
+		this.taskStack = (this.taskStack ?? []).filter((alphaTask) => alphaTask.taskId !== currentTask.taskId)
+		// Unregister changes every view's registry focus. Keep the visible selection
+		// with that change before resource cleanup can suspend this operation.
 		for (const provider of this.getHostProviders()) {
 			provider.publishedTaskTranscriptRevisions.delete(currentTask.taskId)
 			if (provider.currentView.type === "task" && provider.currentView.taskId === currentTask.taskId) {
 				const nextTaskId = provider.getActiveTaskId()
-				provider.setCurrentView(nextTaskId ? { type: "task", taskId: nextTaskId } : { type: "newTaskDraft" })
+				provider.setCurrentView(
+					nextTaskId
+						? { type: "task", taskId: nextTaskId }
+						: { type: "newTaskDraft", draftId: crypto.randomUUID() },
+				)
 				// Reset only views entering a fresh draft, in the same synchronous
 				// projection that closes their task. Later metadata repair must not
 				// overwrite a mode the user selects after this transition.
 				if (!nextTaskId) provider.resetNewTaskDraftMode()
 			}
 		}
+		await this.releaseScopedSkillsManager(currentTask.taskId)
 
 		if (task) {
 			// Capture delegation metadata before abort/dispose, since abortTask(true)
@@ -1664,25 +1731,34 @@ export class AlphaProvider
 	- https://github.com/microsoft/vscode-extension-samples/blob/main/webview-sample/src/extension.ts
 	*/
 	private clearWebviewResources() {
+		const pendingDraftSend = this.pendingApiDraftSend
+		if (pendingDraftSend && !this.getLiveTask(pendingDraftSend.taskId)) {
+			pendingDraftSend.finish(new Error("The chat draft webview closed before the message was accepted"))
+		}
+		this.worktreeDraftRequest?.finish(false)
 		this.compactLifecycleDelivery = undefined
 		this.assistantPreviewDelivery = undefined
 		this.clearPublishedTaskTranscriptRevisions()
 		this.isViewLaunched = false
 		cancelWebviewSearches(this)
 		this.clearWebviewFocus()
+		const codeIndexStatus = this.codeIndexStatus
+		this.codeIndexStatus = undefined
+		codeIndexStatus?.subscription?.dispose()
 		while (this.webviewDisposables.length) {
 			const x = this.webviewDisposables.pop()
 			if (x) {
 				x.dispose()
 			}
 		}
-		this.codeIndexManager = undefined
-		this.codeIndexStatusSubscription = undefined
 	}
 
 	/** Join every view's owned tasks before extension-wide stores and services stop. */
 	static async disposeAll(): Promise<void> {
-		const outcomes = await Promise.allSettled([...this.activeInstances].map((provider) => provider.dispose()))
+		const interruption = new HostShutdownInterruption()
+		const outcomes = await Promise.allSettled(
+			[...this.activeInstances].map((provider) => provider.dispose(interruption)),
+		)
 		const failures: unknown[] = outcomes.flatMap((outcome) =>
 			outcome.status === "rejected" ? [outcome.reason] : [],
 		)
@@ -1700,7 +1776,7 @@ export class AlphaProvider
 		)
 	}
 
-	dispose(): Promise<void> {
+	dispose(interruption?: HostShutdownInterruption): Promise<void> {
 		if (this.disposal) return this.disposal
 		let resolve!: () => void
 		let reject!: (error: unknown) => void
@@ -1710,7 +1786,7 @@ export class AlphaProvider
 		})
 		// Cancellation listeners can synchronously reenter disposal.
 		this.disposal = disposal
-		void this.disposeOwnedResources().then(resolve, (error) => {
+		void this.disposeOwnedResources(interruption).then(resolve, (error) => {
 			// Keep the canonical owner available for an explicit cleanup retry.
 			if (this.disposal === disposal) this.disposal = undefined
 			reject(error)
@@ -1718,7 +1794,7 @@ export class AlphaProvider
 		return disposal
 	}
 
-	private async disposeOwnedResources(): Promise<void> {
+	private async disposeOwnedResources(interruption?: HostShutdownInterruption): Promise<void> {
 		this._disposed = true
 		this.webviewLaunchWaiters?.forEach((check) => check())
 		const memoryStopped = this.stopMemoryServices()
@@ -1734,7 +1810,10 @@ export class AlphaProvider
 			[...ownedTasks].map((task) => {
 				try {
 					if (typeof task.beginTaskCancellation === "function") {
-						return task.beginTaskCancellation(true).termination
+						const receipt = interruption
+							? task.beginTaskCancellation(true, interruption)
+							: task.beginTaskCancellation(true)
+						return receipt.termination
 					}
 					task.cancelCurrentRequest?.()
 					return Promise.resolve()
@@ -1773,8 +1852,11 @@ export class AlphaProvider
 				if (result.status === "rejected") failures.add(result.reason)
 			}
 		}
+		// The closed view's subscriptions and service leases can be released even
+		// when a failed task termination requires keeping the registry and stores.
+		for (const failure of await this.releaseClosedProviderResources()) failures.add(failure)
 		if (failures.size === 1) throw [...failures][0]
-		if (failures.size > 1) throw new AggregateError([...failures], "Provider task cleanup failed")
+		if (failures.size > 1) throw new AggregateError([...failures], "Provider cleanup failed")
 
 		this.log("Cleared all tasks")
 		await this.closeAgentLifecycleJournals()
@@ -1783,37 +1865,11 @@ export class AlphaProvider
 
 		this.log("Cleared pending operations")
 
-		if (this.view && "dispose" in this.view) {
-			this.view.dispose()
-			this.log("Disposed webview")
-		}
-
-		// Clean up cloud service event listener
-
-		while (this.disposables.length) {
-			const x = this.disposables.pop()
-
-			if (x) {
-				x.dispose()
-			}
-		}
-
-		this._workspaceTracker?.dispose()
-		this._workspaceTracker = undefined
-		// Join acquisition before releasing its provider lease, even when no live
-		// client was registered. Pending views also keep the shared hub alive.
-		await this.mcpHubInitialization
-		await McpServerManager.unregisterProvider(this, this.mcpHub)
-		this.mcpHub = undefined
-		await this.skillsManager?.dispose()
 		for (const entry of this.scopedSkillsManagers?.values() ?? []) {
 			await entry.ready.catch(() => undefined)
 			await entry.manager.dispose()
 		}
 		this.scopedSkillsManagers?.clear()
-		this.skillsManager = undefined
-		this.customModesManager?.dispose()
-		await this.scheduledTaskService?.dispose()
 		this.scheduledTaskService = undefined
 		await this.taskHistoryStoreReady.catch((error) => {
 			this.log(`TaskHistoryStore did not finish initialization before disposal: ${String(error)}`)
@@ -1830,6 +1886,46 @@ export class AlphaProvider
 
 		// Clean up any event listeners attached to this provider
 		this.removeAllListeners()
+	}
+
+	private async releaseClosedProviderResources(): Promise<unknown[]> {
+		const disposals = (this.pendingProviderResourceDisposals ??= [
+			() => {
+				if (this.view && "dispose" in this.view) this.view.dispose()
+				this.view = undefined
+			},
+			...this.disposables
+				.splice(0)
+				.reverse()
+				.map((resource) => () => resource.dispose()),
+			() => {
+				this._workspaceTracker?.dispose()
+				this._workspaceTracker = undefined
+			},
+			async () => {
+				// Release the lease before startup settles so the final provider can cancel it.
+				await McpServerManager.unregisterProvider(this, this.mcpHub)
+				this.mcpHub = undefined
+			},
+			async () => {
+				await this.skillsManager?.dispose()
+				this.skillsManager = undefined
+			},
+			() => this.customModesManager?.dispose(),
+		])
+		const failures = await Promise.all(
+			disposals.map(async (dispose) => {
+				try {
+					await dispose()
+					return undefined
+				} catch (error) {
+					return { dispose, error }
+				}
+			}),
+		)
+		const failedDisposals = failures.filter((failure) => failure !== undefined)
+		this.pendingProviderResourceDisposals = failedDisposals.map(({ dispose }) => dispose)
+		return failedDisposals.map(({ error }) => error)
 	}
 
 	public static getVisibleInstance(): AlphaProvider | undefined {
@@ -1886,7 +1982,7 @@ export class AlphaProvider
 		// sidebar asynchronously. Wait for visibility and renderer readiness.
 		await vscode.commands.executeCommand(`${AlphaProvider.sideBarId}.focus`)
 		const launched = await sidebar.waitForWebviewLaunch(5_000, { requireVisible: true })
-		return launched ? AlphaProvider.getVisibleInstance() : undefined
+		return launched && !sidebar._disposed && sidebar.view?.visible ? sidebar : undefined
 	}
 
 	public static async isActiveTask(): Promise<boolean> {
@@ -1930,30 +2026,13 @@ export class AlphaProvider
 			}),
 		)
 
-		if (inTabMode) {
-			setPanel(webviewView, "tab")
-		} else if ("onDidChangeVisibility" in webviewView) {
-			setPanel(webviewView, "sidebar")
+		if (!inTabMode && "onDidChangeVisibility" in webviewView) {
+			this.webviewDisposables.push(setPanel(webviewView, "sidebar"))
 		}
 
 		// Terminal hydration needs only cached settings, not custom-mode discovery or history projections.
 		try {
-			const terminalSettings = {
-				timeout:
-					this.contextProxy.getValue("terminalShellIntegrationTimeout") ??
-					Terminal.defaultShellIntegrationTimeout,
-				disabled: this.contextProxy.getValue("terminalShellIntegrationDisabled") ?? true,
-				zshClearEolMark: this.contextProxy.getValue("terminalZshClearEolMark") ?? true,
-				zshOhMy: this.contextProxy.getValue("terminalZshOhMy") ?? false,
-				zshP10k: this.contextProxy.getValue("terminalZshP10k") ?? false,
-				zdotdir: this.contextProxy.getValue("terminalZdotdir") ?? false,
-			}
-			Terminal.setShellIntegrationTimeout(terminalSettings.timeout)
-			Terminal.setShellIntegrationDisabled(terminalSettings.disabled)
-			Terminal.setTerminalZshClearEolMark(terminalSettings.zshClearEolMark)
-			Terminal.setTerminalZshOhMy(terminalSettings.zshOhMy)
-			Terminal.setTerminalZshP10k(terminalSettings.zshP10k)
-			Terminal.setTerminalZdotdir(terminalSettings.zdotdir)
+			applyStoredTerminalSettings(this.contextProxy)
 		} catch (error) {
 			this.log(
 				`[resolveWebviewView] Failed to apply persisted terminal settings: ${error instanceof Error ? error.message : String(error)}`,
@@ -1985,27 +2064,63 @@ export class AlphaProvider
 		// and executes code based on the message that is received.
 		this.setWebviewMessageListener(webviewView.webview, isCurrentView)
 		webviewView.webview.html = html
+		if (this.scheduledTaskService) {
+			this.webviewDisposables.push(
+				this.scheduledTaskService.subscribeToState(async (state) => {
+					if (!isCurrentView()) return
+					await this.postMessageToWebview({
+						type: "scheduledTasksUpdated",
+						scheduledTaskState: state,
+						scheduledTasks: state.tasks,
+						scheduledTaskRuns: state.runs,
+					})
+				}),
+			)
+		}
 
 		// Initialize code index status subscription for the current workspace.
 		this.updateCodeIndexStatusSubscription()
 
-		// Listen for active editor changes to update code index status for the
-		// current workspace.
+		// A draft follows the active native workspace while task composers retain their own cwd.
+		let draftWorkspacePath = getWorkspacePath()
+		const updateDraftWorkspace = () => {
+			if (!isCurrentView()) return
+			const next = getWorkspacePath()
+			if (draftWorkspacePath === next) return
+			draftWorkspacePath = next
+			if (this.currentView.type === "newTaskDraft") {
+				void this.postTaskStateToWebview({ transcript: "clear" }).catch((error) => {
+					this.log(`Failed to publish the draft workspace: ${String(error)}`)
+				})
+			}
+		}
 		const activeEditorSubscription = vscode.window.onDidChangeActiveTextEditor(() => {
 			if (!isCurrentView()) return
 			// Update subscription when workspace might have changed.
 			this.updateCodeIndexStatusSubscription()
+			updateDraftWorkspace()
 		})
-		this.webviewDisposables.push(activeEditorSubscription)
+		this.webviewDisposables.push(
+			activeEditorSubscription,
+			vscode.workspace.onDidChangeWorkspaceFolders(() => {
+				if (!isCurrentView()) return
+				this.updateCodeIndexStatusSubscription()
+				updateDraftWorkspace()
+			}),
+		)
 
+		const isForeground = () => webviewView.visible && (!inTabMode || webviewView.active)
+		let wasForeground = isForeground()
 		const onVisibilityChange = () => {
 			if (!isCurrentView()) return
-			if (webviewView.visible) {
-				this.webviewLaunchWaiters?.forEach((check) => check())
+			const foreground = isForeground()
+			if (webviewView.visible) this.webviewLaunchWaiters?.forEach((check) => check())
+			if (foreground && !wasForeground) {
 				void this.postMessageToWebview({ type: "action", action: "didBecomeVisible" })
-			} else {
+			} else if (!foreground) {
 				this.clearWebviewFocus()
 			}
+			wasForeground = foreground
 		}
 		if (inTabMode) {
 			this.webviewDisposables.push(webviewView.onDidChangeViewState(onVisibilityChange))
@@ -2186,79 +2301,67 @@ export class AlphaProvider
 		// flicker; background replacement must not steal the selected chat.
 		const existingTask =
 			this.getLiveTask(historyItem.id) ?? this.taskStack?.find((task) => task.taskId === historyItem.id)
-		const isRehydratingCurrentTask = Boolean(existingTask)
 		const shouldFocus = !options?.background
 		const navigationGeneration = options?.navigationGeneration ?? this.taskNavigationGeneration
 		const focusThisRestore = () => shouldFocus && this.taskNavigationGeneration === navigationGeneration
 
-		// If the history item has a saved mode, restore it and its associated API configuration.
-		if (historyItem.mode) {
-			// Retired/custom modes cannot silently gain Code permissions on restoration.
-			const restoredMode = restoreTaskMode(historyItem.mode)
+		// Retired/custom modes cannot silently gain Code permissions on restoration.
+		const restoredMode = historyItem.mode ? restoreTaskMode(historyItem.mode) : undefined
+		if (restoredMode) {
 			historyItem = { ...historyItem, mode: restoredMode }
 
-			if (!options?.preserveSelection) await this.updateGlobalState("mode", historyItem.mode)
-			assertRestoreAdmission()
-
-			// Load the saved API config for the restored mode if it exists.
-			// Skip mode-based profile activation if historyItem.apiConfigName exists,
-			// since the task's specific provider profile will override it anyway.
+			// Older history may only identify a mode. Resolve its provider for this
+			// task without changing the default profile or rebinding another runtime.
 			const lockApiConfigAcrossModes = this.context.workspaceState.get("lockApiConfigAcrossModes", false)
 
-			if (!historyItem.apiConfigName && !lockApiConfigAcrossModes && !options?.preserveSelection) {
+			if (
+				!hasCapturedConfiguration &&
+				!historyItem.apiConfigName &&
+				!lockApiConfigAcrossModes &&
+				!options?.preserveSelection
+			) {
 				const savedConfigId = await this.providerSettingsManager.getModeConfigId(restoredMode)
 				assertRestoreAdmission()
-				const listApiConfig = await this.providerSettingsManager.listConfig()
-				assertRestoreAdmission()
 
-				// Update listApiConfigMeta first to ensure UI has latest data.
-				await this.updateGlobalState("listApiConfigMeta", listApiConfig)
-				assertRestoreAdmission()
-
-				// If this mode has a saved config, use it.
 				if (savedConfigId) {
-					const profile = listApiConfig.find(({ id }) => id === savedConfigId)
+					const profiles = await this.providerSettingsManager.listConfig()
+					assertRestoreAdmission()
+					const profile = profiles.find(({ id }) => id === savedConfigId)
 					this.assertProviderProfileAvailable(profile)
 
-					if (profile?.name) {
+					if (profile) {
 						try {
-							// Check if the profile has actual API configuration (not just an id).
-							const fullProfile = await this.providerSettingsManager.getProfile({ name: profile.name })
+							const {
+								name,
+								id: _id,
+								...settings
+							} = await this.providerSettingsManager.getProfile({
+								id: savedConfigId,
+							})
 							assertRestoreAdmission()
-							const hasActualSettings = !!fullProfile.apiProvider
-
-							if (hasActualSettings) {
-								await this.activateProviderProfile(
-									{ name: profile.name },
-									{ persistTaskHistory: false, notifyWebview: false },
-								)
-								assertRestoreAdmission()
-							} else {
-								// The task will continue with the current/default configuration.
+							if (settings.apiProvider) {
+								restoredApiConfiguration = settings
+								historyItem = { ...historyItem, apiConfigName: name }
 							}
 						} catch (error) {
 							assertRestoreAdmission()
 							if (error instanceof ProviderProfileUnavailableError) throw error
-							// Log the error but continue with task restoration.
 							this.log(
 								`Failed to restore API configuration for mode '${historyItem.mode}': ${
 									error instanceof Error ? error.message : String(error)
 								}. Continuing with default configuration.`,
 							)
-							// The task will continue with the current/default configuration.
 						}
 					}
 				}
 			}
 		}
 
-		// If the history item has a saved API config name (provider profile), restore it.
-		// This overrides any mode-based config restoration above, because the task's
-		// specific provider profile takes precedence over mode defaults.
-		if (!hasCapturedConfiguration && historyItem.apiConfigName) {
+		// A saved task profile takes precedence over mode defaults.
+		if (!hasCapturedConfiguration && !restoredApiConfiguration && historyItem.apiConfigName) {
 			const listApiConfig = savedProfileEntries ?? []
 			assertRestoreAdmission()
-			// Keep global state/UI in sync with latest profiles for parity with mode restoration above.
+			// Keep the explicitly saved profile visible in the settings projection.
 			if (!options?.preserveSelection) await this.updateGlobalState("listApiConfigMeta", listApiConfig)
 			assertRestoreAdmission()
 			const profile = listApiConfig.find(({ name }) => name === historyItem.apiConfigName)
@@ -2337,17 +2440,12 @@ export class AlphaProvider
 
 		assertSupportedApiProvider(restoredConfiguration.apiProvider)
 
-		if (!isRehydratingCurrentTask && !options?.preserveExisting) {
+		if (!existingTask && !options?.preserveExisting) {
 			await this.removeTaskFromStack()
 			assertRestoreAdmission()
 		}
 
-		let rehydrationStackIndex = -1
-		let rehydratedOldTask: Task | undefined
-		if (isRehydratingCurrentTask) {
-			rehydrationStackIndex = this.taskStack.findIndex((alphaTask) => alphaTask.taskId === historyItem.id)
-			rehydratedOldTask = rehydrationStackIndex >= 0 ? this.taskStack[rehydrationStackIndex] : existingTask!
-
+		if (existingTask) {
 			// Finish the old instance's queued transcript writes before the replacement
 			// starts reading history. Starting both instances concurrently lets the new
 			// resume path observe an empty/stale file and overwrite the visible transcript.
@@ -2356,25 +2454,25 @@ export class AlphaProvider
 				if (options?.cancellation) {
 					await options.cancellation.termination
 				} else {
-					const abortResult = await rehydratedOldTask.abortTask(true)
-					await awaitTaskCancellationBoundary(rehydratedOldTask, abortResult)
+					const abortResult = await existingTask.abortTask(true)
+					await awaitTaskCancellationBoundary(existingTask, abortResult)
 				}
 				assertRestoreAdmission()
 			} catch (error) {
 				this.log(
-					`[createTaskWithHistoryItem] abortTask() failed for old task ${rehydratedOldTask.taskId}.${rehydratedOldTask.instanceId}: ${error instanceof Error ? error.message : String(error)}`,
+					`[createTaskWithHistoryItem] abortTask() failed for old task ${existingTask.taskId}.${existingTask.instanceId}: ${error instanceof Error ? error.message : String(error)}`,
 				)
 				throw error
 			}
 
-			const cleanupFunctions = this.taskEventListeners.get(rehydratedOldTask)
+			const cleanupFunctions = this.taskEventListeners.get(existingTask)
 			if (cleanupFunctions) {
 				for (const cleanup of cleanupFunctions) {
 					assertRestoreAdmission()
 					cleanup()
 					assertRestoreAdmission()
 				}
-				this.taskEventListeners.delete(rehydratedOldTask)
+				this.taskEventListeners.delete(existingTask)
 			}
 		}
 
@@ -2395,10 +2493,15 @@ export class AlphaProvider
 			)
 			assertRestoreAdmission()
 		}
+		if (restoredMode && !options?.preserveSelection && focusThisRestore()) {
+			await this.updateGlobalState("mode", restoredMode)
+			assertRestoreAdmission()
+		}
 
 		const registerRestoredTask = (instance: Task) => {
-			if (rehydratedOldTask && this.taskSessions.getTask(instance.taskId) === rehydratedOldTask) {
-				this.taskSessions.replaceTask(rehydratedOldTask, instance, { focus: focusThisRestore() })
+			if (existingTask && this.taskSessions.getTask(instance.taskId) === existingTask) {
+				// Existing view selections follow the stable task ID across replacement.
+				this.taskSessions.replaceTask(existingTask, instance, { focus: focusThisRestore() })
 			} else {
 				this.taskSessions.register(instance, { focus: focusThisRestore() })
 			}
@@ -2438,6 +2541,7 @@ export class AlphaProvider
 			},
 			startTask: options?.startTask ?? true,
 			requireExplicitResume: options?.requireExplicitResume,
+			unresolvedToolEffectsFrom: options?.cancellation ? existingTask : undefined,
 			// Preserve the status from the history item to avoid overwriting it when the task saves messages
 			initialStatus: historyItem.status,
 			// Legacy history predates per-task policy freezing. Restore it with the
@@ -2448,17 +2552,14 @@ export class AlphaProvider
 		const ownsRestoredTask = () => this.getLiveTask(task.taskId) === task
 		if (!ownsRestoredTask()) return this.getLiveTask(task.taskId) ?? task
 		if (focusThisRestore() && !existingTask && options?.isRestoreCurrent) {
-			void this.postOpeningReadPreview(
-				task,
-				historyItem,
-				options.isRestoreCurrent,
-				!options.deferTranscript,
-			).catch((error) => this.log(`[task-navigation] Could not display chat preview: ${String(error)}`))
+			void this.postOpeningReadPreview(task, historyItem, options.isRestoreCurrent, !options.deferTranscript).catch(
+				(error) => this.log(`[task-navigation] Could not display chat preview: ${String(error)}`),
+			)
 		}
 
-		if (isRehydratingCurrentTask) {
-			// Replace the current task in-place to avoid UI flicker
-			// Replace the task in the stack
+		if (existingTask) {
+			// Other task IDs can move in the stack while this restore joins cleanup.
+			const rehydrationStackIndex = this.taskStack.indexOf(existingTask)
 			if (rehydrationStackIndex >= 0) {
 				this.taskStack[rehydrationStackIndex] = task
 			} else {
@@ -2470,12 +2571,6 @@ export class AlphaProvider
 				this.newTaskDraftMode = defaultModeSlug
 				task.emit(AlphaCodeEventName.TaskFocused)
 				if (!ownsRestoredTask()) return this.getLiveTask(task.taskId) ?? task
-			} else if (
-				!shouldFocus &&
-				this.taskNavigationGeneration === navigationGeneration &&
-				this.getActiveTaskId() === task.taskId
-			) {
-				this.taskSessions.clearFocus()
 			}
 
 			this.log(
@@ -2505,7 +2600,7 @@ export class AlphaProvider
 			)
 		}
 		if (focusThisRestore()) {
-			await this.postTaskStateToWebview({ clearManagedAgentTree: true, includeTranscript: false })
+			await this.postTaskStateToWebview({ clearManagedAgentTree: true, transcript: "clear" })
 			if (!ownsRestoredTask()) return this.getLiveTask(task.taskId) ?? task
 			if (!options?.deferTranscript) this.scheduleVisibleTranscript(task.taskId, navigationGeneration)
 		}
@@ -2532,6 +2627,113 @@ export class AlphaProvider
 		}
 	}
 
+	public async sendMessageToDraft(text = "", images?: string[]): Promise<void> {
+		const webview = this.view?.webview
+		const draft = this.currentView
+		if (this._disposed || !this.viewLaunched || !webview || draft.type !== "newTaskDraft" || !draft.draftId) {
+			throw new Error("Cannot send a message without a current task or an open chat view")
+		}
+		text = text.trim()
+		if (!text && !images?.length) return
+		if (this.pendingApiDraftSend) throw new Error("The chat draft is already submitting a message")
+
+		const requestId = uuidv7()
+		const plan = parsePlanModeCommand(text)
+		const taskId = plan && !plan.prompt && !images?.length ? undefined : requestId
+		const workspacePath = getWorkspacePath()
+		const nativeChatInputTarget = this.captureNativeChatInputTarget()
+		return new Promise<void>((resolve, reject) => {
+			const finish = (error?: Error) => {
+				if (this.pendingApiDraftSend?.requestId !== requestId) return
+				clearTimeout(this.pendingApiDraftSend.timer)
+				this.pendingApiDraftSend = undefined
+				if (error) reject(error)
+				else resolve()
+			}
+			const deliveryError = new Error("The chat draft did not receive the message")
+			// Bound the renderer receipt. Once it arrives, the ordinary host admission owns settlement.
+			const timer = setTimeout(() => finish(deliveryError), 5_000)
+			const pending: PendingApiDraftSend = {
+				requestId,
+				taskId,
+				text,
+				images: images?.slice(),
+				workspacePath,
+				webview,
+				draft,
+				navigationGeneration: this.taskNavigationGeneration,
+				admitting: false,
+				timer,
+				finish,
+			}
+			this.pendingApiDraftSend = pending
+			void (async () => {
+				try {
+					const posted = await webview.postMessage({
+						type: "invoke",
+						invoke: "sendToDraft",
+						requestId,
+						nativeChatInputTarget,
+					} satisfies ExtensionMessage)
+					if (!posted && !pending.admitting) finish(deliveryError)
+				} catch {
+					if (!pending.admitting) finish(deliveryError)
+				}
+			})()
+		})
+	}
+
+	private async handleApiDraftSendResponse(webview: vscode.Webview, message: WebviewMessage): Promise<void> {
+		const parsed = apiDraftSendResponseSchema.safeParse(message)
+		if (!parsed.success) return
+		const response = parsed.data
+		const pending = this.pendingApiDraftSend
+		if (!pending || pending.requestId !== response.requestId || pending.webview !== webview || pending.admitting) {
+			return
+		}
+		pending.admitting = true
+		clearTimeout(pending.timer)
+
+		const isCurrentWebview = () => !this._disposed && this.view?.webview === webview
+		const isAdmissionCurrent = () =>
+			isCurrentWebview() &&
+			this.currentView === pending.draft &&
+			this.taskNavigationGeneration === pending.navigationGeneration &&
+			this.pendingApiDraftSend === pending
+
+		const processing = this.webviewMessageQueue.then(async () => {
+			this.assertTaskAdmissionOpen(isAdmissionCurrent)
+			if (response.status === "busy") throw new Error("The chat draft is already submitting a message")
+			if (response.status !== "accepted") throw new Error("The chat draft is no longer selected")
+			if (pending.taskId) {
+				await webviewMessageHandler(
+					this,
+					{
+						type: "newTask",
+						taskId: pending.taskId,
+						text: pending.text,
+						images: pending.images,
+						taskApprovalMode: response.taskApprovalMode,
+					},
+					{
+						isCurrentWebview,
+						newTaskTarget: { cwd: pending.workspacePath, isCurrent: isAdmissionCurrent },
+						apiDraftSend: true,
+					},
+				)
+			} else if (this.newTaskDraftMode !== planModeSlug) {
+				await this.handleModeSwitch(planModeSlug, isAdmissionCurrent)
+			}
+			pending.finish()
+		})
+		this.webviewMessageQueue = processing.catch((error) => {
+			pending.finish(
+				error instanceof Error ? error : new Error("The message could not be accepted by the chat draft"),
+			)
+		})
+		return this.webviewMessageQueue
+	}
+
 	/**
 	 * Sets up an event listener to listen for messages passed from the webview context and
 	 * executes code based on the message that is received.
@@ -2539,6 +2741,7 @@ export class AlphaProvider
 	 * @param webview A reference to the extension webview
 	 */
 	private setWebviewMessageListener(webview: vscode.Webview, isCurrentWebview = () => !this._disposed) {
+		let launchGeneration = 0
 		const selectionControlTypes = new Set<WebviewMessage["type"]>([
 			"mode",
 			"loadApiConfiguration",
@@ -2559,6 +2762,13 @@ export class AlphaProvider
 			"resumeCompletedTask",
 			"implementPlan",
 		])
+		const workspaceIndexOperationTypes = new Set<WebviewMessage["type"]>([
+			"requestIndexingStatus",
+			"startIndexing",
+			"stopIndexing",
+			"toggleWorkspaceIndexing",
+			"clearIndexData",
+		])
 		const immediateControlTypes = new Set<WebviewMessage["type"]>([
 			"chatGptAuthStatus",
 			"chatGptSignIn",
@@ -2569,9 +2779,12 @@ export class AlphaProvider
 			"searchCommits",
 			// A recreated webview needs its initial state even while an older request is still running.
 			"webviewDidLaunch",
+			"worktreeDraftDecision",
 			// Captured diff snapshots need no task or settings transition. Keep review
 			// available while compaction or other global operations are still pending.
 			"openDiff",
+			// A ticket link waits for its independent editor webview to accept navigation.
+			"openTicket",
 			"webviewFocusChanged",
 			"cancelTask",
 			"cancelSubagent",
@@ -2589,7 +2802,15 @@ export class AlphaProvider
 				`[webviewMessageHandler] ${message?.type ?? "unknown"} failed: ${error instanceof Error ? error.message : String(error)}`,
 			)
 		}
-		const run = (message: WebviewMessage) => {
+		const run = (message: WebviewMessage, checkpointRestore?: { target: CheckpointRestoreTarget | undefined }) => {
+			if (message.type === "worktreeDraftDecision") {
+				const decision = worktreeDraftDecisionSchema.safeParse(message)
+				const request = this.worktreeDraftRequest
+				return decision.success && request?.requestId === decision.data.requestId
+					? request.apply(decision.data.accepted)
+					: Promise.resolve()
+			}
+			if (checkpointRestore) return webviewMessageHandler(this, message, { checkpointRestore, isCurrentWebview })
 			if (message.type === "searchCommits") {
 				const { taskId, requestId } = message
 				const task = typeof taskId === "string" && taskId ? this.getLiveTask(taskId) : undefined
@@ -2606,16 +2827,19 @@ export class AlphaProvider
 				})
 			}
 			if (message.type === "requestOpenAiModels") {
-				return enqueueOpenAiModelDiscovery(this, (signal) =>
+				const requestId = openAiModelDiscoveryRequestIdSchema.safeParse(message.requestId)
+				if (!requestId.success) return Promise.resolve()
+				return enqueueOpenAiModelDiscovery(this, requestId.data, (signal) =>
 					webviewMessageHandler(this, message, { isCurrentWebview, openAiModelDiscoverySignal: signal }),
 				)
 			}
-			return message.type === "webviewDidLaunch" ||
-				message.type === "forkChat" ||
-				message.type === "deleteMultipleTasksWithIds" ||
-				message.type.startsWith("chatGpt")
-				? webviewMessageHandler(this, message, { isCurrentWebview })
-				: webviewMessageHandler(this, message)
+			if (message.type === "webviewDidLaunch") {
+				const generation = ++launchGeneration
+				return webviewMessageHandler(this, message, {
+					isCurrentWebview: () => isCurrentWebview() && generation === launchGeneration,
+				})
+			}
+			return webviewMessageHandler(this, message, { isCurrentWebview })
 		}
 		const failTicketSearch = (requestId: string) =>
 			this.postMessageToWebview({
@@ -2627,6 +2851,12 @@ export class AlphaProvider
 		const onReceiveMessage = (message: WebviewMessage) => {
 			if (!isCurrentWebview()) return
 			const messageType = message && typeof message === "object" ? message.type : undefined
+			if (messageType === "apiDraftSendResponse") return this.handleApiDraftSendResponse(webview, message)
+			if (messageType === "cancelOpenAiModelDiscovery") {
+				const requestId = openAiModelDiscoveryRequestIdSchema.safeParse(message.requestId)
+				if (requestId.success) cancelOpenAiModelDiscovery(this, requestId.data)
+				return
+			}
 			if (messageType === "focusPanelRequest") {
 				const panel = this.view
 				try {
@@ -2687,7 +2917,7 @@ export class AlphaProvider
 						requestId: message.requestId,
 					})
 				}
-				const cwd = task?.cwd ?? this.cwd
+				const cwd = task?.cwd ?? (message.workspaceScope === true ? getWorkspacePath() : this.cwd)
 				const scopedMessage = taskId ? { ...message, taskId } : message
 				const processing = enqueueFileSearch(this, taskId, (signal) =>
 					webviewMessageHandler(this, scopedMessage, {
@@ -2717,7 +2947,7 @@ export class AlphaProvider
 				const taskId = message.taskId ?? (request.data.workspaceScope ? undefined : this.getActiveTaskId())
 				const task = taskId ? this.getLiveTask(taskId) : undefined
 				if (taskId && !task) return failTicketSearch(request.data.requestId)
-				const cwd = task?.cwd ?? this.cwd
+				const cwd = task?.cwd ?? (request.data.workspaceScope ? getWorkspacePath() : this.cwd)
 				const scopedMessage = taskId ? { ...message, taskId } : message
 				const processing = enqueueTicketSearch(this, taskId, (signal) =>
 					webviewMessageHandler(this, scopedMessage, {
@@ -2736,7 +2966,7 @@ export class AlphaProvider
 				const processing = run(message)
 				const tracked = processing.catch((error) => logFailure(message, error))
 				this.immediateWebviewOperations.add(tracked)
-				if (messageType === "startBlankTask") {
+				if (messageType === "startBlankTask" || messageType === "worktreeDraftDecision") {
 					// Start navigation at receipt time, while keeping later submissions
 					// behind its completion and any already accepted global operation.
 					this.webviewMessageQueue = Promise.all([this.webviewMessageQueue, tracked]).then(() => undefined)
@@ -2753,7 +2983,18 @@ export class AlphaProvider
 					this.getActiveTaskId() ??
 					"legacy-active-task"
 				const previous = this.taskControlMessageQueues.get(laneKey) ?? Promise.resolve()
-				const processing = previous.then(() => run(message))
+				const approvalTarget =
+					message.type === "setTaskApprovalMode" ? { task: this.getLiveTask(laneKey) } : undefined
+				let approvalReceipt: Promise<void> | undefined
+				const processing = previous.then(() => {
+					if (!approvalTarget) return run(message)
+					// Admission is ordered. A pending disk write cannot delay the user's next revocation.
+					approvalReceipt = webviewMessageHandler(this, message, {
+						approvalTarget,
+						isCurrentWebview,
+					}).catch((error) => logFailure(message, error))
+					return undefined
+				})
 				const tracked = processing.catch((error) => logFailure(message, error))
 				this.taskControlMessageQueues.set(laneKey, tracked)
 				void tracked.finally(() => {
@@ -2761,7 +3002,39 @@ export class AlphaProvider
 						this.taskControlMessageQueues.delete(laneKey)
 					}
 				})
-				return tracked
+				return approvalTarget ? tracked.then(() => approvalReceipt) : tracked
+			}
+
+			const codeIndexTarget =
+				messageType && workspaceIndexOperationTypes.has(messageType)
+					? (() => {
+							const folder = getNativeWorkspaceFolder()
+							const workspacePath = folder?.uri.fsPath
+							const manager =
+								folder &&
+								(messageType === "requestIndexingStatus" ||
+									message.codeIndexWorkspacePath === workspacePath)
+									? this.getCurrentWorkspaceCodeIndexManager()
+									: undefined
+							// A queued operation keeps its original manager while the folder remains registered.
+							const isAvailable = () =>
+								!folder || vscode.workspace.workspaceFolders?.includes(folder) === true
+							return {
+								manager,
+								isAvailable,
+								isSelected: () =>
+									isCurrentWebview() && isAvailable() && getNativeWorkspaceFolder() === folder,
+							}
+						})()
+					: undefined
+			let workspaceNavigation: { cwd: string } | undefined
+			if (messageType === "openFile" || messageType === "openMention" || messageType === "openImage") {
+				if (message.taskId !== undefined && (typeof message.taskId !== "string" || !message.taskId)) return
+				const taskId = message.taskId ?? this.getActiveTaskId()
+				const task = taskId ? this.getLiveTask(taskId) : undefined
+				if (taskId && !task) return
+				// Relative links belong to the task or workspace that produced the click.
+				workspaceNavigation = { cwd: task?.cwd ?? getWorkspacePath() }
 			}
 
 			const selection =
@@ -2771,6 +3044,41 @@ export class AlphaProvider
 							navigationGeneration: this.taskNavigationGeneration,
 							task: this.getCurrentTask(),
 						}
+					: undefined
+			const checkpointRestore =
+				messageType === "checkpointRestore"
+					? { target: captureCheckpointRestoreTarget(this, message.taskId) }
+					: undefined
+			const providerProfileAction =
+				messageType === "upsertApiConfiguration" || messageType === "deleteApiConfiguration"
+					? {
+							target: this.captureProviderProfileActionTarget(),
+							legacyProfileId:
+								typeof message.text === "string"
+									? this.getProviderProfileEntry(message.text)?.id
+									: undefined,
+						}
+					: undefined
+			const memorySettingsTask =
+				messageType === "updateSettings" &&
+				message.updatedSettings &&
+				Object.hasOwn(message.updatedSettings, "memorySettings")
+					? (this.getCurrentTask() ?? null)
+					: undefined
+			const newTaskTarget =
+				messageType === "newTask"
+					? (() => {
+							const cwd = getWorkspacePath()
+							const currentView = this.currentView
+							const generation = this.taskNavigationGeneration
+							return {
+								cwd,
+								isCurrent: () =>
+									this.currentView === currentView &&
+									this.taskNavigationGeneration === generation &&
+									getWorkspacePath() === cwd,
+							}
+						})()
 					: undefined
 			const processing = this.webviewMessageQueue.then(async () => {
 				// A queued selector click belongs to its receipt-time task or draft.
@@ -2784,7 +3092,22 @@ export class AlphaProvider
 					await this.postTaskStateToWebview()
 					return
 				}
-				await run(message)
+				if (codeIndexTarget) {
+					if (isCurrentWebview())
+						await webviewMessageHandler(this, message, { codeIndexTarget, isCurrentWebview })
+					return
+				}
+				if (workspaceNavigation) {
+					if (isCurrentWebview()) await webviewMessageHandler(this, message, { workspaceNavigation })
+					return
+				}
+				if (providerProfileAction) {
+					await webviewMessageHandler(this, message, { isCurrentWebview, providerProfileAction })
+				} else if (memorySettingsTask !== undefined) {
+					await webviewMessageHandler(this, message, { isCurrentWebview, memorySettingsTask })
+				} else if (newTaskTarget)
+					await webviewMessageHandler(this, message, { isCurrentWebview, newTaskTarget })
+				else await run(message, checkpointRestore)
 			})
 			this.webviewMessageQueue = processing.catch((error) => logFailure(message, error))
 			return this.webviewMessageQueue
@@ -2798,14 +3121,15 @@ export class AlphaProvider
 	 * Handle switching to a new mode, including updating the associated API configuration
 	 * @param newMode The mode to switch to
 	 */
-	public handleModeSwitch(newMode: Mode): Promise<void> {
+	public handleModeSwitch(newMode: Mode, isAdmissionCurrent?: () => boolean): Promise<void> {
 		// Capture the target lane at invocation time, then serialize switches. This
 		// preserves click order while keeping Plan admission atomic with the shared
 		// workspace-mutation gate.
 		const task = this.getCurrentTask()
-		const operation = (this.modeSwitchQueue ?? Promise.resolve()).then(() =>
-			this.handleModeSwitchForTask(newMode, task),
-		)
+		const operation = (this.modeSwitchQueue ?? Promise.resolve()).then(() => {
+			if (isAdmissionCurrent) this.assertTaskAdmissionOpen(isAdmissionCurrent)
+			return this.handleModeSwitchForTask(newMode, task, isAdmissionCurrent)
+		})
 		this.modeSwitchQueue = operation.catch(() => undefined)
 		return operation
 	}
@@ -2886,7 +3210,11 @@ export class AlphaProvider
 		}
 	}
 
-	private async handleModeSwitchForTask(newMode: Mode, task: Task | undefined): Promise<void> {
+	private async handleModeSwitchForTask(
+		newMode: Mode,
+		task: Task | undefined,
+		isAdmissionCurrent?: () => boolean,
+	): Promise<void> {
 		assertPrimaryMode(newMode)
 
 		if (task) {
@@ -2905,6 +3233,7 @@ export class AlphaProvider
 		}
 
 		await this.updateGlobalState("mode", newMode)
+		if (isAdmissionCurrent) this.assertTaskAdmissionOpen(isAdmissionCurrent)
 		if (!task) {
 			this.newTaskDraftMode = newMode
 		}
@@ -3041,9 +3370,7 @@ export class AlphaProvider
 	): Promise<HistoryItem | undefined> {
 		await this.assertPlanModeEntryAllowed(task, currentMode, mode)
 
-		const taskHistoryItem =
-			this.taskHistoryStore.get(task.taskId) ??
-			(this.getGlobalState("taskHistory") ?? []).find((item) => item.id === task.taskId)
+		const taskHistoryItem = this.taskHistoryStore.get(task.taskId) ?? this.getLegacyTaskHistoryItem(task.taskId)
 
 		if (taskHistoryItem) {
 			await this.updateTaskHistory({ ...taskHistoryItem, mode }, { preserveMode: false, broadcast: false })
@@ -3157,9 +3484,7 @@ export class AlphaProvider
 		task.setTaskApiConfigName(apiConfigName)
 		this.updateTaskApiHandlerIfNeeded(resolvedProviderSettings, { forceRebuild: true, task })
 
-		const taskHistoryItem =
-			this.taskHistoryStore.get(task.taskId) ??
-			(this.getGlobalState("taskHistory") ?? []).find((item) => item.id === task.taskId)
+		const taskHistoryItem = this.taskHistoryStore.get(task.taskId) ?? this.getLegacyTaskHistoryItem(task.taskId)
 
 		if (taskHistoryItem) {
 			await this.updateTaskHistory({
@@ -3183,6 +3508,85 @@ export class AlphaProvider
 	/** Discover saved metadata directly; the webview's profile projection may be stale. */
 	public async listProviderProfiles(): Promise<ProviderSettingsEntry[]> {
 		return this.providerSettingsManager.listConfig()
+	}
+
+	/** Verify the initial view's profile mirror against saved storage. */
+	public async prepareProviderProfilesForWebview(isCurrentWebview: () => boolean): Promise<void> {
+		const getSelection = () => this.contextProxy.getValue("currentApiConfigName") ?? "default"
+		const getEntries = () => this.contextProxy.getValue("listApiConfigMeta")
+		const isLegacyProfile = (entries: ProviderSettingsEntry[] | undefined, name: string) => {
+			const entry = entries?.length === 1 ? entries[0] : undefined
+			return entry?.name === name && !entry.apiProvider && !entry.availability ? entry : undefined
+		}
+		if (!isCurrentWebview()) return
+		const projectedEntries = getEntries()
+		const projectedName = getSelection()
+		if (
+			projectedEntries?.some((entry) => entry.name === projectedName) &&
+			(!isLegacyProfile(projectedEntries, projectedName) || !checkExistKey(this.getProviderSettingsSnapshot()))
+		) {
+			// Healthy views do not wait behind a configuration transition or write the mirror again.
+			const catalog = await this.providerSettingsManager.getProfileCatalog()
+			if (!isCurrentWebview() || isDeepStrictEqual(getEntries(), catalog.entries)) return
+		}
+
+		await this.enqueueConfiguration(async () => {
+			if (!isCurrentWebview()) return
+			const name = getSelection()
+			const isCurrent = () => isCurrentWebview() && getSelection() === name
+			let catalog = await this.providerSettingsManager.getProfileCatalog()
+			if (!isCurrent()) return
+
+			const legacy = isLegacyProfile(catalog.entries, name)
+			const settings = this.getProviderSettingsSnapshot()
+			if (legacy?.version && checkExistKey(settings)) {
+				try {
+					await this.providerSettingsManager.saveConfig(
+						{ id: legacy.id, expectedName: legacy.name, expectedVersion: legacy.version },
+						settings,
+						{ canSave: isCurrent },
+					)
+				} catch (error) {
+					if (
+						!(error instanceof ProviderProfileSaveError) ||
+						(error.code !== "conflict" && error.code !== "notFound")
+					) {
+						throw error
+					}
+				}
+				if (!isCurrent()) return
+				catalog = await this.providerSettingsManager.getProfileCatalog()
+				if (!isCurrent()) return
+			}
+
+			if (catalog.entries.some((entry) => entry.name === name)) {
+				if (!isDeepStrictEqual(getEntries(), catalog.entries)) {
+					await this.contextProxy.setValue("listApiConfigMeta", catalog.entries)
+				}
+				return
+			}
+
+			// The settings mirror lost its selection. Restore the durable selection without changing a task's profile.
+			const fallback =
+				catalog.entries.find((entry) => entry.name === catalog.currentApiConfigName) ?? catalog.entries[0]
+			const snapshot =
+				fallback && !fallback.availability
+					? await this.providerSettingsManager.getProfileSnapshot(
+							{ id: fallback.id },
+							{ requireAvailable: true },
+						)
+					: undefined
+			if (
+				!isCurrent() ||
+				(snapshot && (snapshot.name !== fallback?.name || snapshot.version !== fallback.version))
+			) {
+				return
+			}
+			await this.contextProxy.setProviderSettings(snapshot?.configuration ?? {}, {
+				currentApiConfigName: fallback?.name,
+				listApiConfigMeta: catalog.entries,
+			})
+		})
 	}
 
 	getProviderProfileEntry(name: string): ProviderSettingsEntry | undefined {
@@ -3288,21 +3692,35 @@ export class AlphaProvider
 	}
 
 	public async importSettings(filePath?: string): Promise<void> {
-		await this.enqueueConfiguration(() =>
-			importSettingsWithFeedback(
-				{
-					providerSettingsManager: this.providerSettingsManager,
-					contextProxy: this.contextProxy,
-					customModesManager: this.customModesManager,
-					provider: this,
-				},
-				filePath,
-			),
+		await importSettingsWithFeedback(
+			{
+				providerSettingsManager: this.providerSettingsManager,
+				contextProxy: this.contextProxy,
+				customModesManager: this.customModesManager,
+				provider: this,
+				runConfigurationWrite: (operation) => this.enqueueConfiguration(operation),
+			},
+			filePath,
 		)
 	}
 
-	public createProviderProfile(name: string, providerSettings: ProviderSettings): Promise<ProviderProfileSaved> {
+	private captureProviderProfileActionTarget(): ProviderProfileActionTarget {
 		const task = this.getCurrentTask()
+		const fallbackMode =
+			this.currentView.type === "newTaskDraft" ? this.newTaskDraftMode : this.contextProxy.getValue("mode")
+		try {
+			return { task, mode: restoreTaskMode(task?.taskMode ?? fallbackMode) }
+		} catch {
+			// During history hydration the new runtime may not have initialized its mode.
+			return { task, mode: restoreTaskMode(fallbackMode) }
+		}
+	}
+
+	public createProviderProfile(
+		name: string,
+		providerSettings: ProviderSettings,
+		action = this.captureProviderProfileActionTarget(),
+	): Promise<ProviderProfileSaved> {
 		return this.enqueueConfiguration(async () => {
 			try {
 				// Initial setup has no persisted ID yet. Resolve absence inside the same
@@ -3317,7 +3735,7 @@ export class AlphaProvider
 					{ name, createOnly: true },
 					providerSettings,
 					true,
-					task,
+					action,
 				)
 				if (!saved || typeof saved === "string") throw new ProviderProfileSaveError("saveFailed")
 				return saved
@@ -3332,6 +3750,7 @@ export class AlphaProvider
 		target: ProviderProfileSaveTarget | ProviderProfileCreateTarget,
 		providerSettings: ProviderSettings,
 		activate?: boolean,
+		action?: ProviderProfileActionTarget,
 	): Promise<ProviderProfileSaved>
 	upsertProviderProfile(
 		name: string,
@@ -3342,10 +3761,10 @@ export class AlphaProvider
 		target: string | ProviderProfileSaveTarget | ProviderProfileCreateTarget,
 		providerSettings: ProviderSettings,
 		activate: boolean = true,
+		action = this.captureProviderProfileActionTarget(),
 	): Promise<string | ProviderProfileSaved | undefined> {
-		const task = this.getCurrentTask()
 		return this.enqueueConfiguration(() =>
-			this.upsertProviderProfileWithinQueue(target, providerSettings, activate, task),
+			this.upsertProviderProfileWithinQueue(target, providerSettings, activate, action),
 		)
 	}
 
@@ -3353,57 +3772,51 @@ export class AlphaProvider
 		target: string | ProviderProfileSaveTarget | ProviderProfileCreateTarget,
 		providerSettings: ProviderSettings,
 		activate: boolean,
-		task: Task | undefined,
+		{ task, mode }: ProviderProfileActionTarget,
+		notifyWebview = true,
 	): Promise<string | ProviderProfileSaved | undefined> {
 		let committed: ProviderProfileSaved | undefined
 		try {
-			// TODO: Do we need to be calling `activateProfile`? It's not
-			// clear to me what the source of truth should be; in some cases
-			// we rely on the `ContextProxy`'s data store and in other cases
-			// we rely on the `ProviderSettingsManager`'s data store. It might
-			// be simpler to unify these two.
+			const activated = activate
+				? await this.providerSettingsManager.saveConfig(target, providerSettings, { activate: true })
+				: undefined
 			const { id, name, version } =
-				typeof target === "string"
-					? { id: await this.providerSettingsManager.saveConfig(target, providerSettings), name: target }
-					: await this.providerSettingsManager.saveConfig(target, providerSettings)
+				activated ??
+				(typeof target === "string"
+					? {
+							id: await this.providerSettingsManager.saveConfig(target, providerSettings),
+							name: target,
+							version: undefined,
+						}
+					: await this.providerSettingsManager.saveConfig(target, providerSettings))
 			if (typeof target !== "string") committed = { id, name, version }
 
-			if (activate) {
-				const { mode } = await this.getState()
+			if (activated) {
+				const { configuration } = activated
 
-				// These promises do the following:
-				// 1. Adds or updates the list of provider profiles.
-				// 2. Sets the current provider profile.
-				// 3. Sets the current mode's provider profile.
-				// 4. Copies the provider settings to the context.
-				//
-				// Note: 1, 2, and 4 can be done in one `ContextProxy` call:
-				// this.contextProxy.setValues({ ...providerSettings, listApiConfigMeta: ..., currentApiConfigName: ... })
-				// We should probably switch to that and verify that it works.
-				// I left the original implementation in just to be safe.
 				await this.awaitConfigurationWrites([
 					this.updateGlobalState("listApiConfigMeta", await this.providerSettingsManager.listConfig()),
 					this.updateGlobalState("currentApiConfigName", name),
 					this.providerSettingsManager.setModeConfig(mode, id),
-					this.contextProxy.setProviderSettings(providerSettings),
+					this.contextProxy.setProviderSettings(configuration),
 				])
 
-				// Change the provider for the current task.
-				// TODO: We should rename `buildApiHandler` for clarity (e.g. `getProviderClient`).
-				if (task) this.updateTaskApiHandlerIfNeeded(providerSettings, { forceRebuild: true, task })
-
-				// Keep the current task's sticky provider profile in sync with the newly-activated profile.
-				await this.persistStickyProviderProfileToCurrentTask(name, task)
+				if (task && this.getLiveTask(task.taskId) === task) {
+					this.updateTaskApiHandlerIfNeeded(configuration, { forceRebuild: true, task })
+					await this.persistStickyProviderProfileToCurrentTask(name, task)
+				}
 			} else {
 				await this.updateGlobalState("listApiConfigMeta", await this.providerSettingsManager.listConfig())
 			}
 
-			try {
-				await this.postStateToWebview()
-			} catch (error) {
-				if (typeof target === "string") throw error
-				// Projection delivery cannot invalidate the durable save or its successful application.
-				this.log("[ProviderProfileSave] state_delivery_failed")
+			if (notifyWebview) {
+				try {
+					await this.postStateToWebview()
+				} catch (error) {
+					if (typeof target === "string") throw error
+					// Projection delivery cannot invalidate the durable save or its successful application.
+					this.log("[ProviderProfileSave] state_delivery_failed")
+				}
 			}
 			return typeof target === "string" ? id : { id, name, ...(version !== undefined ? { version } : {}) }
 		} catch (error) {
@@ -3432,8 +3845,10 @@ export class AlphaProvider
 		if (failure?.status === "rejected") throw failure.reason
 	}
 
-	async deleteProviderProfile(profileToDelete: ProviderSettingsEntry) {
-		const task = this.getCurrentTask()
+	async deleteProviderProfile(
+		profileToDelete: ProviderSettingsEntry,
+		{ task } = this.captureProviderProfileActionTarget(),
+	) {
 		return this.enqueueConfiguration(async () => {
 			const profiles = await this.providerSettingsManager.listConfig()
 			const target = profiles.find(({ id, name }) => id === profileToDelete.id && name === profileToDelete.name)
@@ -3492,8 +3907,19 @@ export class AlphaProvider
 			}
 			// The saved deletion already committed. Projection errors cannot turn its
 			// acknowledgement into a failure that a retry might apply to a successor.
-			if (projectionFailed) void vscode.window.showErrorMessage(t("common:errors.load_api_config"))
-			for (const peer of peers) await peer.postStateToWebview()
+			for (const peer of peers) {
+				try {
+					await peer.postStateToWebview()
+				} catch {
+					projectionFailed = true
+					peer.log("[ProviderProfileDelete] state_publication_failed")
+				}
+			}
+			if (projectionFailed) {
+				void Promise.resolve(vscode.window.showErrorMessage(t("common:errors.load_api_config"))).catch(() =>
+					this.log("[ProviderProfileDelete] notification_failed"),
+				)
+			}
 		})
 	}
 
@@ -3539,9 +3965,7 @@ export class AlphaProvider
 			// been persisted into taskHistory (it will be captured on the next save).
 			task.setTaskApiConfigName(apiConfigName)
 
-			const taskHistoryItem =
-				this.taskHistoryStore.get(task.taskId) ??
-				(this.getGlobalState("taskHistory") ?? []).find((item) => item.id === task.taskId)
+			const taskHistoryItem = this.taskHistoryStore.get(task.taskId) ?? this.getLegacyTaskHistoryItem(task.taskId)
 
 			if (taskHistoryItem) {
 				await this.updateTaskHistory({
@@ -3651,6 +4075,26 @@ export class AlphaProvider
 
 	// Task history
 
+	private getLegacyTaskHistoryItem(taskId: string): HistoryItem | undefined {
+		const source: unknown = this.getGlobalState("taskHistory")
+		if (!Array.isArray(source)) return undefined
+		return source.find((item) => item?.id === taskId && historyItemSchema.safeParse(item).success)
+	}
+
+	private async lookupTaskHistory(
+		id: string,
+	): Promise<{ historyItem: HistoryItem; taskDirPath: string } | undefined> {
+		if (this.taskSessions.isHistoryDeleting(id)) return undefined
+		const entry = await this.taskHistoryStore.readExistingTask(id, () =>
+			this.legacyTaskHistoryMigrationComplete ? undefined : this.getLegacyTaskHistoryItem(id),
+		)
+		return this.taskSessions.isHistoryDeleting(id) ? undefined : entry
+	}
+
+	async isTaskInHistory(id: string): Promise<boolean> {
+		return (await this.lookupTaskHistory(id)) !== undefined
+	}
+
 	async getTaskWithId(
 		id: string,
 		options?: { includeApiConversationHistory?: boolean },
@@ -3661,20 +4105,9 @@ export class AlphaProvider
 		uiMessagesFilePath: string
 		apiConversationHistory: Anthropic.MessageParam[]
 	}> {
-		if (this.taskSessions.isHistoryDeleting(id)) throw new Error("Task not found")
-		const historyItem =
-			this.taskHistoryStore.get(id) ??
-			(!this.taskHistoryStoreInitialized
-				? (this.getGlobalState("taskHistory") ?? []).find((item) => item.id === id)
-				: undefined)
-
-		if (!historyItem) {
-			throw new Error("Task not found")
-		}
-
-		const { getTaskDirectoryPath } = await import("../../utils/storage")
-		const globalStoragePath = this.contextProxy.globalStorageUri.fsPath
-		const taskDirPath = await getTaskDirectoryPath(globalStoragePath, id)
+		const entry = await this.lookupTaskHistory(id)
+		if (!entry) throw new Error("Task not found")
+		const { historyItem, taskDirPath } = entry
 		const apiConversationHistoryFilePath = path.join(taskDirPath, GlobalFileNames.apiConversationHistory)
 		const uiMessagesFilePath = path.join(taskDirPath, GlobalFileNames.uiMessages)
 		let apiConversationHistory: Anthropic.MessageParam[] = []
@@ -3697,6 +4130,7 @@ export class AlphaProvider
 			}
 		}
 
+		if (this.taskSessions.isHistoryDeleting(id)) throw new Error("Task not found")
 		return {
 			historyItem,
 			taskDirPath,
@@ -3716,10 +4150,7 @@ export class AlphaProvider
 			// Descendants can be attached to the parent a few milliseconds before their
 			// HistoryItem is persisted. Aggregation already treats an absent descendant
 			// as zero cost, so use the non-throwing history index instead of getTaskWithId.
-			return (
-				this.taskHistoryStore.get(id) ??
-				(this.getGlobalState("taskHistory") ?? []).find((item) => item.id === id)
-			)
+			return this.taskHistoryStore.get(id) ?? this.getLegacyTaskHistoryItem(id)
 		})
 
 		return { historyItem, aggregatedCosts }
@@ -3744,14 +4175,9 @@ export class AlphaProvider
 				return true
 			}
 			if (!isCurrent()) return false
-			const entry = await this.taskHistoryStore.readExistingTask(id, () => {
-				if (this.context.globalState.get<boolean>("taskHistoryMigratedToFiles")) return undefined
-				const legacy = this.context.globalState.get<HistoryItem[]>("taskHistory")
-				return Array.isArray(legacy) ? legacy.find((item) => item?.id === id) : undefined
-			})
+			const { historyItem } = await this.getTaskWithId(id, { includeApiConversationHistory: false })
 			if (!isCurrent()) return false
-			if (!entry || this.taskSessions.isHistoryDeleting(id)) throw new Error("Task not found")
-			await this.createTaskWithHistoryItem(entry.historyItem, {
+			await this.createTaskWithHistoryItem(historyItem, {
 				requireExplicitResume: true,
 				preserveExisting: true,
 				navigationGeneration: generation,
@@ -3771,7 +4197,6 @@ export class AlphaProvider
 	): Promise<boolean> {
 		const alreadySelected = id === this.getCurrentTask()?.taskId
 		const generation = ++this.taskNavigationGeneration
-		this.pendingHistoryOpen = { id, generation }
 		const isCurrentWebview = request?.isCurrentWebview ?? (() => true)
 		const stillCurrent = () => !this._disposed && generation === this.taskNavigationGeneration && isCurrentWebview()
 		let task: Task | undefined
@@ -3781,9 +4206,7 @@ export class AlphaProvider
 		}
 		const reportSuperseded = async (): Promise<false> => {
 			// Legacy receipts share a task key. Only correlated receipts can always settle their own controls.
-			const reopeningSameTask =
-				this.pendingHistoryOpen?.id === id && this.pendingHistoryOpen.generation !== generation
-			if (request || (!reopeningSameTask && !this.isTaskSelected(id))) await postResult(false)
+			if (request || !this.isTaskSelected(id)) await postResult(false)
 			return false
 		}
 		let publishTranscript = false
@@ -3832,8 +4255,6 @@ export class AlphaProvider
 			if (!ownsOpen()) return reportSuperseded()
 			await postResult(false)
 			throw error
-		} finally {
-			if (this.pendingHistoryOpen?.generation === generation) this.pendingHistoryOpen = undefined
 		}
 	}
 
@@ -3847,10 +4268,21 @@ export class AlphaProvider
 	}
 
 	async exportTaskWithId(id: string) {
-		await this.taskHistoryStoreReady
-		const { historyItem, apiConversationHistory } = await this.getTaskWithId(id)
+		let historyItem: HistoryItem
+		let apiConversationHistory: ApiMessage[]
+		try {
+			await this.taskHistoryStoreReady
+			const entry = await this.lookupTaskHistory(id)
+			if (!entry) throw new Error("Task not found")
+			historyItem = entry.historyItem
+			apiConversationHistory = await readThreadApiMessagesFromDirectory(id, entry.taskDirPath)
+			if (this.taskSessions.isHistoryDeleting(id)) throw new Error("Task not found")
+		} catch {
+			void vscode.window.showErrorMessage(t("common:tasks.history_export_read_failed"))
+			return
+		}
 		const fileName = getTaskFileName(historyItem.ts)
-		const defaultUri = await resolveDefaultSaveUri(this.contextProxy, "lastTaskExportPath", fileName, {
+		const defaultUri = resolveDefaultSaveUri(this.contextProxy, "lastTaskExportPath", fileName, {
 			useWorkspace: false,
 			fallbackDir: path.join(os.homedir(), "Downloads"),
 		})
@@ -4160,7 +4592,9 @@ export class AlphaProvider
 		await this.postStateToWebview()
 	}
 
-	async postStateToWebview(options: { deferTaskHistory?: boolean } = {}) {
+	async postStateToWebview(options: { deferTaskHistory?: boolean; isCurrentWebview?: () => boolean } = {}) {
+		const isCurrentWebview = options.isCurrentWebview ?? (() => true)
+		if (!isCurrentWebview()) return
 		const navigationGeneration = this.taskNavigationGeneration
 		const currentView = this.currentView
 		const webview = this.view
@@ -4176,6 +4610,7 @@ export class AlphaProvider
 		const messageQueueSeq = ++this.messageQueueSeq
 		const currentTaskTodosSeq = ++this.currentTaskTodosSeq
 		const state = await this.getStateToPostToWebview(deferTaskHistory ? { includeTaskHistory: false } : {})
+		if (!isCurrentWebview()) return
 		Object.assign(state, { alphaMessagesSeq, taskStateSeq, messageQueueSeq, currentTaskTodosSeq })
 		const selectionIsCurrent =
 			navigationGeneration === this.taskNavigationGeneration &&
@@ -4210,6 +4645,7 @@ export class AlphaProvider
 			)
 		}
 		await Promise.all(publications)
+		if (!isCurrentWebview()) return
 		await this.restoreSupersededManagedAgentTree(
 			state.managedAgentTree,
 			taskStateSeq,
@@ -4219,12 +4655,12 @@ export class AlphaProvider
 		if (deferTaskHistory) {
 			void this.taskHistoryStoreReady
 				.then(async () => {
-					if (this._disposed || this.view !== webview) return
+					if (this._disposed || this.view !== webview || !isCurrentWebview()) return
 					if (this.taskNavigationGeneration !== navigationGeneration || this.currentView !== currentView) {
 						await this.broadcastTaskHistoryUpdate()
 						return
 					}
-					await this.postStateToWebview()
+					await this.postStateToWebview({ isCurrentWebview })
 				})
 				.catch((error) => {
 					this.log(
@@ -4368,6 +4804,8 @@ export class AlphaProvider
 		delivery: AssistantPreviewDelivery,
 		first: TaskMessagePost | TaskMetadataPost,
 	): Promise<void> {
+		const navigationGeneration = this.taskNavigationGeneration
+		const deliveryEpoch = this.transcriptDeliveryEpoch
 		try {
 			if (first.type === "taskMetadataUpdated") await this.postMessageToWebview(first)
 			else await this.postLocalTaskMessage(first)
@@ -4381,7 +4819,17 @@ export class AlphaProvider
 					// Several background tasks can share a compact metadata refresh.
 					if (metadata === "resync") this.queueCompactLifecycleState()
 					else await this.postMessageToWebview(metadata)
-				} else if (pending !== "resync" && pending.alphaMessagesSeq === this.alphaMessagesSeq) {
+				} else if (
+					pending !== "resync" &&
+					(pending.alphaMessagesSeq === this.alphaMessagesSeq ||
+						(navigationGeneration === this.taskNavigationGeneration &&
+							deliveryEpoch === this.transcriptDeliveryEpoch &&
+							this.isTaskSelected(pending.taskId) &&
+							pending.liveTask?.transcriptRevision !== undefined &&
+							pending.liveTask.transcriptRevision ===
+								this.taskSessions.getTranscriptRevision(pending.taskId)))
+				) {
+					// A background row advances the wire sequence without changing the selected transcript.
 					await this.postLocalTaskMessage(pending)
 				} else {
 					// A newer publication can supersede a buffered row's wire sequence. Rehydrate the current selection.
@@ -4661,9 +5109,7 @@ export class AlphaProvider
 		try {
 			const journal = await this.getAgentLifecycleJournal(eventInput.taskId)
 			const receipt = await journal.append(eventInput, { durable: options.durable === true })
-			projection = receipt.replayed
-				? this.agentLifecycleProjector.ingestSnapshot(receipt.snapshot)
-				: this.agentLifecycleProjector.ingestEvent(receipt.event)
+			projection = this.agentLifecycleProjector.ingestJournalReceipt(receipt)
 
 			// A synchronous compatibility caller may have advanced the in-memory
 			// projector independently of the journal. The journal is authoritative
@@ -4921,22 +5367,26 @@ export class AlphaProvider
 	 * full refresh follow in the background.
 	 */
 	async postTaskStateToWebview(
-		options: { clearManagedAgentTree?: boolean; includeTranscript?: boolean } = {},
+		options: {
+			clearManagedAgentTree?: boolean
+			transcript?: "full" | "clear" | "preserve"
+			post?: (message: ExtensionMessage) => Promise<void>
+		} = {},
 	): Promise<void> {
 		const navigationGeneration = this.taskNavigationGeneration
 		const currentView = this.currentView
 		const deliveryEpoch = this.transcriptDeliveryEpoch
 		const activeTaskId = this.getActiveTaskId()
 		const currentTaskId = currentView.type === "task" ? currentView.taskId : undefined
+		const transcript = options.transcript ?? "full"
 		const transcriptRevision =
-			options.includeTranscript === false || !currentTaskId
-				? undefined
-				: this.taskSessions.markTranscriptChanged(currentTaskId)
-		const alphaMessagesSeq = ++this.alphaMessagesSeq
+			transcript === "full" && currentTaskId ? this.taskSessions.markTranscriptChanged(currentTaskId) : undefined
+		const alphaMessagesSeq = transcript === "preserve" ? undefined : ++this.alphaMessagesSeq
 		const taskStateSeq = ++this.taskStateSeq
 		const messageQueueSeq = ++this.messageQueueSeq
 		const currentTaskTodosSeq = ++this.currentTaskTodosSeq
 		const currentTask = currentTaskId ? this.getLiveTask(currentTaskId) : undefined
+		const composerCwd = currentView.type === "newTaskDraft" ? getWorkspacePath() : (currentTask?.cwd ?? "")
 		let mode =
 			currentView.type === "newTaskDraft"
 				? this.newTaskDraftMode
@@ -4962,6 +5412,7 @@ export class AlphaProvider
 
 		const state: Partial<ExtensionState> = {
 			taskReasoning,
+			composerCwd,
 			apiConfiguration: currentTask?.apiConfiguration ?? this.getProviderSettingsSnapshot(),
 			currentApiConfigName:
 				currentTask?.taskApiConfigName ?? this.contextProxy.getValue("currentApiConfigName") ?? "default",
@@ -4974,7 +5425,12 @@ export class AlphaProvider
 			liveTaskIds: this.getLiveTaskIds(),
 			liveTasksById: this.getLiveTaskMetadata(),
 			agentLifecycleDegraded: this.getAgentLifecycleDegraded(),
-			alphaMessages: options.includeTranscript === false ? [] : (currentTask?.alphaMessages ?? []),
+			...(alphaMessagesSeq === undefined
+				? {}
+				: {
+						alphaMessages: transcript === "clear" ? [] : (currentTask?.alphaMessages ?? []),
+						alphaMessagesSeq,
+					}),
 			...(transcriptRevision !== undefined &&
 			currentTask &&
 			transcriptRevision === this.taskSessions.getTranscriptRevision(currentTask.taskId)
@@ -4982,7 +5438,6 @@ export class AlphaProvider
 				: {}),
 			messageQueue:
 				currentTask?.messageQueueService?.visibleMessages ?? currentTask?.messageQueueService?.messages,
-			alphaMessagesSeq,
 			taskStateSeq,
 			messageQueueSeq,
 			currentTaskTodosSeq,
@@ -4992,7 +5447,7 @@ export class AlphaProvider
 			state.managedAgentTree = undefined
 		}
 
-		await this.postTranscriptStateToWebview(state)
+		await this.postTranscriptStateToWebview(state, options.post)
 	}
 
 	private async postOpeningReadPreview(
@@ -5070,6 +5525,7 @@ export class AlphaProvider
 				alphaMessagesPreview: preview,
 				alphaMessagesSeq: ++this.alphaMessagesSeq,
 				taskStateSeq: ++this.taskStateSeq,
+				taskNavigationGeneration: this.taskNavigationGeneration,
 			},
 		})
 	}
@@ -5142,6 +5598,7 @@ export class AlphaProvider
 				state = metadata
 			}
 		}
+		if (state.taskStateSeq !== undefined) state = { ...state, taskNavigationGeneration: navigationGeneration }
 		const message: ExtensionMessage = { type: "state", state }
 		if (post) await post(message)
 		else await this.postMessageToWebview(message)
@@ -5228,6 +5685,7 @@ export class AlphaProvider
 			liveTasksById: this.getLiveTaskMetadata(),
 			agentLifecycleDegraded: this.getAgentLifecycleDegraded(),
 			taskStateSeq: ++this.taskStateSeq,
+			taskNavigationGeneration: navigationGeneration,
 		}
 		if (currentTask) {
 			state.currentTaskId = currentTask.taskId
@@ -5319,7 +5777,12 @@ export class AlphaProvider
 		const currentTaskTodosSeq = ++this.currentTaskTodosSeq
 		const state = await this.getStateToPostToWebview({ includeTaskHistory: false })
 		if (navigationGeneration !== this.taskNavigationGeneration || currentView !== this.currentView) return
-		Object.assign(state, { taskStateSeq, messageQueueSeq, currentTaskTodosSeq })
+		Object.assign(state, {
+			taskStateSeq,
+			taskNavigationGeneration: navigationGeneration,
+			messageQueueSeq,
+			currentTaskTodosSeq,
+		})
 		const { alphaMessages: _omitMessages, taskHistory: _omitHistory, ...rest } = state
 		await this.postMessageToWebview({ type: "state", state: rest })
 		await this.restoreSupersededManagedAgentTree(
@@ -5377,6 +5840,9 @@ export class AlphaProvider
 			approvalMode: shouldDeriveApprovalFlags(settings) ? migrateApprovalMode(settings) : undefined,
 			approvalModeBypassAcknowledged: settings.approvalModeBypassAcknowledged === true,
 			...resolveApprovalFlags(settings),
+			// Each task derives these optional grants from its own approval mode and the saved preferences.
+			alwaysAllowWriteProtected: settings.alwaysAllowWriteProtected === true,
+			alwaysAllowMcp: settings.alwaysAllowMcp === true,
 		}
 	}
 
@@ -5678,6 +6144,9 @@ export class AlphaProvider
 	}
 
 	async getStateToPostToWebview(options: { includeTaskHistory?: boolean } = {}): Promise<ExtensionState> {
+		const view = this.currentView
+		const modeWorkspacePath =
+			(view.type === "task" ? this.getLiveTask(view.taskId)?.cwd : undefined) ?? getWorkspacePath()
 		// History and saved-task projections require completed migration/recovery.
 		// A new draft that omits history reads no saved task state and can render first.
 		if (options.includeTaskHistory !== false || this.currentView.type !== "newTaskDraft") {
@@ -5766,7 +6235,7 @@ export class AlphaProvider
 			includeCurrentCost,
 			maxGitStatusFiles,
 			lockApiConfigAcrossModes,
-		} = await this.getState({ includeTaskHistory: false, includeScheduledTasks: false })
+		} = await this.getState({ includeTaskHistory: false, includeScheduledTasks: false, modeWorkspacePath })
 
 		const mergedAllowedCommands = this.mergeAllowedCommands(allowedCommands)
 		const mergedDeniedCommands = this.mergeDeniedCommands(deniedCommands)
@@ -5780,6 +6249,7 @@ export class AlphaProvider
 		const newTaskDraftMode = this.newTaskDraftMode
 		const activeTaskId = this.getActiveTaskId()
 		const currentTask = currentView.type === "task" ? this.getLiveTask(currentView.taskId) : undefined
+		const composerCwd = currentView.type === "newTaskDraft" ? getWorkspacePath() : (currentTask?.cwd ?? "")
 		const currentTaskAutoApprovalRestricted =
 			currentTask?.taskKind === "subagent"
 				? isSubagentApprovalNarrowerThanParent(
@@ -5820,7 +6290,6 @@ export class AlphaProvider
 			// A missing/unreadable saved profile cannot lend a fresh version to older task settings.
 			this.log("[SettingsProviderProfile] snapshot_unavailable")
 		}
-		const scheduledTaskState = this.scheduledTaskService?.getState()
 		const orchestrationSettings = resolveSubagentOrchestrationSettings({
 			maxConcurrentSubagents,
 		})
@@ -5837,9 +6306,11 @@ export class AlphaProvider
 			}
 		}
 
+		const taskReasoning = await this.getReasoningProjection(currentTask)
+		const scheduledTaskState = this.scheduledTaskService?.getState()
 		return {
 			version: this.context.extension?.packageJSON?.version ?? "",
-			taskReasoning: await this.getReasoningProjection(currentTask),
+			taskReasoning,
 			apiConfiguration: currentTaskApiConfiguration,
 			settingsProviderProfile,
 			customInstructions,
@@ -5876,6 +6347,7 @@ export class AlphaProvider
 			uriScheme: vscode.env.uriScheme,
 			currentTaskId: currentTask?.taskId,
 			currentView,
+			composerCwd,
 			currentTaskAutoApprovalRestricted,
 			activeTaskId,
 			liveTaskIds: this.getLiveTaskIds(),
@@ -5980,7 +6452,7 @@ export class AlphaProvider
 	 * https://www.eliostruyf.com/devhack-code-extension-storage-options/
 	 */
 
-	private getProviderSettingsSnapshot(): ProviderSettings {
+	public getProviderSettingsSnapshot(): ProviderSettings {
 		const providerSettings = this.contextProxy.getProviderSettings()
 
 		if (!providerSettings.apiProvider) {
@@ -5993,19 +6465,20 @@ export class AlphaProvider
 	async getState({
 		includeTaskHistory = true,
 		includeScheduledTasks = true,
-	}: { includeTaskHistory?: boolean; includeScheduledTasks?: boolean } = {}): Promise<
+		modeWorkspacePath,
+	}: { includeTaskHistory?: boolean; includeScheduledTasks?: boolean; modeWorkspacePath?: string } = {}): Promise<
 		Omit<
 			ExtensionState,
 			"alphaMessages" | "renderContext" | "hasOpenedModeSelector" | "version" | "shouldShowAnnouncement"
 		>
 	> {
 		const stateValues = this.contextProxy.getValues()
-		const customModes = await this.customModesManager.getCustomModes()
+		// Keep the selected profile name and its provider settings in the same state snapshot.
+		const providerSettings = this.getProviderSettingsSnapshot()
+		const customModes = await this.customModesManager.getCustomModes(modeWorkspacePath)
 		// Full projections capture schedules later, after asynchronous task metadata resolves.
 		const scheduledTaskState = includeScheduledTasks ? this.scheduledTaskService?.getState() : undefined
 
-		// Build the apiConfiguration object combining state values and secrets.
-		const providerSettings = this.getProviderSettingsSnapshot()
 		const approval = this.projectApprovalSettings(stateValues)
 		const orchestrationSettings = resolveSubagentOrchestrationSettings({
 			maxConcurrentSubagents: stateValues.maxConcurrentSubagents,
@@ -6202,18 +6675,30 @@ export class AlphaProvider
 	 * @param item The history item to update or add
 	 * @param options.broadcast Whether to broadcast the updated history to the webview (default: true)
 	 * @param options.preserveMode Retain durable mode unless this write owns an explicit user mode change.
+	 * @param options.preserveProfileBinding Retain the durable provider profile during ordinary transcript saves.
 	 * @returns The updated task history array
 	 */
 	async updateTaskHistory(
 		item: HistoryItem,
-		options: { broadcast?: boolean; preserveMode?: boolean } = {},
+		options: {
+			broadcast?: boolean
+			preserveMode?: boolean
+			preserveProfileBinding?: boolean
+			approvalSelectionGuard?: () => boolean
+		} = {},
 	): Promise<HistoryItem[]> {
-		const { broadcast = true, preserveMode = true } = options
+		const { broadcast = true, preserveMode = true, preserveProfileBinding = false } = options
 		const previousItem = this.taskHistoryStore.get(item.id)
 
-		const history = preserveMode
-			? await this.taskHistoryStore.upsert(item, { preserveMode: true })
-			: await this.taskHistoryStore.updateMode(item)
+		const history = options.approvalSelectionGuard
+			? await this.taskHistoryStore.updateApprovalMode(item, options.approvalSelectionGuard)
+			: preserveMode
+				? await this.taskHistoryStore.upsert(item, {
+						preserveMode: true,
+						preserveProfileBinding,
+						preserveApprovalMode: true,
+					})
+				: await this.taskHistoryStore.updateMode(item)
 		this.recentTasksCache = undefined
 
 		if (broadcast) await this.publishTaskHistoryUpdate(item.id, previousItem)
@@ -6255,6 +6740,8 @@ export class AlphaProvider
 
 	private enqueueGlobalStateWriteThrough(source: string): Promise<void> {
 		const write = this.globalStateWriteThroughQueue.then(async () => {
+			// Preserve the legacy source when startup could only migrate some entries.
+			if (!this.legacyTaskHistoryMigrationComplete) return
 			// Snapshot at execution time, not enqueue time, so a final queued flush
 			// cannot be overwritten later by an older in-flight compatibility write.
 			const items = compactTaskHistoryForGlobalState(this.taskHistoryStore.getAll())
@@ -6331,9 +6818,10 @@ export class AlphaProvider
 	}
 
 	public async setValue<K extends keyof AlphaCodeSettings>(key: K, value: AlphaCodeSettings[K]) {
+		const memoryTask = key === "memorySettings" ? this.getCurrentTask() : undefined
 		if (key === "memorySettings") this.memorySettingsSnapshot ??= this.getMemorySettings()
 		await this.contextProxy.setValue(key, value)
-		if (key === "memorySettings") await this.refreshMemorySettings()
+		if (key === "memorySettings") await this.refreshMemorySettings(memoryTask)
 		if (key === "maxConcurrentTasks") {
 			this.setMaxConcurrentTasks(
 				(value as AlphaCodeSettings["maxConcurrentTasks"]) ?? DEFAULT_MAX_CONCURRENT_TASKS,
@@ -6349,12 +6837,114 @@ export class AlphaProvider
 		return this.contextProxy.getValues()
 	}
 
-	public async setValues(values: AlphaCodeSettings) {
+	public async setConfiguration(values: AlphaCodeSettings): Promise<void> {
+		const parsed = alphaCodeSettingsSchema.safeParse(values)
+		if (!parsed.success) {
+			const fields = parsed.error.issues.map(({ path }) => path.join(".") || "configuration")
+			throw new Error(`Invalid Alpha configuration: ${fields.join(", ")}`)
+		}
+		const { currentApiConfigName: requestedProfile, ...projectedSettings } = parsed.data
+		if (projectedSettings.mode !== undefined) assertPrimaryMode(projectedSettings.mode)
+		if (requestedProfile !== undefined && !requestedProfile.trim()) {
+			throw new Error("The provider profile name must not be blank")
+		}
+		// Profile metadata is projected from storage. An earlier settings snapshot cannot republish it.
+		delete projectedSettings.listApiConfigMeta
+		const profileKeys = PROVIDER_SETTINGS_KEYS.filter(
+			(key) => !Object.hasOwn(codebaseIndexProviderSchema.shape, key),
+		)
+		const patchKeys = profileKeys.filter((key) => Object.hasOwn(projectedSettings, key))
+		const profilePatch: ProviderSettings = Object.fromEntries(patchKeys.map((key) => [key, projectedSettings[key]]))
+		for (const key of patchKeys) delete projectedSettings[key]
+		const memoryChanged = Object.hasOwn(projectedSettings, "memorySettings")
+		const task =
+			patchKeys.length || requestedProfile !== undefined || memoryChanged ? this.getCurrentTask() : undefined
+		await this.enqueueConfiguration(async () => {
+			if (patchKeys.length || requestedProfile !== undefined) {
+				const selectedName = this.getValue("currentApiConfigName") ?? "default"
+				const name = requestedProfile ?? selectedName
+				const current = name === selectedName ? this.contextProxy.getProviderSettings() : undefined
+				const preserveFakeAiCallback = (saved: ProviderSettings): ProviderSettings =>
+					saved.apiProvider === "fake-ai" &&
+					current?.apiProvider === "fake-ai" &&
+					current.fakeAi !== undefined &&
+					getSubagentRouteModelId(saved) === getSubagentRouteModelId(current)
+						? { ...saved, fakeAi: current.fakeAi }
+						: saved
+				let configuration: ProviderSettings
+				if (patchKeys.length) {
+					const profiles = await this.providerSettingsManager.listConfig()
+					const entry = profiles.find((profile) => profile.name === name)
+					const saved = entry && (await this.providerSettingsManager.getProfileSnapshot({ id: entry.id }))
+					if (!saved && requestedProfile !== undefined && profilePatch.apiProvider === undefined) {
+						// Existing API clients can provision a named profile with an explicit provider.
+						throw new Error("The requested provider profile was not found")
+					}
+					const draft: ProviderSettings = {
+						...(saved?.configuration.apiProvider
+							? preserveFakeAiCallback(saved.configuration)
+							: { ...current, ...saved?.configuration }),
+						...profilePatch,
+					}
+					if (requestedProfile !== undefined) assertSupportedApiProvider(draft.apiProvider)
+					const target: ProviderProfileSaveTarget | ProviderProfileCreateTarget = saved
+						? { id: saved.id, expectedName: name, expectedVersion: saved.version }
+						: { name, createOnly: true }
+					const committed = await this.providerSettingsManager.saveConfig(target, draft, { activate: true })
+					configuration = committed.configuration
+				} else {
+					const {
+						name: _name,
+						id: _id,
+						...activated
+					} = await this.providerSettingsManager.activateProfile({ name })
+					configuration = preserveFakeAiCallback(activated)
+				}
+				const entries = await this.providerSettingsManager.listConfig()
+				// Clear fields omitted from the committed chat profile, including old credentials.
+				await this.contextProxy.setValues({
+					...Object.fromEntries(
+						profileKeys
+							.filter(
+								(key) =>
+									Object.hasOwn(configuration, key) || this.contextProxy.getValue(key) !== undefined,
+							)
+							.map((key) => [key, configuration[key]]),
+					),
+					currentApiConfigName: name,
+					listApiConfigMeta: entries,
+				})
+				if (task && task.taskKind !== "subagent" && this.getLiveTask(task.taskId) === task) {
+					const history = this.taskHistoryStore.get(task.taskId) ?? this.getLegacyTaskHistoryItem(task.taskId)
+					const hasModelOverride = history?.threadModelRoute || history?.threadModelOverride
+					const followsActiveProfile =
+						(!task.taskApiConfigName || task.taskApiConfigName === name) && !hasModelOverride
+					if (requestedProfile !== undefined || followsActiveProfile) {
+						this.updateTaskApiHandlerIfNeeded(configuration, { task })
+						if (task.taskApiConfigName !== name || hasModelOverride) {
+							await this.persistStickyProviderProfileToCurrentTask(name, task)
+						}
+					}
+				}
+			}
+			await applyConfigurationRuntimeSettings(this, projectedSettings, memoryChanged ? (task ?? null) : undefined)
+			try {
+				await this.postStateToWebview()
+			} catch {
+				this.log("[Configuration] state_publication_failed")
+			}
+		})
+	}
+
+	public async setValues(values: AlphaCodeSettings, memoryTask?: Task | null) {
 		if (values.mode !== undefined) assertPrimaryMode(values.mode)
 		const memoryChanged = Object.hasOwn(values, "memorySettings")
-		if (memoryChanged) this.memorySettingsSnapshot ??= this.getMemorySettings()
+		if (memoryChanged) {
+			if (memoryTask === undefined) memoryTask = this.getCurrentTask()
+			this.memorySettingsSnapshot ??= this.getMemorySettings()
+		}
 		await this.contextProxy.setValues(values)
-		if (memoryChanged) await this.refreshMemorySettings()
+		if (memoryChanged) await this.refreshMemorySettings(memoryTask)
 		if (values.maxConcurrentTasks !== undefined) {
 			this.setMaxConcurrentTasks(values.maxConcurrentTasks)
 		}
@@ -6363,6 +6953,7 @@ export class AlphaProvider
 	// dev
 
 	async resetState() {
+		const memoryTask = this.getCurrentTask()
 		const answer = await vscode.window.showInformationMessage(
 			t("common:confirmation.reset_state"),
 			{ modal: true },
@@ -6375,7 +6966,7 @@ export class AlphaProvider
 
 		await ChatGptAuthService.tryGetInstance()?.resetAccounts()
 		await this.contextProxy.resetAllState()
-		await this.refreshMemorySettings()
+		await this.refreshMemorySettings(memoryTask)
 		await this.providerSettingsManager.resetAllConfigs()
 		await this.customModesManager.resetCustomModes()
 		await this.removeTaskFromStack()
@@ -6410,6 +7001,10 @@ export class AlphaProvider
 		return this.isViewLaunched
 	}
 
+	get isDisposed() {
+		return this._disposed
+	}
+
 	waitForWebviewLaunch(timeoutMs: number, { requireVisible = false } = {}): Promise<boolean> {
 		const ready = () => this.isViewLaunched && (!requireVisible || this.view?.visible === true)
 		if (this._disposed || ready()) return Promise.resolve(!this._disposed)
@@ -6426,6 +7021,62 @@ export class AlphaProvider
 			}
 			const timer = setTimeout(() => finish(false), timeoutMs)
 			waiters.add(check)
+		})
+	}
+
+	public async requestWorktreeDraft(isMarkerCurrent: () => boolean): Promise<boolean> {
+		await vscode.commands.executeCommand(`${AlphaProvider.sideBarId}.focus`)
+		if (!(await this.waitForWebviewLaunch(5_000, { requireVisible: true }))) return false
+		const view = this.view
+		if (!view?.visible || !isMarkerCurrent()) return false
+
+		this.worktreeDraftRequest?.finish(false)
+		const requestId = crypto.randomUUID()
+		const generation = this.taskNavigationGeneration
+		const isCurrent = () =>
+			this.worktreeDraftRequest?.requestId === requestId &&
+			!this._disposed &&
+			this.view === view &&
+			view.visible &&
+			isMarkerCurrent()
+		const post = async (message: ExtensionMessage) => {
+			if (!isCurrent() || !(await view.webview.postMessage(message))) {
+				throw new Error("Worktree draft could not be delivered to its sidebar")
+			}
+		}
+		let decided = false
+		return new Promise<boolean>((resolve) => {
+			const finish = (opened: boolean) => {
+				if (this.worktreeDraftRequest?.requestId !== requestId) return
+				clearTimeout(timeout)
+				this.worktreeDraftRequest = undefined
+				resolve(opened)
+			}
+			const timeout = setTimeout(() => finish(false), 5_000)
+			this.worktreeDraftRequest = {
+				requestId,
+				finish,
+				apply: async (accepted) => {
+					if (decided) return
+					decided = true
+					try {
+						if (!accepted || !isCurrent() || this.taskNavigationGeneration !== generation) {
+							finish(false)
+							return
+						}
+						await this.startBlankTask({ isCurrent, post })
+						finish(
+							isCurrent() &&
+								this.taskNavigationGeneration === generation + 1 &&
+								this.currentView.type === "newTaskDraft",
+						)
+					} catch (error) {
+						finish(false)
+						throw error
+					}
+				},
+			}
+			void post({ type: "requestWorktreeDraft", requestId }).catch(() => finish(false))
 		})
 	}
 
@@ -6540,47 +7191,38 @@ export class AlphaProvider
 	 * Updates the code index status subscription to listen to the current workspace manager
 	 */
 	private updateCodeIndexStatusSubscription(): void {
-		// Get the current workspace manager
-		const currentManager = this.getCurrentWorkspaceCodeIndexManager()
+		const view = this.view
+		if (this._disposed || !view) return
+		const workspacePath = getNativeWorkspaceFolder()?.uri.fsPath
+		const manager = this.getCurrentWorkspaceCodeIndexManager()
+		const previous = this.codeIndexStatus
+		if (previous?.view === view && previous.workspacePath === workspacePath && previous.manager === manager) return
 
-		// If the manager hasn't changed, no need to update subscription
-		if (currentManager === this.codeIndexManager) {
-			return
-		}
-
-		// Dispose the old subscription if it exists
-		if (this.codeIndexStatusSubscription) {
-			this.codeIndexStatusSubscription.dispose()
-			this.codeIndexStatusSubscription = undefined
-		}
-
-		// Update the current workspace manager reference
-		this.codeIndexManager = currentManager
-
-		// Subscribe to the new manager's progress updates if it exists
-		if (currentManager) {
-			this.codeIndexStatusSubscription = currentManager.onProgressUpdate((update: IndexProgressUpdate) => {
-				// Only send updates if this manager is still the current one
-				if (currentManager === this.getCurrentWorkspaceCodeIndexManager()) {
-					// Get the full status from the manager to ensure we have all fields correctly formatted
-					const fullStatus = currentManager.getCurrentStatus()
-					this.postMessageToWebview({
-						type: "indexingStatusUpdate",
-						values: fullStatus,
-					})
-				}
-			})
-
-			if (this.view) {
-				this.webviewDisposables.push(this.codeIndexStatusSubscription)
-			}
-
-			// Send initial status for the current workspace
-			this.postMessageToWebview({
+		const binding: NonNullable<AlphaProvider["codeIndexStatus"]> = { view, workspacePath, manager }
+		this.codeIndexStatus = binding
+		previous?.subscription?.dispose()
+		binding.subscription = manager?.onProgressUpdate(() => {
+			if (
+				this.codeIndexStatus !== binding ||
+				this.view !== view ||
+				!arePathsEqual(getNativeWorkspaceFolder()?.uri.fsPath, workspacePath)
+			)
+				return
+			void this.postMessageToWebview({
 				type: "indexingStatusUpdate",
-				values: currentManager.getCurrentStatus(),
+				values: manager.getCurrentStatus(),
 			})
-		}
+		})
+		void this.postMessageToWebview({
+			type: "indexingStatusUpdate",
+			codeIndexWorkspaceSelected: true,
+			values: manager?.getCurrentStatus() ?? {
+				systemStatus: "Standby",
+				message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
+				processedItems: 0,
+				totalItems: 0,
+			},
+		})
 	}
 
 	/**
@@ -6654,14 +7296,16 @@ export class AlphaProvider
 		taskId: string,
 		tokenUsage: TokenUsage,
 		toolUsage: ToolUsage,
-		options: { rootAlreadyPrepared?: boolean } = {},
+		options: { rootAlreadyPrepared?: boolean; isSubtask?: boolean } = {},
 	): Promise<void> {
 		// Task publishes its primary completion event only after this exact durable
 		// root transition has succeeded. Repeating it here adds a second full store
 		// transaction and lets that stale async completion race a new Running event.
 		if (!options.rootAlreadyPrepared) await this.prepareTaskCompletionLifecycle(taskId)
 		this.markTaskLifecycle(taskId, TaskLifecycleState.Completed)
-		this.emit(AlphaCodeEventName.TaskCompleted, taskId, tokenUsage, toolUsage)
+		this.emit(AlphaCodeEventName.TaskCompleted, taskId, tokenUsage, toolUsage, {
+			isSubtask: options.isSubtask ?? false,
+		})
 	}
 
 	/**
@@ -6744,7 +7388,9 @@ export class AlphaProvider
 		)
 		if (!completion || !completedSuccessfully) return
 		try {
-			this.emit(AlphaCodeEventName.TaskCompleted, taskId, completion.tokenUsage, completion.toolUsage)
+			this.emit(AlphaCodeEventName.TaskCompleted, taskId, completion.tokenUsage, completion.toolUsage, {
+				isSubtask: true,
+			})
 		} catch (error) {
 			this.log(`Failed to notify listeners of managed task ${taskId} completion: ${String(error)}`)
 		}
@@ -6860,6 +7506,22 @@ export class AlphaProvider
 		return this.taskNavigationGeneration
 	}
 
+	public captureNativeChatInputTarget(): NativeChatInputTarget | undefined {
+		const view = this.currentView
+		if (view.type === "newTaskDraft") {
+			return view.draftId ? { kind: "draft", draftId: view.draftId } : undefined
+		}
+		const task = this.getActiveTask()
+		if (!task || task.taskId !== view.taskId) return
+		return {
+			kind: "task",
+			taskId: task.taskId,
+			instanceId: task.instanceId,
+			turnId: task.captureMessageTurn()?.turnId ?? this.getAgentLifecycleSnapshot(task.taskId)?.turnId,
+			askMessageTs: task.getActiveAskTimestamp(),
+		}
+	}
+
 	public getCurrentTask(): Task | undefined {
 		return this.getActiveTask()
 	}
@@ -6919,17 +7581,20 @@ export class AlphaProvider
 		objective: string,
 		workspaceMode: CrossTaskWorkspaceMode,
 		signal?: AbortSignal,
-		options?: IndependentTaskModelSelection & { title?: string; notifyOnCompletion?: boolean },
+		options?: IndependentTaskModelSelection & {
+			title?: string
+			notifyOnCompletion?: boolean
+			sourceStepMode?: string
+		},
 	): Promise<CrossTaskRecord> {
 		this.assertCrossTaskRoot(parent)
-		if (
-			!isExplicitIndependentTaskRequest(
-				extractUserRequestText(
-					parent.apiConversationHistory,
-					parent.orchestrationParentTaskId ? undefined : parent.metadata?.task,
-				),
-			)
-		) {
+		const handoff = getChatHandoffIntent(
+			extractUserRequestText(
+				parent.apiConversationHistory,
+				parent.orchestrationParentTaskId ? undefined : parent.metadata?.task,
+			),
+		)
+		if (!handoff.createThread) {
 			throw new Error("Creating a separate task requires an explicit user request for a new task or thread")
 		}
 		const throwIfCancelled = () => {
@@ -6956,7 +7621,8 @@ export class AlphaProvider
 		}
 
 		const taskApprovalMode = parent.getTaskApprovalMode()
-		const taskMode = await parent.getTaskMode()
+		// A Plan call retains its restrictions if the source switches to Code while approval is pending.
+		const taskMode = options?.sourceStepMode === planModeSlug ? planModeSlug : await parent.getTaskMode()
 		const modelRoute = await this.resolveIndependentThreadModelRoute(
 			parent,
 			undefined,
@@ -6999,6 +7665,7 @@ export class AlphaProvider
 				subagentDelegationPolicy: structuredClone(parent.subagentDelegationPolicy),
 				subagentDelegationExplicitlyEnabled: parent.subagentDelegationExplicitlyEnabled,
 				orchestrationParentTaskId: parent.taskId,
+				initialHandoffDelegation: handoff.delegateInNewChat,
 				orchestrationNotifyCompletion: options?.notifyOnCompletion !== false,
 				orchestrationWorkspaceMode: workspaceMode,
 				...(worktree
@@ -7551,6 +8218,7 @@ export class AlphaProvider
 				task.off(AlphaCodeEventName.TaskAborted, onAborted)
 				task.off(AlphaCodeEventName.TaskInteractive, onWaiting)
 				task.off(AlphaCodeEventName.TaskResumable, onWaiting)
+				task.off(AlphaCodeEventName.TaskIdle, checkWaitBoundary)
 			}
 			const finish = (kind: "changed" | "timeout" | "cancelled", lifecycle?: CrossTaskLifecycle) => {
 				if (settled) return
@@ -7595,21 +8263,24 @@ export class AlphaProvider
 			const onCompleted = () => finish("changed", "completed")
 			const onAborted = () => finish("changed", task.abortReason === "streaming_failed" ? "failed" : "closed")
 			const onWaiting = () => finish("changed", "waiting")
+			const checkWaitBoundary = () => {
+				if (settled || this.getLiveTask(taskId) !== task) return
+				const lifecycle = this.getCrossTaskLifecycle(this.taskHistoryStore.get(taskId), task)
+				if (this.isCrossTaskWaitBoundary(lifecycle)) finish("changed", lifecycle)
+			}
 			const onAbort = () => finish("cancelled")
 
 			task.once(AlphaCodeEventName.TaskCompleted, onCompleted)
 			task.once(AlphaCodeEventName.TaskAborted, onAborted)
 			task.once(AlphaCodeEventName.TaskInteractive, onWaiting)
 			task.once(AlphaCodeEventName.TaskResumable, onWaiting)
+			task.on(AlphaCodeEventName.TaskIdle, checkWaitBoundary)
 			signal?.addEventListener("abort", onAbort, { once: true })
 			timer = setTimeout(() => finish("timeout"), timeoutMs)
 			if (signal?.aborted) onAbort()
 			else if (task.isCompleted()) onCompleted()
 			else if (task.abort) onAborted()
-			else {
-				const latestLifecycle = this.getCrossTaskLifecycle(this.taskHistoryStore.get(taskId), task)
-				if (this.isCrossTaskWaitBoundary(latestLifecycle)) finish("changed", latestLifecycle)
-			}
+			else checkWaitBoundary()
 		})
 	}
 
@@ -8730,6 +9401,7 @@ export class AlphaProvider
 			return false
 		}
 		const previous = this.getActiveTask()
+		const sameSelection = this.isTaskSelected(taskId)
 		const task = this.taskSessions.focus(taskId)
 
 		if (!task || generation !== this.taskNavigationGeneration) {
@@ -8769,7 +9441,10 @@ export class AlphaProvider
 		if (generation !== this.taskNavigationGeneration) return false
 		// Acknowledge the switch without cloning the transcript. The transcript
 		// follows as its own sequenced patch, and settings refresh in the background.
-		await this.postTaskStateToWebview({ clearManagedAgentTree: true, includeTranscript: false })
+		await this.postTaskStateToWebview({
+			clearManagedAgentTree: true,
+			transcript: sameSelection ? "preserve" : "clear",
+		})
 		if (generation !== this.taskNavigationGeneration) return false
 		// showTaskWithId publishes the transcript after taskOpenResult. Direct
 		// callers still publish it here, after the lightweight switch.
@@ -8824,30 +9499,41 @@ export class AlphaProvider
 		this.newTaskDraftMode = defaultModeSlug
 	}
 
-	public async startBlankTask(): Promise<void> {
+	public async startBlankTask(request?: {
+		isCurrent: () => boolean
+		post: (message: ExtensionMessage) => Promise<void>
+	}): Promise<void> {
 		const generation = ++this.taskNavigationGeneration
-		const stillCurrent = () => generation === this.taskNavigationGeneration
+		const stillCurrent = () => generation === this.taskNavigationGeneration && (request?.isCurrent() ?? true)
+		const post = async (message: ExtensionMessage) => {
+			if (!stillCurrent()) return
+			if (request) await request.post(message)
+			else await this.postMessageToWebview(message)
+		}
 		// Finalization remains mandatory even when a newer navigation takes selection.
 		await this.finalizeActiveCompletionCandidate()
 		if (!stillCurrent()) return
 		const previous = this.getActiveTask()
 		this.taskSessions.clearFocus()
-		this.setCurrentView({ type: "newTaskDraft" })
+		this.setCurrentView({ type: "newTaskDraft", draftId: crypto.randomUUID() })
 		this.resetNewTaskDraftMode()
 		previous?.emit(AlphaCodeEventName.TaskUnfocused)
 		if (!stillCurrent()) return
-		await this.postMessageToWebview({
+		await post({
 			type: "action",
 			action: "chatButtonClicked",
 			values: { force: true },
 		})
 		if (!stillCurrent()) return
-		await this.postTaskStateToWebview({ clearManagedAgentTree: true })
+		await this.postTaskStateToWebview({
+			clearManagedAgentTree: true,
+			...(request ? { post } : {}),
+		})
 		if (!stillCurrent()) return
 		void this.postStateToWebview().catch((error) => {
 			this.log(`[startBlankTask] Background state refresh failed: ${String(error)}`)
 		})
-		await this.postMessageToWebview({ type: "invoke", invoke: "newChat" })
+		await post({ type: "invoke", invoke: "newChat" })
 	}
 
 	public getRecentTasks(): string[] {
@@ -8908,7 +9594,7 @@ export class AlphaProvider
 		options: ManagedCreateTaskOptions = {},
 		configuration: AlphaCodeSettings = {},
 	): Promise<Task> {
-		this.assertTaskAdmissionOpen()
+		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 		const parentOwner = parentTask ? this.getTaskOwner(parentTask.taskId) : undefined
 		if (parentOwner && parentOwner !== this) {
 			// Route before acquiring either provider's queue so opposite cross-view
@@ -8917,6 +9603,8 @@ export class AlphaProvider
 		}
 		const performanceSubmissionStartedAt =
 			process.env.ALPHA_TASK_OBSERVABILITY === "1" ? performance.now() : undefined
+		const modeWorkspacePath = options.workspacePath ?? parentTask?.cwd ?? getWorkspacePath()
+		const capturedOptions = parentTask ? options : { ...options }
 		const previousCreation = this.taskCreationQueue
 		let releaseCreation!: () => void
 		this.taskCreationQueue = new Promise<void>((resolve) => {
@@ -8924,38 +9612,145 @@ export class AlphaProvider
 		})
 		await previousCreation
 		try {
-			this.assertTaskAdmissionOpen()
-			return await this.createTaskUnderCreationLock(
-				text,
-				images,
-				parentTask,
-				options,
-				configuration,
-				performanceSubmissionStartedAt,
-			)
+			this.assertTaskAdmissionOpen(capturedOptions.isAdmissionCurrent)
+			const admit = () =>
+				this.createTaskUnderCreationLock(
+					text,
+					images,
+					parentTask,
+					capturedOptions,
+					configuration,
+					modeWorkspacePath,
+					performanceSubmissionStartedAt,
+				)
+			// Fresh roots can be submitted in two views. Keep their admission lane
+			// separate from the runtime lane used during failed-construction cleanup.
+			return await (!parentTask && capturedOptions.taskId !== undefined
+				? this.taskSessions.runOwnershipOperation(`\0fresh-task:${capturedOptions.taskId}`, admit)
+				: admit())
 		} finally {
 			releaseCreation()
 		}
 	}
 
-	private assertTaskAdmissionOpen(): void {
+	private assertTaskAdmissionOpen(isAdmissionCurrent?: () => boolean): void {
 		if (this._disposed) throw new Error("Cannot create a task in a disposed provider")
+		if (isAdmissionCurrent?.() === false) throw new Error("The chat draft is no longer selected")
+	}
+
+	private async checkFreshTaskStorage(taskId: string): Promise<() => void> {
+		const alreadyExists = new Error(`Task ${taskId} already exists`)
+		if (
+			this.getLiveTask(taskId) ||
+			this.taskSessions.isTaskAdmissionPending(taskId) ||
+			this.taskHistoryStore.get(taskId) ||
+			(!this.legacyTaskHistoryMigrationComplete && this.getLegacyTaskHistoryItem(taskId))
+		) {
+			throw alreadyExists
+		}
+		if (this.taskSessions.isHistoryDeleting(taskId)) throw new Error("Task history is being deleted")
+
+		const defaultStoragePath = this.contextProxy.globalStorageUri.fsPath
+		const configuredStoragePath = getStorageBasePathReadOnly(defaultStoragePath)
+		const storageBasePath = await getStorageBasePath(defaultStoragePath, { readOnly: true })
+		const assertStorageCurrent = () => {
+			if (getStorageBasePathReadOnly(defaultStoragePath) !== configuredStoragePath) {
+				throw new Error("Task storage changed during admission")
+			}
+		}
+		// The writer can fall back to the default root if custom storage is unavailable.
+		// Any occupied slot is protected, even if its history index entry is missing.
+		for (const basePath of new Set([storageBasePath, defaultStoragePath])) {
+			try {
+				await fs.lstat(resolveTaskDirectoryPath(basePath, taskId))
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+				throw error
+			}
+			throw alreadyExists
+		}
+		assertStorageCurrent()
+		return assertStorageCurrent
+	}
+
+	/** Resolve the API caller's route before opening or focusing a chat. */
+	public async resolveApiTaskConfiguration(configuration: AlphaCodeSettings = {}) {
+		await this.configurationQueue
+		const selectedName = this.getValue("currentApiConfigName") ?? "default"
+		const selected = configuration.currentApiConfigName ? undefined : this.getProviderProfileEntry(selectedName)
+		const resolved = await this.resolveTaskProfile(
+			configuration.currentApiConfigName || selectedName,
+			selectedName,
+			this.getProviderSettingsSnapshot(),
+			configuration,
+			selected,
+		)
+		return {
+			taskApiConfigName: resolved.taskApiConfigName,
+			apiConfiguration: configuration.apiProvider === undefined ? resolved.apiConfiguration : configuration,
+		}
+	}
+
+	private async resolveTaskProfile(
+		name: string,
+		selectedName: string,
+		current: ProviderSettings,
+		configuration: AlphaCodeSettings,
+		selected?: ProviderSettingsEntry,
+	): Promise<{ taskApiConfigName: string; apiConfiguration: ProviderSettings }> {
+		// A stale name can now refer to an unrelated saved profile. A remembered selection follows its ID.
+		const snapshot = selected?.id
+			? await this.providerSettingsManager.getProfileSnapshot({ id: selected.id }, { requireAvailable: true })
+			: undefined
+		const taskApiConfigName = snapshot?.name ?? name
+		const saved = snapshot ? snapshot.configuration : await this.providerSettingsManager.getAvailableProfile(name)
+		if (!saved?.apiProvider) {
+			if (snapshot && selected?.apiProvider)
+				throw new Error("The requested provider profile has no configured provider")
+			if (configuration.currentApiConfigName) {
+				await this.providerSettingsManager.assertProfileAvailable({ name })
+				if (name !== selectedName && configuration.apiProvider === undefined) {
+					throw new Error("The requested provider profile has no configured provider")
+				}
+			}
+			return { taskApiConfigName, apiConfiguration: current }
+		}
+
+		const savedFakeId = saved.apiProvider === "fake-ai" ? getSubagentRouteModelId(saved) : undefined
+		const selectedFakeAi =
+			name === selectedName &&
+			current.apiProvider === "fake-ai" &&
+			savedFakeId &&
+			getSubagentRouteModelId(current) === savedFakeId
+				? { fakeAi: current.fakeAi }
+				: {}
+		const explicitProviderSettings = Object.fromEntries(
+			PROVIDER_SETTINGS_KEYS.filter((key) => Object.hasOwn(configuration, key)).map((key) => [
+				key,
+				configuration[key],
+			]),
+		)
+		return { taskApiConfigName, apiConfiguration: { ...saved, ...selectedFakeAi, ...explicitProviderSettings } }
 	}
 
 	private async createTaskUnderCreationLock(
-		text?: string,
-		images?: string[],
-		parentTask?: Task,
-		options: ManagedCreateTaskOptions = {},
-		configuration: AlphaCodeSettings = {},
+		text: string | undefined,
+		images: string[] | undefined,
+		parentTask: Task | undefined,
+		options: ManagedCreateTaskOptions,
+		configuration: AlphaCodeSettings,
+		modeWorkspacePath: string,
 		performanceSubmissionStartedAt?: number,
 	): Promise<Task> {
 		await this.taskHistoryStoreReady
-		this.assertTaskAdmissionOpen()
+		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 		if (options.taskMode !== undefined) assertPrimaryMode(options.taskMode)
 		if (configuration.mode !== undefined) assertPrimaryMode(configuration.mode)
 		await this.configurationQueue
-		this.assertTaskAdmissionOpen()
+		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
+		const assertFreshStorageCurrent =
+			!parentTask && options.taskId !== undefined ? await this.checkFreshTaskStorage(options.taskId) : undefined
+		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 		const reasoningPreference = taskReasoningPreferenceSchema.parse(
 			options.reasoningPreference ??
 				parentTask?.reasoningPreference ??
@@ -9003,7 +9798,7 @@ export class AlphaProvider
 			// via updateCustomMode ensures modes survive the merge cycle.
 			if (configuration.customModes?.length) {
 				for (const mode of configuration.customModes) {
-					await this.customModesManager.updateCustomMode(mode.slug, mode)
+					await this.customModesManager.updateCustomMode(mode.slug, mode, modeWorkspacePath)
 					this.assertTaskAdmissionOpen()
 				}
 			}
@@ -9019,37 +9814,36 @@ export class AlphaProvider
 		const currentSubagentDelegationPolicy = resolveSubagentOrchestrationSettings({
 			maxConcurrentSubagents: stateValues.maxConcurrentSubagents,
 		}).delegationPolicy
-		let apiConfiguration = options.apiConfiguration ?? currentApiConfiguration
-		const taskApiConfigName = options.taskApiConfigName ?? currentApiConfigName ?? "default"
-		if (!options.apiConfiguration) {
-			const savedConfiguration = await this.providerSettingsManager.getAvailableProfile(taskApiConfigName)
-			this.assertTaskAdmissionOpen()
-			if (savedConfiguration) {
-				// Resolve availability and settings together: two serialized secrets
-				// reads both delay startup and can observe different profile versions.
-				const explicitProviderSettings = Object.fromEntries(
-					PROVIDER_SETTINGS_KEYS.filter((key) => Object.hasOwn(configuration, key)).map((key) => [
-						key,
-						configuration[key],
-					]),
+		const requestedProfileName = options.taskApiConfigName ?? currentApiConfigName
+		const selected =
+			options.taskApiConfigName !== undefined || configuration.currentApiConfigName
+				? undefined
+				: stateValues.listApiConfigMeta?.find((profile) => profile.name === currentApiConfigName)
+		const { apiConfiguration, taskApiConfigName } = options.apiConfiguration
+			? { apiConfiguration: options.apiConfiguration, taskApiConfigName: requestedProfileName }
+			: await this.resolveTaskProfile(
+					requestedProfileName,
+					currentApiConfigName,
+					currentApiConfiguration,
+					configuration,
+					selected,
 				)
-				apiConfiguration = { ...savedConfiguration, ...explicitProviderSettings }
-			}
-		}
+		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 		assertSupportedApiProvider(apiConfiguration.apiProvider)
 
 		const preserveExisting = options.preserveExisting !== false
 		if (!parentTask && preserveExisting && !options.background) {
 			await this.finalizeActiveCompletionCandidate()
-			this.assertTaskAdmissionOpen()
+			this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 		}
 
 		// New roots preserve existing runtimes; replacement requires an explicit compatibility option.
 		if (!parentTask && !preserveExisting) await this.removeTaskFromStack()
-		this.assertTaskAdmissionOpen()
+		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 
 		const {
 			background,
+			isAdmissionCurrent,
 			apiConfiguration: _optionApiConfiguration,
 			taskApiConfigName: _optionTaskApiConfigName,
 			...taskOptions
@@ -9074,6 +9868,7 @@ export class AlphaProvider
 		}
 		let task: Task | undefined
 		try {
+			assertFreshStorageCurrent?.()
 			task = new Task({
 				provider: this,
 				apiConfiguration,
@@ -9105,7 +9900,7 @@ export class AlphaProvider
 				// reload cannot silently change their delegation semantics.
 				subagentDelegationPolicy: frozenSubagentDelegationPolicy,
 			})
-			this.assertTaskAdmissionOpen()
+			this.assertTaskAdmissionOpen(isAdmissionCurrent)
 			if (taskOptions.subagentInstructionPlacement === "system") {
 				await task.persistFrozenSubagentInstructions()
 				this.assertTaskAdmissionOpen()
@@ -9211,22 +10006,37 @@ export class AlphaProvider
 		if (failureObserved) throw firstFailure
 	}
 
+	public cancelTask(
+		taskId?: string,
+		source?: Exclude<TaskCancellationSource, "checkpoint_restore">,
+		expectedTurnId?: string,
+	): Promise<void>
+	public cancelTask(
+		taskId: string,
+		source: "checkpoint_restore",
+		expectedTurnId: undefined,
+		expectedTask: Task,
+	): Promise<void | (() => boolean)>
 	public async cancelTask(
 		taskId?: string,
 		source: TaskCancellationSource = "unknown",
 		expectedTurnId?: string,
-	): Promise<void> {
+		expectedTask?: Task,
+	): Promise<void | (() => boolean)> {
 		const task = taskId ? this.getLiveTask(taskId) : this.getCurrentTask()
 
-		if (!task) {
+		if (!task || (expectedTask && task !== expectedTask)) {
 			return
 		}
 		if (expectedTurnId !== undefined && !task.matchesExpectedTurn(expectedTurnId)) return
 		const owner = this.getTaskOwner(task.taskId)
 		if (owner && owner !== this) {
-			await owner.cancelTask(task.taskId, source, expectedTurnId)
+			const cancellation =
+				source === "checkpoint_restore"
+					? await owner.cancelTask(task.taskId, source, undefined, task)
+					: await owner.cancelTask(task.taskId, source, expectedTurnId)
 			await this.postTaskStateToWebview()
-			return
+			return cancellation
 		}
 
 		const rootTask = task.rootTask
@@ -9289,7 +10099,7 @@ export class AlphaProvider
 		}
 
 		let historyItem: HistoryItem | undefined
-		if (ownsCancellation()) {
+		if (source !== "checkpoint_restore" && ownsCancellation()) {
 			try {
 				const history = await this.getTaskWithId(task.taskId, { includeApiConversationHistory: false })
 				if (ownsCancellation()) historyItem = history.historyItem
@@ -9347,6 +10157,9 @@ export class AlphaProvider
 			throw new AggregateError(cancellationCleanupErrors, `Task ${task.taskId} cancellation cleanup failed`)
 		}
 		if (!ownsCancellation()) return
+		// Checkpoint restore retains this exact stopped runtime through its effect.
+		// Its caller reopens once using the resulting durable transcript.
+		if (source === "checkpoint_restore") return ownsCancellation
 
 		const current = this.getLiveTask(task.taskId)
 		if (current && current.instanceId !== originalInstanceId) {
@@ -11078,6 +11891,16 @@ export class AlphaProvider
 		}
 		if (agent.status === "cancelling") return
 
+		// A single-child spawn belongs to its preparation/admission until an execution manager takes over.
+		// Only that owner can stop the launch, and its cancellation must never include a sibling.
+		if (
+			prepared.envelopes.length === 1 &&
+			(this.subagentRunFinalizations.get(taskId)?.phase === "admitting" ||
+				(agent.status === "pending" && !this.subagentGroupControllers.has(groupId)))
+		) {
+			return this.cancelSubagentGroup(parentTaskId, groupId)
+		}
+
 		agent.status = "cancelling"
 		agent.cancelRequestedAt = Date.now()
 		delete agent.pendingApproval
@@ -12083,6 +12906,18 @@ export class AlphaProvider
 			parentVerification,
 			resultAvailable: record.terminalResult !== undefined && !blockingResultDelivered,
 		}
+	}
+
+	public recoverWaitReportHistory(task: Task, history: ApiMessage[]): Promise<ApiMessage[]> {
+		return recoverLegacyWaitAgentNotifications(
+			history,
+			async () => {
+				await this.agentControlStoreReady
+				const rootTaskId = this.getAgentControlRootTaskId(task)
+				return (claimId) => this.agentControlStore.getWaitClaimEntries(task.taskId, rootTaskId, claimId)
+			},
+			(text) => redactTaskPrivatePaths(task, text),
+		)
 	}
 
 	private getPersistedWaitAgentClaimIds(parent: Task, claims: ReadonlyMap<string, AgentMailboxEntry[]>): Set<string> {
@@ -14438,16 +15273,15 @@ export class AlphaProvider
 
 			const completed = results.filter((result) => result.status === "completed").length
 			const statuses = new Set(results.map((result) => result.status))
+			const commonStatus = statuses.size === 1 ? results[0]?.status : undefined
 			const status: SubagentToolResult["status"] =
 				completed === results.length
 					? "completed"
 					: completed > 0
 						? "partial"
-						: statuses.size === 1 && statuses.has("cancelled")
-							? "cancelled"
-							: statuses.size === 1 && statuses.has("timed_out")
-								? "timed_out"
-								: "failed"
+						: commonStatus === "cancelled" || commonStatus === "timed_out" || commonStatus === "interrupted"
+							? commonStatus
+							: "failed"
 
 			prepared.group.status = status
 			prepared.group.completedAt = Date.now()
@@ -14938,8 +15772,12 @@ export class AlphaProvider
 						typeof child.beginTaskCancellation === "function"
 							? this.captureManagedTaskDescendantCancellations(child.taskId, ancestry.rootTaskId)
 							: undefined
+					const reason = signal.reason ?? parentLifetimeSignal.reason
+					const interruption = reason instanceof HostShutdownInterruption ? reason : undefined
 					const cancellation =
-						typeof child.beginTaskCancellation === "function" ? child.beginTaskCancellation() : undefined
+						typeof child.beginTaskCancellation === "function"
+							? child.beginTaskCancellation(false, interruption)
+							: undefined
 					if (!cancellation) child.cancelCurrentRequest()
 					const nativeJoin = cancellation
 						? this.joinOwnedTaskCancellation(child, parentLifetimeSignal, cancellation, ownedFinalizations)
@@ -14957,13 +15795,17 @@ export class AlphaProvider
 							}
 						}
 						try {
-							await this.cancelManagedTaskDescendants(
-								child.taskId,
-								ancestry.rootTaskId,
-								`Managed descendants cancelled because agent ${child.taskId} stopped`,
-								cancellation ? ownsCancellation : undefined,
-								descendantCancellations,
-							)
+							// Host shutdown already interrupted descendants through their owning lifetime signals.
+							// Join their finalizations without overriding a result accepted before shutdown.
+							if (!interruption) {
+								await this.cancelManagedTaskDescendants(
+									child.taskId,
+									ancestry.rootTaskId,
+									`Managed descendants cancelled because agent ${child.taskId} stopped`,
+									cancellation ? ownsCancellation : undefined,
+									descendantCancellations,
+								)
+							}
 						} catch (error) {
 							captureFailure(error)
 						}
@@ -15014,6 +15856,10 @@ export class AlphaProvider
 				}
 				const onAborted = () => {
 					if (signal.aborted) return
+					if (child.getTaskLifetimeCancellationSignal().reason instanceof HostShutdownInterruption) {
+						stopAndFinish("interrupted", child.getTokenUsage(), undefined, "interrupted")
+						return
+					}
 					const status = child.abortReason === "streaming_failed" ? "failed" : "cancelled"
 					stopAndFinish(status, child.getTokenUsage(), undefined, status)
 				}
@@ -16365,6 +17211,75 @@ export class AlphaProvider
 		for (const taskId of taskIds) this.publishedSubagentResults.delete(`${groupId}:${taskId}`)
 	}
 
+	private async unloadIdlePrimary(task: Task, stillIdle: () => boolean): Promise<void> {
+		const id = task.taskId
+		if (this._disposed || this.subagentResidencyEvictions.has(id)) return
+		const eligible = () => {
+			if (this._disposed || this.getLiveTask(id) !== task) return false
+			if (task.isUnloadingCompletedRuntime) return true
+			if (
+				!stillIdle() ||
+				this.taskHistoryStore.get(id)?.status !== "completed" ||
+				this.taskSessions.isLifecycleDegraded(id) ||
+				this.agentControlRootStatusWrites.has(id)
+			)
+				return false
+			if (this.agentControlStore.listDescendants(id, this.getAgentControlRootTaskId(task), "active").length > 0)
+				return false
+			return !this.getHostProviders().some(
+				(provider) =>
+					provider.taskControlMessageQueues.has(id) ||
+					provider.taskLifecycleHistoryWrites?.has(id) ||
+					provider.independentTaskWaiters.has(id) ||
+					provider.legacyHandoffInputBuffers.has(id) ||
+					provider.hasPendingAgentResultNotifications(task) ||
+					[...provider.subagentDescriptors.values()].some((descriptor) => descriptor.parent === task) ||
+					provider.taskSessions
+						.getOwnedTasks()
+						.some((child) => child !== task && (child.parentTask === task || child.rootTask === task)),
+			)
+		}
+		const eviction = this.taskSessions
+			.runOwnershipOperation(id, async () => {
+				if (!eligible() || !(await task.unloadCompletedRuntime(eligible))) return
+				const peers = this.getHostProviders()
+				for (const provider of peers) {
+					const journal = provider.agentLifecycleJournals.get(id)
+					if (journal) await (await journal).close()
+				}
+				await this.releaseScopedSkillsManager(id)
+				this.taskSessions.unregister(id, task, { preserveReadPreview: true })
+				const location = { taskId: id, globalStoragePath: this.context.globalStorageUri.fsPath }
+				void this.taskSessions
+					.primeRecentStoredReadPreview(id, () => readStoredTaskReadPreview(location))
+					.catch((error) => this.log(`[task-navigation] Could not cache completed chat preview: ${String(error)}`))
+				this.taskSessions.clearLifecycleSnapshot(id)
+				this.taskSessions.clearLifecycleDegraded(id)
+				for (const detach of this.taskEventListeners.get(task) ?? []) detach()
+				this.taskEventListeners.delete(task)
+				this.taskStack = this.taskStack.filter((current) => current !== task)
+				for (const provider of peers) {
+					provider.agentLifecycleJournals.delete(id)
+					provider.agentLifecycleProjector.clear(id)
+					provider.agentLifecycleDegradedSignals.delete(id)
+					provider.publishedTaskTranscriptRevisions.delete(id)
+				}
+			})
+			.catch((error) => this.log(`Unable to unload completed task ${id}: ${String(error)}`))
+		this.subagentResidencyEvictions.set(id, eviction)
+		try {
+			await eviction
+		} finally {
+			// Focus waits on this ownership operation. A slow webview publication must not keep a settled wait registered.
+			if (this.subagentResidencyEvictions.get(id) === eviction) this.subagentResidencyEvictions.delete(id)
+		}
+		if (!this.getLiveTask(id)) {
+			await this.postTaskSessionStateToWebview().catch((error) =>
+				this.log(`Unable to publish completed task unload ${id}: ${String(error)}`),
+			)
+		}
+	}
+
 	/** Per-owner runtime cap; durable controls, mail, budgets and history are not residency. */
 	private getRetainedSubagentRuntimeCandidates() {
 		const candidates = new Map<string, { taskId: string; task?: Task; runId?: string; completedAt: number }>()
@@ -16451,74 +17366,6 @@ export class AlphaProvider
 		}
 		void pruning.then(clear, clear)
 		return pruning
-	}
-
-	private async unloadIdlePrimary(task: Task, stillIdle: () => boolean): Promise<void> {
-		const id = task.taskId
-		if (this._disposed || this.subagentResidencyEvictions.has(id)) return
-		const eligible = () => {
-			if (this._disposed || this.getLiveTask(id) !== task) return false
-			if (task.isUnloadingCompletedRuntime) return true
-			if (
-				!stillIdle() ||
-				this.taskHistoryStore.get(id)?.status !== "completed" ||
-				this.taskSessions.isLifecycleDegraded(id) ||
-				this.agentControlRootStatusWrites.has(id)
-			)
-				return false
-			if (this.agentControlStore.listDescendants(id, this.getAgentControlRootTaskId(task), "active").length > 0)
-				return false
-			return !this.getHostProviders().some(
-				(provider) =>
-					provider.taskControlMessageQueues.has(id) ||
-					provider.taskLifecycleHistoryWrites?.has(id) ||
-					provider.independentTaskWaiters.has(id) ||
-					provider.legacyHandoffInputBuffers.has(id) ||
-					provider.hasPendingAgentResultNotifications(task) ||
-					[...provider.subagentDescriptors.values()].some((descriptor) => descriptor.parent === task) ||
-					provider.taskSessions
-						.getOwnedTasks()
-						.some((child) => child !== task && (child.parentTask === task || child.rootTask === task)),
-			)
-		}
-		const eviction = this.taskSessions
-			.runOwnershipOperation(id, async () => {
-				if (!eligible() || !(await task.unloadCompletedRuntime(eligible))) return
-				const peers = this.getHostProviders()
-				for (const provider of peers) {
-					const journal = provider.agentLifecycleJournals.get(id)
-					if (journal) await (await journal).close()
-				}
-				await this.releaseScopedSkillsManager(id)
-				this.taskSessions.unregister(id, task, { preserveReadPreview: true })
-				const location = { taskId: id, globalStoragePath: this.context.globalStorageUri.fsPath }
-				void this.taskSessions
-					.primeRecentStoredReadPreview(id, () => readStoredTaskReadPreview(location))
-					.catch((error) =>
-						this.log(`[task-navigation] Could not cache completed chat preview: ${String(error)}`),
-					)
-				this.taskSessions.clearLifecycleSnapshot(id)
-				this.taskSessions.clearLifecycleDegraded(id)
-				for (const detach of this.taskEventListeners.get(task) ?? []) detach()
-				this.taskEventListeners.delete(task)
-				this.taskStack = this.taskStack.filter((current) => current !== task)
-				for (const provider of peers) {
-					provider.agentLifecycleJournals.delete(id)
-					provider.agentLifecycleProjector.clear(id)
-					provider.agentLifecycleDegradedSignals.delete(id)
-					provider.publishedTaskTranscriptRevisions.delete(id)
-				}
-			})
-			.catch((error) => this.log(`Unable to unload completed task ${id}: ${String(error)}`))
-		this.subagentResidencyEvictions.set(id, eviction)
-		try {
-			await eviction
-			if (!this.getLiveTask(id)) await this.postTaskSessionStateToWebview()
-		} catch (error) {
-			this.log(`Unable to unload completed task ${id}: ${String(error)}`)
-		} finally {
-			if (this.subagentResidencyEvictions.get(id) === eviction) this.subagentResidencyEvictions.delete(id)
-		}
 	}
 
 	private async unloadRetainedSubagentRuntime(candidate: {

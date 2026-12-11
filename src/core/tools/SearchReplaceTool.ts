@@ -195,10 +195,16 @@ export class SearchReplaceTool extends BaseTool<"search_replace"> {
 
 			// Approval is shown inline. Preserve the raw baseline when committing
 			// without opening an editor; matching used a normalized projection.
-			await task.diffViewProvider.saveDirectly(relPath, newContent, false, diagnosticsEnabled, writeDelayMs, {
-				exists: true,
-				content: originalFileContent,
-			})
+			await task.diffViewProvider.saveDirectly(
+				relPath,
+				newContent,
+				false,
+				diagnosticsEnabled,
+				writeDelayMs,
+				{ exists: true, content: originalFileContent },
+				undefined,
+				callbacks.signal,
+			)
 
 			// Track file edit operation
 			if (relPath) {

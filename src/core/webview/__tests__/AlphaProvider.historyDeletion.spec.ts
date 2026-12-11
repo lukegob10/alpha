@@ -98,6 +98,7 @@ describe("project chat deletion", () => {
 			taskHistoryMetadataReady: Promise.resolve(),
 			taskHistoryStoreReady: Promise.resolve(),
 			taskHistoryStoreInitialized: true,
+			legacyTaskHistoryMigrationComplete: true,
 			taskLifecycleHistoryWrites: new Map(),
 			agentLifecycleJournals: new Map(),
 			taskSessions: sessions,
@@ -129,6 +130,92 @@ describe("project chat deletion", () => {
 		sessions.disposeView()
 		await Promise.all(stores.map((history) => history.dispose()))
 		await fs.rm(storage, { recursive: true, force: true })
+	})
+
+	it("looks up exact task IDs on disk before peer catalog reconciliation", async () => {
+		const saved = await seed("cross-view", { approvalMode: "auto", taskKind: "subagent" })
+		const { peerStore } = await openHistoryPeer()
+		vi.spyOn(store, "reconcile").mockResolvedValue(undefined)
+		await peerStore.upsert({ ...saved, approvalMode: "ask" })
+		const added = { ...saved, id: "peer-only" }
+		await peerStore.upsert(added)
+
+		expect(store.get(saved.id)?.approvalMode).toBe("auto")
+		expect(store.get(added.id)).toBeUndefined()
+		await expect(provider.isTaskInHistory(added.id)).resolves.toBe(true)
+		await expect(provider.getTaskWithId(added.id, { includeApiConversationHistory: false })).resolves.toMatchObject(
+			{
+				historyItem: added,
+			},
+		)
+		await expect(provider.getTaskWithId(saved.id, { includeApiConversationHistory: false })).resolves.toMatchObject(
+			{
+				historyItem: { approvalMode: "ask", taskKind: "subagent" },
+			},
+		)
+
+		await fs.unlink(historyPath(saved.id))
+		await fs.rmdir(path.dirname(historyPath(saved.id)))
+		expect(store.get(saved.id)).toEqual(saved)
+		await expect(provider.isTaskInHistory(saved.id)).resolves.toBe(false)
+		await expect(provider.getTaskWithId(saved.id)).rejects.toThrow("Task not found")
+		await expect(fs.lstat(path.dirname(historyPath(saved.id)))).rejects.toMatchObject({ code: "ENOENT" })
+	})
+
+	it("only falls back to compatible legacy metadata for an existing directory before migration completes", async () => {
+		const saved = await seed("legacy-task", { mode: "retired-mode" })
+		await fs.unlink(historyPath(saved.id))
+		Object.assign(provider, { legacyTaskHistoryMigrationComplete: false })
+		await expect(provider.getTaskWithId(saved.id, { includeApiConversationHistory: false })).resolves.toMatchObject(
+			{
+				historyItem: saved,
+			},
+		)
+		const malformed = JSON.stringify({ ...saved, workspace: 123 })
+		await fs.writeFile(historyPath(saved.id), malformed, "utf8")
+		await expect(provider.isTaskInHistory(saved.id)).rejects.toThrow("Task history identity is invalid")
+		expect(await fs.readFile(historyPath(saved.id), "utf8")).toBe(malformed)
+		await fs.unlink(historyPath(saved.id))
+		await fs.rmdir(path.dirname(historyPath(saved.id)))
+		await expect(provider.isTaskInHistory(saved.id)).resolves.toBe(false)
+		await expect(fs.lstat(path.dirname(historyPath(saved.id)))).rejects.toMatchObject({ code: "ENOENT" })
+	})
+
+	it("checks pending deletion after an in-flight exact metadata read", async () => {
+		const saved = await seed("deleting")
+		const started = barrier()
+		const finish = barrier()
+		const read = store.readExistingTask.bind(store)
+		vi.spyOn(store, "readExistingTask").mockImplementationOnce(async (...args) => {
+			const entry = await read(...args)
+			started.resolve()
+			await finish.promise
+			return entry
+		})
+		const lookup = provider.isTaskInHistory(saved.id)
+		await started.promise
+		await sessions.runHistoryDeletion([saved.id], async () => {
+			finish.resolve()
+			await expect(lookup).resolves.toBe(false)
+		})
+	})
+
+	it("honors the configured storage root and the write fallback without creating a missing root", async () => {
+		const saved = await seed("default-root-task")
+		const missingRoot = path.join(storage, "missing-custom-root")
+		const unusableRoot = path.join(storage, "unusable-custom-root")
+		let configuredRoot = missingRoot
+		vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+			...vscode.workspace.getConfiguration(),
+			get: vi.fn().mockImplementation(() => configuredRoot),
+		})
+
+		await expect(provider.isTaskInHistory(saved.id)).resolves.toBe(false)
+		await expect(fs.lstat(missingRoot)).rejects.toMatchObject({ code: "ENOENT" })
+		await fs.writeFile(unusableRoot, "not a directory", "utf8")
+		configuredRoot = unusableRoot
+		await expect(provider.isTaskInHistory(saved.id)).resolves.toBe(true)
+		expect(await fs.readFile(unusableRoot, "utf8")).toBe("not a directory")
 	})
 
 	it("deletes 45 saved chats in a single history batch, with one projection and artifact scan", async () => {

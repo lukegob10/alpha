@@ -295,9 +295,7 @@ describe("TaskItem", () => {
 
 		await act(async () => {
 			window.dispatchEvent(
-				new MessageEvent("message", {
-					data: { type: "taskOpenResult", taskId: "1", requestId, success: true },
-				}),
+				new MessageEvent("message", { data: { type: "taskOpenResult", taskId: "1", requestId, success: true } }),
 			)
 		})
 

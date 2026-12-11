@@ -261,7 +261,7 @@ describe("CreateSkillDialog", () => {
 		expect(createButton).not.toBeDisabled()
 	})
 
-	it("calls vscode.postMessage with correct data when creating skill", async () => {
+	it("keeps Any mode checked when creating a skill without specific modes", async () => {
 		render(
 			<CreateSkillDialog
 				open={true}
@@ -276,6 +276,11 @@ describe("CreateSkillDialog", () => {
 
 		fireEvent.change(nameInput, { target: { value: "my-skill" } })
 		fireEvent.change(descInput, { target: { value: "My skill description" } })
+
+		fireEvent.click(screen.getByText("settings:skills.advanced"))
+		const anyMode = screen.getByLabelText("settings:skills.modeDialog.anyMode")
+		fireEvent.click(anyMode)
+		expect(anyMode).toBeChecked()
 
 		const buttons = screen.getAllByTestId("button")
 		const createButton = buttons.find((btn) => btn.getAttribute("data-variant") === "primary")

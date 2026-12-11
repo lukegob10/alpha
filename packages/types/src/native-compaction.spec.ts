@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 
-import { MAX_NATIVE_COMPACTION_CHARACTERS, snapshotNativeCompactionCheckpoint } from "./native-compaction.js"
+import {
+	MAX_NATIVE_COMPACTION_CHARACTERS,
+	nativeCompactionCheckpointSchema,
+	snapshotNativeCompactionCheckpoint,
+} from "./native-compaction.js"
 
 function checkpoint() {
 	return {
@@ -25,6 +29,26 @@ describe("native compaction checkpoint", () => {
 		if (!first) throw new Error("Missing retained fixture item")
 		first.role = "assistant"
 		expect(result?.output[0]?.role).toBe("user")
+	})
+
+	it("preserves an opaque item's own __proto__ field as detached JSON data", () => {
+		const metadata = { revision: 2 }
+		const source = {
+			...checkpoint(),
+			output: [{ type: "compaction", encrypted_content: "opaque", ["__proto__"]: metadata }],
+		}
+		const parsed = nativeCompactionCheckpointSchema.parse(source)
+		const snapshot = snapshotNativeCompactionCheckpoint(source)
+		if (!snapshot) throw new Error("Expected a valid checkpoint")
+		for (const checkpoint of [parsed, snapshot]) {
+			const item = checkpoint.output[0]!
+			expect(Object.hasOwn(item, "__proto__")).toBe(true)
+			expect(Object.getPrototypeOf(item)).toBe(Object.prototype)
+			expect(item.revision).toBeUndefined()
+			expect(item["__proto__"]).toEqual({ revision: 2 })
+		}
+		metadata.revision = 3
+		expect(snapshot.output[0]!["__proto__"]).toEqual({ revision: 2 })
 	})
 
 	it.each(["", undefined, 42])("rejects invalid encrypted content (%s)", (encrypted_content) => {
@@ -56,6 +80,9 @@ describe("native compaction checkpoint", () => {
 		).toBeUndefined()
 		expect(
 			snapshotNativeCompactionCheckpoint({ ...source, output: [{ ...source.output[1], usage: NaN }] }),
+		).toBeUndefined()
+		expect(
+			snapshotNativeCompactionCheckpoint({ ...source, output: [{ ...source.output[1], [Symbol("key")]: 1 }] }),
 		).toBeUndefined()
 	})
 	it("rejects non-plain objects and excessively deep input before parsing provider items", () => {

@@ -28,6 +28,30 @@ afterEach(async () => {
 })
 
 describe("atomic replacement under filesystem contention", () => {
+	it("publishes a complete file exclusively and preserves a competing destination", async () => {
+		await expect(atomicWriteText(filePath, "competing snapshot", { createOnly: true })).rejects.toMatchObject({
+			code: "EEXIST",
+		})
+		expect(await fs.readFile(filePath, "utf8")).toBe("previous snapshot")
+		await fs.unlink(filePath)
+		await atomicWriteText(filePath, "first snapshot", { createOnly: true })
+		expect(await fs.readFile(filePath, "utf8")).toBe("first snapshot")
+		expect(await fs.readdir(directory)).toEqual(["snapshot.json"])
+	})
+
+	it("leaves the destination absent when the filesystem cannot publish via a hard link", async () => {
+		await fs.unlink(filePath)
+		const failure = Object.assign(new Error("hard links unavailable"), { code: "ENOTSUP" })
+		const link = vi.spyOn(fs, "link").mockRejectedValueOnce(failure)
+		try {
+			await expect(atomicWriteText(filePath, "new snapshot", { createOnly: true })).rejects.toBe(failure)
+			expect(await fs.readdir(directory)).toEqual([])
+			expect(fs.rename).not.toHaveBeenCalled()
+		} finally {
+			link.mockRestore()
+		}
+	})
+
 	it("creates private replacement bytes with exclusive restrictive permissions", async () => {
 		await atomicWriteText(filePath, "private replacement", { requireAtomicReplace: true, mode: 0o600 })
 

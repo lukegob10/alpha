@@ -167,25 +167,29 @@ function createPhase(
 	const abort = new AbortController()
 	const timer = setTimeout(() => abort.abort(), PHASE_TIMEOUT_MS)
 	let hostSettled = false
-	const running = runExtensionTests({
-		providerMode: "scripted",
-		vscodeVersion: version,
-		vscodeExecutablePath: executable,
-		testFile: "task-navigation-ui.test",
-		...(phase === "reopen" ? { rendererDebuggingPort: 0 as const } : {}),
-		runId,
-		profileDir: path.join(root, "profile"),
-		workspace: path.join(root, "workspace"),
-		artifactsDir: evidenceRoot,
-		initializeProfile: phase === "seed",
-		retainEvidenceForCampaign: true,
-		extensionTestsEnv: {
-			ALPHA_UI_ACCEPTANCE_NONCE: nonce,
-			ALPHA_TASK_NAVIGATION_UI_PHASE: phase,
-			ALPHA_TASK_NAVIGATION_UI_TASK_ID: taskId ?? "",
+	const running = runExtensionTests(
+		{
+			providerMode: "scripted",
+			vscodeVersion: version,
+			vscodeExecutablePath: executable,
+			testFile: "task-navigation-ui.test",
+			...(phase === "reopen" ? { rendererDebuggingPort: 0 as const } : {}),
+			runId,
+			profileDir: path.join(root, "profile"),
+			workspace: path.join(root, "workspace"),
+			artifactsDir: evidenceRoot,
+			initializeProfile: phase === "seed",
+			retainEvidenceForCampaign: true,
+			extensionTestsEnv: {
+				ALPHA_UI_ACCEPTANCE_NONCE: nonce,
+				ALPHA_TASK_NAVIGATION_UI_PHASE: phase,
+				ALPHA_TASK_NAVIGATION_UI_TASK_ID: taskId ?? "",
+			},
+			signal: abort.signal,
 		},
-		signal: abort.signal,
-	}).finally(() => {
+		// VS Code 1.141.0 uses in-memory storage with --extensionTestsPath. A cold reopen needs the same saved profile.
+		{ launchKind: "development-sidecar" },
+	).finally(() => {
 		hostSettled = true
 		clearTimeout(timer)
 	})

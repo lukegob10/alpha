@@ -69,7 +69,7 @@
 	"copyPrompt": "Copy Prompt",
 	"exportTask": "Export Task",
 	"deleteTask": "Delete Task",
-	"deleteTaskMessage": "Are you sure you want to delete this task? This action cannot be undone.",
+	"deleteSubtasksWarning": "Deleting a task permanently removes it and all its subtasks, including any hidden from this view.",
 	"cancel": "Cancel",
 	"delete": "Delete",
 	"exitSelection": "Exit Selection",
@@ -80,9 +80,8 @@
 	"clearSelection": "Clear Selection",
 	"deleteSelected": "Delete Selected",
 	"deleteTasks": "Delete Tasks",
-	"confirmDeleteTasks": "Are you sure you want to delete {{count}} tasks?",
-	"deleteTasksWarning": "Deleted tasks cannot be recovered. Please make sure you want to proceed.",
-	"deleteItems": "Delete {{count}} Items",
+	"confirmDeleteTasks_one": "Permanently delete the selected task?",
+	"confirmDeleteTasks_other": "Permanently delete the {{count}} selected tasks?",
 	"workspace": {
 		"prefix": "Workspace:",
 		"current": "Current",
@@ -100,7 +99,6 @@
 	"subtasks_one": "{{count}} subtask",
 	"subtasks_other": "{{count}} subtasks",
 	"subtaskTag": "Subtask",
-	"deleteWithSubtasks": "This will also delete {{count}} subtask(s). Are you sure?",
 	"expandSubtasks": "Expand subtasks",
 	"collapseSubtasks": "Collapse subtasks"
 }

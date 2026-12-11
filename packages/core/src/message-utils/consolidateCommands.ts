@@ -1,6 +1,7 @@
 import type { AlphaMessage } from "@alpha-code/types"
 
 import { safeJsonParse } from "./safeJsonParse.js"
+import { sameMessageFields } from "./sameMessageFields.js"
 
 export const COMMAND_OUTPUT_STRING = "Output:"
 
@@ -8,11 +9,6 @@ const completedCommands = new WeakMap<
 	AlphaMessage,
 	{ source: AlphaMessage; outputText: string | undefined; message: AlphaMessage; projected: AlphaMessage }
 >()
-
-function sameMessageFields(message: AlphaMessage, snapshot: AlphaMessage): boolean {
-	const fields = Object.keys(message) as (keyof AlphaMessage)[]
-	return fields.length === Object.keys(snapshot).length && fields.every((field) => message[field] === snapshot[field])
-}
 
 function projectCommand(
 	source: AlphaMessage,
@@ -120,7 +116,7 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 
 			const response = responses.length > 0 ? responses.join("\n") : undefined
 			consolidatedMessages.set(
-				msg.ts,
+				i,
 				projectCommand(
 					msg,
 					response,
@@ -141,7 +137,7 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 			if (outputs) {
 				const text = `${msg.text || ""}\n${COMMAND_OUTPUT_STRING}${outputs.map(({ message }) => message.text || "").join("\n")}`
 				consolidatedMessages.set(
-					msg.ts,
+					i,
 					projectCommand(
 						msg,
 						text,
@@ -197,7 +193,7 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 			}
 
 			consolidatedMessages.set(
-				msg.ts,
+				i,
 				projectCommand(msg, consolidatedText, () => ({ ...msg, text: consolidatedText }), hasPartialOutput),
 			)
 		}
@@ -220,7 +216,7 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 		}
 
 		// Use consolidated version if available
-		const consolidatedMsg = consolidatedMessages.get(msg.ts)
+		const consolidatedMsg = consolidatedMessages.get(i)
 		if (consolidatedMsg) {
 			result.push(consolidatedMsg)
 		} else {

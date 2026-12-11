@@ -8,7 +8,9 @@ import {
 	TaskStatus,
 	type HistoryItem,
 } from "@alpha-code/types"
+import { isDeepStrictEqual } from "node:util"
 
+import type { AgentLifecycleAppendReceipt } from "../agent/lifecycle/AgentLifecycleJournal"
 import {
 	AgentLifecycleReducerError,
 	createAgentLifecycleSnapshot,
@@ -73,6 +75,7 @@ export interface AgentLifecycleProjectionResult {
 interface ProjectedTaskState {
 	snapshot?: AgentLifecycleSnapshot
 	resyncRequest?: AgentLifecycleSnapshotResyncRequest
+	journalAligned?: boolean
 }
 
 const cloneSnapshot = (snapshot: AgentLifecycleSnapshot): AgentLifecycleSnapshot => structuredClone(snapshot)
@@ -206,6 +209,38 @@ export class AgentLifecycleProjector {
 		else this.states.delete(taskId)
 	}
 
+	/** Project the detached snapshot from a successful host journal append. */
+	ingestJournalReceipt(receipt: AgentLifecycleAppendReceipt): AgentLifecycleProjectionResult {
+		const { event, snapshot, replayed } = receipt
+		if (replayed) return this.ingestSnapshot(snapshot)
+
+		const state = this.states.get(event.taskId)
+		const previous = state?.snapshot
+		if (
+			state?.journalAligned &&
+			!state.resyncRequest &&
+			previous?.status === "in_progress" &&
+			previous.runId === event.runId &&
+			previous.turnId === event.turnId &&
+			previous.lastSequence + 1 === event.sequence &&
+			previous.processedEvents.at(-1)?.fingerprint === snapshot.processedEvents.at(-2)?.fingerprint
+		) {
+			// The journal already reduced the same contiguous event. Its detached
+			// snapshot can be published while the projector keeps its own copy.
+			state.snapshot = cloneSnapshot(snapshot)
+			return this.publishEventSnapshot(event, snapshot, previous, "applied")
+		}
+
+		// Establish continuity after replay, restoration, or compatibility ingress.
+		// In particular, keep the normal gap and identity checks on divergent state.
+		const projection = this.ingestEvent(event)
+		const current = this.states.get(event.taskId)
+		if (projection.accepted && current && isDeepStrictEqual(current.snapshot, snapshot)) {
+			current.journalAligned = true
+		}
+		return projection
+	}
+
 	/**
 	 * Apply one incremental event. Invalid envelopes are ignored and do not
 	 * change the last trusted snapshot.
@@ -287,13 +322,26 @@ export class AgentLifecycleProjector {
 		}
 
 		state.snapshot = reduced.snapshot
-		const nextSnapshot = cloneSnapshot(reduced.snapshot)
-		const kind = reduced.replayed ? "replayed" : "applied"
-		this.notifySnapshotUpdated(nextSnapshot, previousSnapshot)
+		state.journalAligned = false
+		return this.publishEventSnapshot(
+			event,
+			cloneSnapshot(reduced.snapshot),
+			previousSnapshot,
+			reduced.replayed ? "replayed" : "applied",
+		)
+	}
+
+	private publishEventSnapshot(
+		event: AgentLifecycleEvent,
+		snapshot: AgentLifecycleSnapshot,
+		previousSnapshot: AgentLifecycleSnapshot | undefined,
+		kind: "applied" | "replayed",
+	): AgentLifecycleProjectionResult {
+		this.notifySnapshotUpdated(snapshot, previousSnapshot)
 		return result(kind, {
 			taskId: event.taskId,
 			event,
-			snapshot: nextSnapshot,
+			snapshot,
 			previousSnapshot: previousSnapshot ? cloneSnapshot(previousSnapshot) : undefined,
 		})
 	}
@@ -338,6 +386,7 @@ export class AgentLifecycleProjector {
 
 		state.snapshot = cloneSnapshot(snapshot)
 		state.resyncRequest = undefined
+		state.journalAligned = false
 		this.states.set(snapshot.taskId, state)
 		const nextSnapshot = cloneSnapshot(snapshot)
 		this.notifySnapshotUpdated(nextSnapshot, previous)

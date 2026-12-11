@@ -4,6 +4,36 @@ import type { ExtensionContext } from "vscode"
 import { ContextProxy } from "../ContextProxy"
 
 describe("provider selection projection", () => {
+	it.each([
+		["openai", 0],
+		["groq", 0],
+		["future-provider", 0],
+		["openai", "invalid"],
+	] as const)(
+		"keeps global preferences and task history out of the %s snapshot with temperature %s",
+		async (apiProvider, modelTemperature) => {
+			const stored = new Map<string, unknown>([
+				["apiProvider", apiProvider],
+				["apiModelId", "saved-model"],
+				["modelTemperature", modelTemperature],
+				["soundEnabled", true],
+				["taskHistory", [{ id: "old-task" }]],
+			])
+			const context = {
+				globalState: { get: (key: string) => stored.get(key), update: vi.fn() },
+				secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
+			} as unknown as ExtensionContext
+			const proxy = new ContextProxy(context)
+			await proxy.initialize()
+			const settings = proxy.getProviderSettings()
+
+			expect(settings).toMatchObject({ apiProvider, apiModelId: "saved-model" })
+			expect(settings).not.toHaveProperty("soundEnabled")
+			expect(settings).not.toHaveProperty("taskHistory")
+			expect(proxy.getValue("soundEnabled")).toBe(true)
+		},
+	)
+
 	it("keeps selected identity and provider fields paired while a persistence failure settles", async () => {
 		const original = new Map<string, unknown>()
 		const update = vi.fn(async (key: string, value: unknown) => {

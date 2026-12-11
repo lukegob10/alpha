@@ -796,7 +796,7 @@ describe("TaskHistoryStore", () => {
 			await fs.writeFile(badPath, contents)
 			await store.initialize()
 
-			await expect(store.migrateFromGlobalState([bad, good])).resolves.toBeUndefined()
+			await expect(store.migrateFromGlobalState([bad, good])).resolves.toBe(true)
 
 			expect(await fs.readFile(badPath, "utf8")).toBe(contents)
 			expect(JSON.parse(await fs.readFile(goodPath, "utf8"))).toEqual(good)
@@ -834,11 +834,11 @@ describe("TaskHistoryStore", () => {
 		})
 
 		it.each(["../outside-tasks", "..\\outside-tasks"])(
-			"rejects persisted task ID %s without writing outside task storage",
+			"skips persisted task ID %s without writing outside task storage",
 			async (id) => {
 				const outsideDirectory = path.join(tmpDir, "outside-tasks")
 				await fs.mkdir(outsideDirectory, { recursive: true })
-				await expect(store.migrateFromGlobalState([makeHistoryItem({ id })])).rejects.toThrow("Invalid task ID")
+				await expect(store.migrateFromGlobalState([makeHistoryItem({ id })])).resolves.toBe(false)
 				expect(await fs.readdir(outsideDirectory)).toEqual([])
 			},
 		)

@@ -18,12 +18,10 @@ import { vscode } from "@/utils/vscode"
 
 interface DeleteTaskDialogProps extends AlertDialogProps {
 	taskId: string
-	/** Number of subtasks that will also be deleted (for cascade delete warning) */
-	subtaskCount?: number
 	onCloseAutoFocus?: ComponentProps<typeof AlertDialogContent>["onCloseAutoFocus"]
 }
 
-export const DeleteTaskDialog = ({ taskId, subtaskCount = 0, onCloseAutoFocus, ...props }: DeleteTaskDialogProps) => {
+export const DeleteTaskDialog = ({ taskId, onCloseAutoFocus, ...props }: DeleteTaskDialogProps) => {
 	const { t } = useAppTranslation()
 
 	const { onOpenChange } = props
@@ -35,16 +33,12 @@ export const DeleteTaskDialog = ({ taskId, subtaskCount = 0, onCloseAutoFocus, .
 		}
 	}, [taskId, onOpenChange])
 
-	// Determine the message to show
-	const message =
-		subtaskCount > 0 ? t("history:deleteWithSubtasks", { count: subtaskCount }) : t("history:deleteTaskMessage")
-
 	return (
 		<AlertDialog {...props}>
 			<AlertDialogContent onEscapeKeyDown={() => onOpenChange?.(false)} onCloseAutoFocus={onCloseAutoFocus}>
 				<AlertDialogHeader>
 					<AlertDialogTitle>{t("history:deleteTask")}</AlertDialogTitle>
-					<AlertDialogDescription>{message}</AlertDialogDescription>
+					<AlertDialogDescription>{t("history:deleteSubtasksWarning")}</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>
 					<AlertDialogCancel asChild>

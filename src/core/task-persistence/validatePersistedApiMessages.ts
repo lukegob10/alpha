@@ -106,9 +106,7 @@ export function invalidPersistedApiMessages(value: unknown): string | undefined 
 		if (!Array.isArray(candidate.content)) return `${location} has invalid content`
 		for (const [blockIndex, block] of candidate.content.entries()) {
 			const blockLocation = `${location} block ${blockIndex}`
-			if (!isRecord(block) || typeof block.type !== "string" || block.type.length === 0) {
-				return `${blockLocation} must be a typed object`
-			}
+			if (!isTypedContentBlock(block)) return `${blockLocation} must be a typed object`
 			try {
 				getToolCallId(block)
 				getToolResultId(block)
@@ -123,8 +121,11 @@ export function invalidPersistedApiMessages(value: unknown): string | undefined 
 					}
 					break
 				case "text":
-					if (typeof block.text !== "string") return `${blockLocation} has invalid text`
+				case "image": {
+					const problem = invalidTextOrImageBlock(block)
+					if (problem) return `${blockLocation} ${problem}`
 					break
+				}
 				case "reasoning": {
 					const problem = invalidReasoningRecord(block, false)
 					if (problem) return `${blockLocation} ${problem}`
@@ -167,6 +168,14 @@ export function invalidPersistedApiMessages(value: unknown): string | undefined 
 					) {
 						return `${blockLocation} has invalid tool result content`
 					}
+					if (Array.isArray(block.content)) {
+						for (const [partIndex, part] of block.content.entries()) {
+							const problem = isTypedContentBlock(part)
+								? invalidTextOrImageBlock(part)
+								: "must be a typed object"
+							if (problem) return `${blockLocation} tool result part ${partIndex} ${problem}`
+						}
+					}
 					break
 				case "tool_call":
 					if (!hasNonemptyId(block.id) && !hasNonemptyId(block.tool_call_id)) {
@@ -175,6 +184,25 @@ export function invalidPersistedApiMessages(value: unknown): string | undefined 
 					break
 			}
 		}
+	}
+	return undefined
+}
+
+function isTypedContentBlock(value: unknown): value is Record<string, unknown> {
+	return isRecord(value) && hasNonemptyId(value.type)
+}
+
+function invalidTextOrImageBlock(block: Record<string, unknown>): string | undefined {
+	if (block.type === "text" && typeof block.text !== "string") return "has invalid text"
+	if (block.type !== "image") return undefined
+	const source = block.source
+	if (
+		!isRecord(source) ||
+		!hasNonemptyId(source.type) ||
+		(source.type === "base64" && (typeof source.data !== "string" || !hasNonemptyId(source.media_type))) ||
+		(source.type === "url" && !hasNonemptyId(source.url))
+	) {
+		return "has invalid image source"
 	}
 	return undefined
 }

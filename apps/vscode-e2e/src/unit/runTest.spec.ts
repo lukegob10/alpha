@@ -231,6 +231,58 @@ test("installed artifact runs load only the test sidecar, preserve identity, and
 	}
 })
 
+test("installed VS Code LM runs isolate the fixture and load Alpha from the owned extensions directory", async () => {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "alpha-installed-lm-runner-")))
+	try {
+		const options = {
+			providerMode: "vscode-lm-fixture" as const,
+			vscodeVersion: "1.141.0",
+			profileDir: path.join(root, "profile"),
+			workspace: path.join(root, "workspace"),
+			artifactsDir: path.join(root, "artifacts"),
+			initializeProfile: true,
+			testFile: "vscode-lm-contract.test",
+		}
+		const profile = await prepareTestProfile(options)
+		const installed = path.join(profile.extensionsDir, "alphainc.alpha-2.1.28")
+		await fs.mkdir(installed)
+		await fs.writeFile(
+			path.join(installed, "package.json"),
+			JSON.stringify({ publisher: "AlphaInc", name: "alpha", version: "2.1.28" }),
+		)
+		const fixturePath = path.resolve(__dirname, "../../fixtures/vscode-lm-provider")
+		const result = await runExtensionTests(
+			{ ...options, installedExtensionPath: installed },
+			{
+				launch: async (launch) => {
+					assert.equal(launch.launchKind, "development-sidecar")
+					assert.deepEqual(launch.extensionDevelopmentPath, [path.resolve(__dirname, ".."), fixturePath])
+					assert.equal(launch.extensionTestsEnv?.ALPHA_E2E_INSTALLED_EXTENSION_DIR, installed)
+					assert.equal(launch.extensionTestsEnv?.ALPHA_E2E_EXTENSION_ID, "AlphaInc.alpha")
+					assert.equal(
+						launch.extensionTestsEnv?.ALPHA_E2E_VSCODE_LM_FIXTURE_ID,
+						"alpha-code-e2e.alpha-vscode-lm-e2e-fixture",
+					)
+					assert.equal(launch.extensionTestsEnv?.ALPHA_E2E_EXPECTED_VSCODE_VERSION, "1.141.0")
+					assert.equal(launch.extensionTestsEnv?.TEST_FILE, "vscode-lm-contract.test")
+					assert.ok(launch.launchArgs?.includes(`--extensions-dir=${profile.extensionsDir}`))
+					assert.ok(launch.launchArgs?.includes("--disable-extension=github.copilot-chat"))
+					await writeHostPreflight(launch)
+					await writeNormalCompletion(launch)
+					return 0
+				},
+			},
+		)
+		assert.equal(result.status, "passed")
+		await assert.rejects(
+			runExtensionTests(options, { launchKind: "development-sidecar" }),
+			/Invalid persistent host launch mode/,
+		)
+	} finally {
+		await fs.rm(root, { recursive: true, force: true })
+	}
+})
+
 test("live Copilot and explicit scripted diagnostics use the normal sidecar with protected correlation and shared storage", async () => {
 	for (const providerMode of ["live-copilot", "scripted"] as const) {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "alpha-normal-runner-")))

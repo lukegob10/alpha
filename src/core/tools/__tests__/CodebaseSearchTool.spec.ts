@@ -116,6 +116,21 @@ it("does not retrieve or publish evidence when approval is denied", async () => 
 	expect(callbacks.setResultMetadata).toHaveBeenCalledWith({ status: "denied" })
 })
 
+it("does not substitute the active editor workspace for a task without a workspace", async () => {
+	const task = { cwd: "", say: vi.fn() } as unknown as Task
+	const callbacks = {
+		askApproval: vi.fn(),
+		handleError: vi.fn(),
+		pushToolResult: vi.fn(),
+	} as unknown as ToolCallbacks
+
+	await new CodebaseSearchTool().execute({ query: "ready" }, task, callbacks)
+
+	expect(CodeIndexManager.getInstance).not.toHaveBeenCalled()
+	expect(callbacks.askApproval).not.toHaveBeenCalled()
+	expect(callbacks.handleError).toHaveBeenCalledWith("codebase_search", expect.any(Error))
+})
+
 it.each(["current", "partial", "catching-up"] as const)(
 	"publishes honest empty-search coverage and finalizes once (%s)",
 	async (coverage) => {

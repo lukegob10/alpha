@@ -329,12 +329,12 @@ describe.each(["vscode", "execa"] as const)("completed %s command receipts", (pr
 		expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)).toBeUndefined()
 	})
 
-	it.each([0, 100])("retains truthful continuation metadata for a %s-token budget", async (maxOutputTokens) => {
+	it("retains unread output for a zero-token poll", async () => {
 		const fixture = await completedReceiptFixture(provider, "final diagnostic")
 		const first = (
 			await fixture.run("tiny", "write_stdin", {
 				session_id: fixture.sessionId,
-				max_output_tokens: maxOutputTokens,
+				max_output_tokens: 0,
 			})
 		).results[0]
 		expect(first).toMatchObject({
@@ -347,6 +347,50 @@ describe.each(["vscode", "execa"] as const)("completed %s command receipts", (pr
 		const retry = (await fixture.run("retry", "write_stdin", { session_id: fixture.sessionId })).results[0]
 		expect(retry.commandResult?.output).toBe("final diagnostic")
 		expect(retry.truncated).toBe(false)
+		expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)).toBeUndefined()
+	})
+
+	it("drains completed output in order across one-token polls", async () => {
+		const fixture = await completedReceiptFixture(provider, "1234🚀56done")
+		fixture.command.outputArchiveInterrupted = true
+		for (const [index, page] of ["1234", "🚀56", "done"].entries()) {
+			const result = (
+				await fixture.run(`small-${index}`, "write_stdin", {
+					session_id: fixture.sessionId,
+					max_output_tokens: 1,
+				})
+			).results[0]
+			expect(result.commandResult).toMatchObject({ output: page, exit_code: 0, output_archive_interrupted: true })
+			expect(result.content).toContain(i18next.t("common:errors.command_output_archive_interrupted"))
+			expect(result.content).toContain(`Output:\n${page}`)
+			if (index < 2) {
+				expect(result.commandResult).toMatchObject({ session_id: fixture.sessionId, has_more_output: true })
+				expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)).toBeDefined()
+			} else {
+				expect(result.commandResult).not.toHaveProperty("session_id")
+				expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)).toBeUndefined()
+			}
+		}
+	})
+
+	it("delivers a split terminal color sequence within each poll's rendered budget", async () => {
+		const output = "abc\x1b[31m"
+		const fixture = await completedReceiptFixture(provider, output)
+		let delivered = ""
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const result = (
+				await fixture.run(`color-${attempt}`, "write_stdin", {
+					session_id: fixture.sessionId,
+					max_output_tokens: 1,
+				})
+			).results[0]
+			const page = result.commandResult!.output
+			expect(page.length).toBeLessThanOrEqual(4)
+			expect(result.content).toContain(`Output:\n${page}`)
+			delivered += page
+			if (!result.commandResult!.has_more_output) break
+		}
+		expect(delivered).toBe(output)
 		expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)).toBeUndefined()
 	})
 
@@ -421,6 +465,60 @@ describe.each(["vscode", "execa"] as const)("completed %s command receipts", (pr
 })
 
 describe("native command transaction consistency", () => {
+	it("exposes launcher exit at yield and poll until the session's final receipt", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+		const fixture = commandFixture()
+		const launch = fixture.run("inherited-output", "exec_command", { cmd: 'node -e "process.exit(7)"' })
+		await fixture.launched
+		Object.assign(fixture.terminalProcess, { pendingOutputLeaderExit: { exit_code: 7 } })
+		fixture.terminalProcess.emit("leader_exited_with_open_output")
+		const initial = (await launch).results[0]
+		expect(initial.commandResult).toMatchObject({ session_id: expect.any(Number), leader_exit: { exit_code: 7 } })
+		const sessionId = initial.commandResult!.session_id!
+		const poll = () => fixture.run("poll", "write_stdin", { session_id: sessionId, yield_time_ms: 0 })
+		try {
+			const pendingPoll = poll()
+			await vi.advanceTimersByTimeAsync(5_000)
+			const waiting = (await pendingPoll).results[0]
+			expect(waiting.commandResult).toMatchObject({ session_id: sessionId, leader_exit: { exit_code: 7 } })
+			expect(waiting.commandResult).not.toHaveProperty("exit_code")
+			await fixture.finish(7)
+			const final = (await poll()).results[0].commandResult
+			expect(final).toMatchObject({ exit_code: 7 })
+			expect(final).not.toHaveProperty("leader_exit")
+			expect(final).not.toHaveProperty("session_id")
+		} finally {
+			commandSessionRegistry.releaseForTask(fixture.task)
+		}
+	})
+
+	it("wakes only the poll overlapping launcher exit while inherited output stays open", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+		const fixture = commandFixture()
+		const sessionId = await startBackgroundCommand(fixture)
+		const poll = (id: string) => fixture.run(id, "write_stdin", { session_id: sessionId, yield_time_ms: 30_000 })
+		try {
+			const waiting = poll("overlapping")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(fixture.terminalProcess.listenerCount("leader_exited_with_open_output")).toBe(1)
+			Object.assign(fixture.terminalProcess, { pendingOutputLeaderExit: { exit_code: 7 } })
+			fixture.terminalProcess.emit("leader_exited_with_open_output")
+			expect((await waiting).results[0].commandResult).toMatchObject({
+				session_id: sessionId,
+				leader_exit: { exit_code: 7 },
+			})
+			expect(fixture.terminalProcess.listenerCount("leader_exited_with_open_output")).toBe(0)
+			const final = poll("after-exit")
+			await vi.advanceTimersByTimeAsync(0)
+			expect(fixture.terminalProcess.listenerCount("leader_exited_with_open_output")).toBe(1)
+			await fixture.finish(7)
+			expect((await final).results[0].commandResult).toMatchObject({ exit_code: 7 })
+			expect(fixture.terminalProcess.listenerCount("leader_exited_with_open_output")).toBe(0)
+		} finally {
+			commandSessionRegistry.releaseForTask(fixture.task)
+		}
+	})
+
 	it("retains a normal nonzero exec_command exit as a successful transaction", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
 		const fixture = commandFixture()

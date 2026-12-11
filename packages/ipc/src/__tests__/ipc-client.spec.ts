@@ -5,6 +5,7 @@ import {
 	TaskCommandName,
 	ipcMessageSchema,
 	type ExecutionIdentity,
+	type TaskCommand,
 } from "@alpha-code/types"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -245,6 +246,28 @@ describe("IpcClient transport contracts", () => {
 		backend.deliver("message", message)
 		backend.deliver("message", { ...message, data: second })
 		expect(event.mock.calls).toEqual([[first], [second]])
+	})
+
+	it("rejects commands until the current connection is acknowledged", () => {
+		const { client, backend } = createClient()
+		const command: TaskCommand = { commandName: TaskCommandName.ResumeTask, data: "saved-task" }
+		backend.deliver("connect")
+		expect(() => client.sendCommand(command)).toThrow("IPC client is not ready to send commands")
+		backend.deliver("message", acknowledgement("first-client"))
+		backend.deliver("disconnect")
+		expect(() => client.sendCommand(command)).toThrow("IPC client is not ready to send commands")
+		backend.deliver("connect")
+		expect(() => client.sendCommand(command)).toThrow("IPC client is not ready to send commands")
+		expect(backend.emit).not.toHaveBeenCalled()
+
+		backend.deliver("message", acknowledgement("second-client"))
+		client.sendCommand(command)
+		expect(backend.emit).toHaveBeenCalledExactlyOnceWith("message", {
+			type: IpcMessageType.TaskCommand,
+			origin: IpcOrigin.Client,
+			clientId: "second-client",
+			data: command,
+		})
 	})
 
 	it("sends schema-valid commands with the acknowledged client ID and intact message data", () => {

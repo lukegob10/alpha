@@ -18,6 +18,12 @@ import { formatLanguage } from "./shared/language"
 import { ContextProxy } from "./core/config/ContextProxy"
 import { AgentControlStore } from "./core/agent/AgentControlStore"
 import { AlphaProvider } from "./core/webview/AlphaProvider"
+import {
+	isCurrentWorktreeAutoOpenMarker,
+	readWorktreeAutoOpenMarker,
+	worktreeAutoOpenKey,
+} from "./core/webview/worktree/autoOpenMarker"
+import { applyStoredTerminalSettings } from "./core/webview/settingsSaveHandler"
 import { DIFF_VIEW_URI_SCHEME } from "./integrations/editor/DiffViewProvider"
 import { TerminalRegistry } from "./integrations/terminal/TerminalRegistry"
 import { McpServerManager } from "./services/mcp/McpServerManager"
@@ -41,7 +47,10 @@ import { initializeI18n } from "./i18n"
 type ExtensionLifecycle = {
 	context: vscode.ExtensionContext
 	outputChannel?: vscode.OutputChannel
+	api?: API
 	stopChatGptAuth?: () => Promise<void>
+	codeIndexLifecycle?: ReturnType<typeof CodeIndexManager.startWorkspaceLifecycle>
+	scheduledTaskService?: ScheduledTaskService
 	terminalStarted?: boolean
 	providerStarted?: boolean
 	shutdown?: Promise<void>
@@ -57,17 +66,23 @@ function logLifecycle(lifecycle: ExtensionLifecycle, message: string): void {
 	}
 }
 
-async function checkWorktreeAutoOpen(lifecycle: ExtensionLifecycle): Promise<void> {
+async function checkWorktreeAutoOpen(lifecycle: ExtensionLifecycle, provider: AlphaProvider): Promise<void> {
 	if (lifecycle.shutdown) return
-	const { context } = lifecycle
+	const { globalState } = lifecycle.context
 	try {
-		const worktreeAutoOpenPath = context.globalState.get<string>("worktreeAutoOpenPath")
-		const currentPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-		if (!worktreeAutoOpenPath || !currentPath || path.relative(currentPath, worktreeAutoOpenPath) !== "") return
-
-		await vscode.commands.executeCommand("alpha.plusButtonClicked", "sidebar")
-		if (context.globalState.get<string>("worktreeAutoOpenPath") === worktreeAutoOpenPath) {
-			await context.globalState.update("worktreeAutoOpenPath", undefined)
+		const marker = readWorktreeAutoOpenMarker(globalState)
+		if (!marker) return
+		const isCurrent = () => {
+			const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri
+			return (
+				!lifecycle.shutdown &&
+				workspaceUri?.scheme === "file" &&
+				path.relative(workspaceUri.fsPath, marker.path) === "" &&
+				isCurrentWorktreeAutoOpenMarker(globalState, marker)
+			)
+		}
+		if (isCurrent() && (await provider.requestWorktreeDraft(isCurrent)) && isCurrent()) {
+			await globalState.update(worktreeAutoOpenKey, undefined)
 		}
 	} catch (error) {
 		logLifecycle(
@@ -92,9 +107,9 @@ export async function activate(context: vscode.ExtensionContext) {
 	// Own rejection even if activation fails before the provider can subscribe to readiness.
 	void startupConfigurationReady.catch(() => undefined)
 	try {
-		const api = await activateExtension(lifecycle, startupConfigurationReady)
+		const { api, provider } = await activateExtension(lifecycle, startupConfigurationReady)
 		completeStartupConfiguration()
-		void Promise.resolve().then(() => checkWorktreeAutoOpen(lifecycle))
+		void Promise.resolve().then(() => checkWorktreeAutoOpen(lifecycle, provider))
 		// Allows other extensions to activate once Alpha is ready.
 		void Promise.resolve()
 			.then(() => vscode.commands.executeCommand(`${Package.name}.activationCompleted`))
@@ -175,24 +190,11 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 			`[AutoImport] Error during auto-import: ${error instanceof Error ? error.message : String(error)}`,
 		)
 	}
+	applyStoredTerminalSettings(contextProxy)
 
-	// Initialize code index managers for all workspace folders.
-	if (vscode.workspace.workspaceFolders) {
-		for (const folder of vscode.workspace.workspaceFolders) {
-			const manager = CodeIndexManager.getInstance(context, folder.uri.fsPath)
-
-			if (manager) {
-				context.subscriptions.push(manager)
-				// Initialize in background; do not block extension activation
-				void manager.initialize(contextProxy, { refreshSecrets: false }).catch((error) => {
-					const message = error instanceof Error ? error.message : String(error)
-					outputChannel.appendLine(
-						`[CodeIndexManager] Error during background CodeIndexManager configuration/indexing for ${folder.uri.fsPath}: ${message}`,
-					)
-				})
-			}
-		}
-	}
+	lifecycle.codeIndexLifecycle = CodeIndexManager.startWorkspaceLifecycle(context, contextProxy, (message) =>
+		logLifecycle(lifecycle, message),
+	)
 
 	const ticketPanel = new TicketPanel(context, provider)
 	context.subscriptions.push(ticketPanel, { dispose: () => TicketStore.disposeSearchCaches() })
@@ -200,7 +202,7 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 		vscode.commands.registerCommand("alpha.openTickets", (target?: unknown) => ticketPanel.open(target)),
 	)
 	const scheduledTaskService = new ScheduledTaskService(context, provider, outputChannel)
-	context.subscriptions.push(scheduledTaskService)
+	lifecycle.scheduledTaskService = scheduledTaskService
 	provider.setScheduledTaskService(scheduledTaskService)
 	void scheduledTaskService.initialize().catch((error) => {
 		outputChannel.appendLine(
@@ -214,8 +216,8 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 		}),
 	)
 
-	registerCommands({ context, outputChannel, provider })
-	registerEditorChatSerializer({ context, outputChannel })
+	registerCommands({ context, outputChannel, provider, scheduledTaskService })
+	registerEditorChatSerializer({ context, outputChannel, scheduledTaskService })
 	registerHtmlDocumentViewer(context)
 
 	/**
@@ -293,7 +295,8 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 			`[performance] ${JSON.stringify({ phase: "extension_activation", durationMs: Math.round(performance.now() - activationStartedAt) })}`,
 		)
 	}
-	return new API(outputChannel, provider, socketPath, enableLogging)
+	const api = (lifecycle.api = new API(outputChannel, provider, socketPath, enableLogging))
+	return { api, provider }
 }
 
 export function deactivate(): Promise<void> {
@@ -301,9 +304,21 @@ export function deactivate(): Promise<void> {
 }
 
 function stopExtension(lifecycle: ExtensionLifecycle, rollbackSubscriptions?: vscode.Disposable[]): Promise<void> {
-	return (lifecycle.shutdown ??= shutdownExtension(lifecycle, rollbackSubscriptions).finally(() => {
-		if (extensionLifecycle === lifecycle) extensionLifecycle = undefined
-	}))
+	if (lifecycle.shutdown) return lifecycle.shutdown
+	let resolve!: () => void
+	let reject!: (error: unknown) => void
+	const shutdown = new Promise<void>((complete, fail) => {
+		resolve = complete
+		reject = fail
+	})
+	// Abort listeners can synchronously reenter shutdown.
+	lifecycle.shutdown = shutdown
+	void shutdownExtension(lifecycle, rollbackSubscriptions)
+		.finally(() => {
+			if (extensionLifecycle === lifecycle) extensionLifecycle = undefined
+		})
+		.then(resolve, reject)
+	return shutdown
 }
 
 async function shutdownExtension(lifecycle: ExtensionLifecycle, rollbackSubscriptions?: vscode.Disposable[]) {
@@ -318,13 +333,19 @@ async function shutdownExtension(lifecycle: ExtensionLifecycle, rollbackSubscrip
 	}
 
 	log(rollbackSubscriptions ? `${Package.name} activation failed` : `${Package.name} extension deactivated`)
-	// Stop browser authorization and close rollback registrations before joining view operations.
+	// Signal model and authentication work before joining view operations.
+	const modelProbesStopped = lifecycle.api?.stopModelProbes()
 	const chatGptAuthStopped = lifecycle.stopChatGptAuth?.()
+	const codeIndexStopped = lifecycle.codeIndexLifecycle
+		?.dispose()
+		.catch(() => log("Failed to stop workspace indexes"))
 	const subscriptionsStopped = rollbackSubscriptions
 		?.reverse()
 		.filter((subscription) => subscription !== outputChannel)
 		.map(dispose)
 
+	// Scheduled work owns admissions through the sidebar task provider.
+	if (lifecycle.scheduledTaskService) await dispose(lifecycle.scheduledTaskService)
 	if (lifecycle.providerStarted) {
 		try {
 			await AlphaProvider.disposeAll()
@@ -332,7 +353,9 @@ async function shutdownExtension(lifecycle: ExtensionLifecycle, rollbackSubscrip
 			log("Failed to dispose task providers")
 		}
 	}
+	await modelProbesStopped
 	await chatGptAuthStopped
+	await codeIndexStopped
 	if (subscriptionsStopped) await Promise.all(subscriptionsStopped)
 
 	if (lifecycle.providerStarted) {

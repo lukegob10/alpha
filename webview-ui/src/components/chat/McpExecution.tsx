@@ -285,7 +285,10 @@ export const McpExecution = ({
 									false,
 							}}
 							serverName={useMcpServer.serverName}
-							serverSource={server?.source}
+							serverSource={
+								useMcpServer.projectPath ? "project" : (useMcpServer.source ?? server?.source)
+							}
+							projectPath={useMcpServer.projectPath}
 							alwaysAllowMcp={alwaysAllowMcp}
 							isInChatContext={true}
 						/>

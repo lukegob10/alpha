@@ -4,6 +4,32 @@ import { normalizeAssistantMessageMetadata, type AssistantMessageMetadata } from
 
 import { normalizeToolHistory, toToolArgumentsString } from "./tool-history"
 import { getLifecycleHookDeveloperContext } from "./lifecycle-hook-context"
+import { t } from "../../i18n"
+
+/** Saved histories can contain URL images even though the pinned Anthropic SDK types only base64 sources. */
+export function getOpenAiImageUrl(source: unknown): string | undefined {
+	if (!source || typeof source !== "object" || !("type" in source)) return undefined
+	if (source.type === "url" && "url" in source && typeof source.url === "string") return source.url
+	if (
+		source.type === "base64" &&
+		"media_type" in source &&
+		typeof source.media_type === "string" &&
+		"data" in source &&
+		typeof source.data === "string"
+	) {
+		return `data:${source.media_type};base64,${source.data}`
+	}
+	return undefined
+}
+
+export function toOpenAiChatImage(
+	part: Anthropic.ImageBlockParam,
+): OpenAI.Chat.ChatCompletionContentPartImage | OpenAI.Chat.ChatCompletionContentPartText {
+	const url = getOpenAiImageUrl(part.source)
+	return url === undefined
+		? { type: "text", text: t("tools:mcpMedia.imageSourceUnsupported") }
+		: { type: "image_url", image_url: { url } }
+}
 
 /**
  * Options for converting Anthropic messages to OpenAI format.
@@ -142,7 +168,7 @@ export function convertToOpenAiMessages(
 				)
 
 				// Process tool result messages FIRST since they must follow the tool use messages
-				const toolResultImages: Anthropic.Messages.ImageBlockParam[] = []
+				const toolResultImages: OpenAI.Chat.ChatCompletionContentPartImage[] = []
 				toolMessages.forEach((toolMessage) => {
 					// The Anthropic SDK allows tool results to be a string or an array of text and image blocks, enabling rich and structured content. In contrast, the OpenAI SDK only supports tool results as a single string, so we map the Anthropic tool result parts into one concatenated string to maintain compatibility.
 					let content: string
@@ -154,7 +180,9 @@ export function convertToOpenAiMessages(
 							toolMessage.content
 								?.map((part) => {
 									if (part.type === "image") {
-										toolResultImages.push(part)
+										const image = toOpenAiChatImage(part)
+										if (image.type === "text") return image.text
+										toolResultImages.push(image)
 										return "(see following user message for image)"
 									}
 									return part.text
@@ -174,10 +202,7 @@ export function convertToOpenAiMessages(
 				if (toolResultImages.length > 0) {
 					openAiMessages.push({
 						role: "user",
-						content: toolResultImages.map((part) => ({
-							type: "image_url",
-							image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` },
-						})),
+						content: toolResultImages,
 					})
 				}
 
@@ -216,12 +241,7 @@ export function convertToOpenAiMessages(
 						openAiMessages.push({
 							role: "user",
 							content: filteredNonToolMessages.map((part) => {
-								if (part.type === "image") {
-									return {
-										type: "image_url",
-										image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` },
-									}
-								}
+								if (part.type === "image") return toOpenAiChatImage(part)
 								return { type: "text", text: part.text }
 							}),
 						})

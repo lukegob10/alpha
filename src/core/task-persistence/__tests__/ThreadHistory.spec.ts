@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
 import type { AgentLifecycleEvent, AgentTurnTerminalStatus, AlphaMessage } from "@alpha-code/types"
 
+import { createAgentResponse } from "../../agent/AgentResponse"
 import type { ApiMessage } from "../apiMessages"
+import { buildCanonicalAssistantHistoryContent } from "../canonicalAssistantHistory"
 import { buildThreadReadResult, forkTaskHistory } from "../ThreadHistory"
 import { invalidPersistedApiMessages } from "../validatePersistedApiMessages"
 
@@ -87,6 +89,44 @@ function lifecycleTurn(
 }
 
 describe("thread history projection", () => {
+	it.each(["local", "native", "sliding window"] as const)(
+		"keeps original turns, tool results and pagination cursors through %s compaction",
+		(kind) => {
+			const firstTurn = completedHistory()
+			const secondTurn: ApiMessage[] = [
+				{ role: "user", content: "Check another file", ts: 50 },
+				{ role: "assistant", content: "The next file is ready.", phase: "final_answer", ts: 60 },
+			]
+			const original = [...firstTurn, ...secondTurn]
+			const archived = firstTurn.map((message) =>
+				kind === "sliding window"
+					? { ...message, truncationParent: "boundary" }
+					: { ...message, condenseParent: "boundary" },
+			)
+			const marker: ApiMessage =
+				kind === "sliding window"
+					? {
+							role: "user",
+							content: "Earlier steps hidden",
+							isTruncationMarker: true,
+							truncationId: "boundary",
+						}
+					: {
+							role: kind === "native" ? "assistant" : "user",
+							content: [],
+							isSummary: true,
+							condenseId: "boundary",
+						}
+			const copies = kind === "native" ? [] : [{ ...firstTurn[0], condenseCopyParent: "boundary" }]
+			const compacted = [...archived, marker, ...copies, ...secondTurn]
+			const newest = read(original)
+			const previous = { cursor: newest.page.nextCursor, includeOutputs: true }
+
+			expect(read(compacted)).toEqual(newest)
+			expect(read(compacted, previous)).toEqual(read(original, previous))
+		},
+	)
+
 	it("exposes conversation and tool status while keeping outputs opt-in and provider state private", () => {
 		const result = read()
 		expect(result.turns).toHaveLength(1)
@@ -391,19 +431,51 @@ describe("thread history projection", () => {
 		expect(JSON.stringify(result)).not.toContain("signature")
 	})
 
-	it("preserves assistant phases and answers until the structured response budget is applied", () => {
+	it.each(["string", "blocks"])("preserves a legacy %s answer's phase, ID, and text before budgeting", (format) => {
 		const answer = "Useful answer detail. ".repeat(220)
+		const content: ApiMessage["content"] = format === "string" ? answer : [{ type: "text", text: answer }]
 		const result = read([
 			{ role: "user", content: "Explain this", ts: 1 },
-			{ role: "assistant", content: answer, phase: "partial_answer", ts: 2 },
+			{ role: "assistant", content, phase: "partial_answer", ts: 2 },
 		])
-		expect(result.turns[0].items).toContainEqual(
-			expect.objectContaining({
-				type: "agentMessage",
-				text: answer,
+		const [turn] = result.turns
+		expect(turn.items).toContainEqual({
+			type: "agentMessage",
+			id: `${turn.id}:1`,
+			text: answer,
+			phase: "partial_answer",
+		})
+	})
+
+	it("projects saved assistant messages and tool calls in their original order with source phases and IDs", () => {
+		const response = createAgentResponse([
+			{ type: "text", text: "Checking ", id: "commentary-1", phase: "commentary", outputIndex: 0 },
+			{ type: "text", text: "the repository.", id: "commentary-1", phase: "commentary", outputIndex: 0 },
+			{ type: "tool_call", id: "read-1", name: "read_file", arguments: { path: "a.ts" } },
+			{
+				type: "text",
+				text: "Here is what I know so far.",
+				id: "answer-1",
 				phase: "partial_answer",
-			}),
-		)
+				outputIndex: 2,
+			},
+		])
+		const history: ApiMessage[] = [
+			{ role: "user", content: "Inspect the repository", ts: 1 },
+			{
+				role: "assistant",
+				content: buildCanonicalAssistantHistoryContent(response),
+				agentResponseItems: response.items,
+				ts: 2,
+			},
+			{ role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: "Output" }], ts: 3 },
+		]
+		expect(read(history).turns[0].items.slice(1)).toEqual([
+			{ type: "agentMessage", id: "commentary-1", text: "Checking the repository.", phase: "commentary" },
+			{ type: "toolCall", id: "read-1", name: "read_file", status: "completed" },
+			{ type: "agentMessage", id: "answer-1", text: "Here is what I know so far.", phase: "partial_answer" },
+			{ type: "toolResult", id: "read-1", status: "completed" },
+		])
 	})
 })
 

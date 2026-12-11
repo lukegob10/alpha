@@ -19,6 +19,7 @@ import { handleChatGptAuthMessage } from "../chatGptAuthMessageHandler"
 
 describe("ChatGPT account messages", () => {
 	const status = { connected: false, connecting: false, accounts: [] }
+	const signOut = { type: "chatGptSignOut", accountId: "saved-registration", requestId: "sign-out-request" }
 	const view = { postMessageToWebview: vi.fn<(_: ExtensionMessage) => Promise<void>>() }
 	beforeEach(() => {
 		vi.clearAllMocks()
@@ -47,6 +48,8 @@ describe("ChatGPT account messages", () => {
 	})
 
 	it.each([
+		{ type: "chatGptSignOut", requestId: "sign-out-request" },
+		{ type: "chatGptSignOut", accountId: "saved-registration" },
 		{ type: "chatGptSelectAccount", accountId: "" },
 		{ type: "chatGptSelectAccount", accountId: 123 },
 		{ type: "chatGptSignIn", accountId: "saved", newAccount: true },
@@ -65,11 +68,27 @@ describe("ChatGPT account messages", () => {
 		expect(auth.selectAccount).toHaveBeenCalledWith("saved-registration")
 	})
 
+	it("acknowledges sign-out only after its credential transaction finishes", async () => {
+		let finish!: () => void
+		auth.signOut.mockReturnValueOnce(new Promise<void>((resolve) => (finish = resolve)))
+		const pending = handleChatGptAuthMessage(view, signOut)
+		expect(auth.signOut).toHaveBeenCalledWith(signOut.accountId)
+		expect(view.postMessageToWebview).not.toHaveBeenCalled()
+		finish()
+		await pending
+		expect(view.postMessageToWebview).toHaveBeenLastCalledWith({
+			type: "chatGptSignOutResult",
+			requestId: signOut.requestId,
+		})
+	})
+
 	it("reports a failed account action without disclosing its credentials", async () => {
 		auth.signOut.mockRejectedValueOnce(new Error("Authorization: Bearer private-refresh-token"))
-		await handleChatGptAuthMessage(view, { type: "chatGptSignOut" })
-		expect(view.postMessageToWebview).toHaveBeenCalledWith({
-			type: "chatGptAuthError",
+		await handleChatGptAuthMessage(view, signOut)
+		expect(auth.signOut).toHaveBeenCalledWith("saved-registration")
+		expect(view.postMessageToWebview).toHaveBeenLastCalledWith({
+			type: "chatGptSignOutResult",
+			requestId: signOut.requestId,
 			text: "common:chatGptAuth.failed",
 		})
 		expect(JSON.stringify(view.postMessageToWebview.mock.calls)).not.toContain("private-refresh-token")
@@ -84,11 +103,28 @@ describe("ChatGPT account messages", () => {
 		auth.signOut.mockRejectedValueOnce(
 			Object.assign(new Error("private details"), { code: "chatgpt_revocation_unconfirmed" }),
 		)
-		await handleChatGptAuthMessage(view, { type: "chatGptSignOut" })
-		expect(view.postMessageToWebview).toHaveBeenCalledWith({
-			type: "chatGptAuthError",
+		await handleChatGptAuthMessage(view, signOut)
+		expect(view.postMessageToWebview).toHaveBeenLastCalledWith({
+			type: "chatGptSignOutResult",
+			requestId: signOut.requestId,
 			text: "common:chatGptAuth.revocationUnconfirmed",
 		})
 		expect(JSON.stringify(view.postMessageToWebview.mock.calls)).not.toContain("private details")
+	})
+
+	it("refreshes the displayed account and rejects exactly the stale sign-out request", async () => {
+		auth.signOut.mockRejectedValueOnce(Object.assign(new Error(), { code: "chatgpt_sign_out_account_changed" }))
+		const current = { ...status, connected: true, accountId: "new-selection" }
+		auth.getStatus.mockResolvedValueOnce(current)
+		await handleChatGptAuthMessage(view, signOut)
+		expect(view.postMessageToWebview).toHaveBeenNthCalledWith(1, {
+			type: "chatGptAuthStatus",
+			chatGptAuthStatus: current,
+		})
+		expect(view.postMessageToWebview).toHaveBeenNthCalledWith(2, {
+			type: "chatGptSignOutResult",
+			requestId: signOut.requestId,
+			text: "common:chatGptAuth.signOutAccountChanged",
+		})
 	})
 })

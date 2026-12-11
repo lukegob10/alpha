@@ -3,6 +3,7 @@ import { ChevronRight } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import {
 	ticketSchema,
+	ticketIdSchema,
 	ticketTargetSchema,
 	ticketStatusOrder,
 	ticketTypeSchema,
@@ -45,7 +46,7 @@ import "./ticket-detail.css"
 
 const empty: TicketFields = { name: "", description: "", context: "", successCriteria: "", implementationSummary: "" }
 const statuses: TicketStatus[] = ticketStatusOrder
-type Draft = TicketFields & { status: TicketStatus; parentId?: string }
+type Draft = TicketFields & { status: TicketStatus; parentId?: string; creationId?: string }
 type StoredState = {
 	project: string
 	ticket?: Ticket
@@ -90,9 +91,12 @@ export default function TicketsView() {
 	const [importRecovery, setImportRecovery] = useState(false)
 	const importNeedsReload = useRef(false)
 	const [ticket, setTicket] = useState<Ticket | undefined>(initial?.ticket)
-	const [draft, setDraft] = useState<Draft | undefined>(
-		initial?.draft ?? (initial?.ticket && ticketDraft(initial.ticket)),
-	)
+	const [draft, setDraft] = useState<Draft | undefined>(() => {
+		if (initial?.ticket) return initial.draft ?? ticketDraft(initial.ticket)
+		if (!initial?.draft) return undefined
+		const creationId = ticketIdSchema.safeParse(initial.draft.creationId).data ?? crypto.randomUUID()
+		return { ...initial.draft, creationId }
+	})
 	const [editing, setEditing] = useState(
 		initial?.editing ??
 			(!!initial?.draft &&
@@ -104,6 +108,8 @@ export default function TicketsView() {
 	const [list, setList] = useState<TicketList>({ tickets: [], total: 0, invalidFiles: [] })
 	const [listLoading, setListLoading] = useState(true)
 	const [listError, setListError] = useState("")
+	const [projectLoadError, setProjectLoadError] = useState("")
+	const loadError = [projectLoadError, listError].filter(Boolean).join(" ")
 	const [relations, setRelations] = useState<TicketRelations>({ children: [] })
 	const [relationsLoading, setRelationsLoading] = useState(true)
 	const [relationsError, setRelationsError] = useState("")
@@ -148,7 +154,7 @@ export default function TicketsView() {
 	const request = useCallback(
 		(operation: TicketRequest["operation"], targetProject = latest.current.project) =>
 			new Promise<Result>((resolve, reject) => {
-				const requestId = String(++sequence.current)
+				const requestId = operation.action === "create" ? crypto.randomUUID() : String(++sequence.current)
 				const timer = setTimeout(
 					() => {
 						pending.current.delete(requestId)
@@ -194,12 +200,15 @@ export default function TicketsView() {
 			const message = event.data
 			if (message.type === "ticketOpen") {
 				const target = ticketTargetSchema.safeParse(message.target)
-				if (target.success) setNavigation(target.data)
+				if (target.success) {
+					setNavigation(target.data)
+					vscode.postTicketMessage({ type: "ticketOpenAccepted", requestId: message.requestId })
+				}
 			} else if (message.type === "ticketProjects") {
 				setProjects(message.projects)
 				setProjectsLoaded(true)
-				if (message.error) {
-					setListError(message.error)
+				setProjectLoadError(message.error ?? "")
+				if (message.error && !message.projects.length) {
 					setListLoading(false)
 				} else {
 					setRefresh((value) => value + 1)
@@ -600,7 +609,7 @@ export default function TicketsView() {
 	}
 	const save = async (): Promise<Ticket | undefined> => {
 		if (!draft) return ticket
-		const { status, parentId, ...fields } = draft
+		const { status, parentId, creationId, ...fields } = draft
 		const result = ticket
 			? await request({
 					action: "update",
@@ -612,7 +621,7 @@ export default function TicketsView() {
 						parentId: parentId ?? null,
 					},
 				})
-			: await request({ action: "create", input: { ...fields, parentId }, initialStatus: status })
+			: await request({ action: "create", input: { ...fields, parentId }, initialStatus: status, creationId })
 		accept(result)
 		setRefresh((value) => value + 1)
 		return ticketSchema.parse(result)
@@ -764,6 +773,11 @@ export default function TicketsView() {
 										returnToTicket.current = undefined
 									})
 								}}>
+								{project && !projectAvailable && (
+									<option value={project} disabled>
+										{t("projectUnavailable")}
+									</option>
+								)}
 								{projects.map((p) => (
 									<option key={p.id} value={p.id}>
 										{p.name}
@@ -837,7 +851,7 @@ export default function TicketsView() {
 							latest.current = { ...latest.current, id: undefined, revision: undefined, dirty: false }
 							if (!showingDetail) listScroll.current = page.current?.scrollTop ?? 0
 							setTicket(undefined)
-							setDraft({ ...empty, status: "backlog" })
+							setDraft({ ...empty, status: "backlog", creationId: crypto.randomUUID() })
 							setEditing(true)
 							setChanged(false)
 						})
@@ -874,10 +888,10 @@ export default function TicketsView() {
 					))}
 				</nav>
 			)}
-			{projectsLoaded && !projectAvailable && !listError && <p>{t("noProject")}</p>}
-			{listError && (
+			{projectsLoaded && !projectAvailable && !loadError && <p>{t("noProject")}</p>}
+			{loadError && (
 				<p role="alert" className="tickets-notice">
-					{listError}{" "}
+					{loadError}{" "}
 					<button
 						disabled={busy || listLoading}
 						onClick={() => vscode.postTicketMessage({ type: "ticketsReady" })}>
@@ -985,7 +999,12 @@ export default function TicketsView() {
 								latest.current = { ...latest.current, id: undefined, revision: undefined, dirty: false }
 								returnToTicket.current = ticket.id
 								setTicket(undefined)
-								setDraft({ ...empty, status: "backlog", parentId: ticket.id })
+								setDraft({
+									...empty,
+									status: "backlog",
+									parentId: ticket.id,
+									creationId: crypto.randomUUID(),
+								})
 								setParentQuery("")
 								setEditing(true)
 								setChanged(false)

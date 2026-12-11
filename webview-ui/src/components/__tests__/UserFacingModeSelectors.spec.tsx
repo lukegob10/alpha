@@ -94,7 +94,7 @@ describe("secondary user-facing mode selectors", () => {
 				},
 			],
 		}
-		render(<ScheduledTasksView onDone={vi.fn()} targetTaskId="legacy-schedule" />)
+		render(<ScheduledTasksView onDone={vi.fn()} target={{ taskId: "legacy-schedule" }} />)
 
 		await waitFor(() => {
 			expect(screen.queryByTestId("select-item-orchestrator")).not.toBeInTheDocument()
@@ -124,7 +124,8 @@ describe("secondary user-facing mode selectors", () => {
 		}
 		mockExtensionState = { ...baseState(), scheduledTasks: [scheduledTask] }
 
-		const { rerender } = render(<ScheduledTasksView onDone={vi.fn()} targetTaskId="schedule-1" />)
+		const target = { taskId: "schedule-1" }
+		const { rerender } = render(<ScheduledTasksView onDone={vi.fn()} target={target} />)
 
 		await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Existing schedule"))
 		fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Unsaved schedule edit" } })
@@ -133,7 +134,7 @@ describe("secondary user-facing mode selectors", () => {
 			...mockExtensionState,
 			scheduledTasks: [{ ...scheduledTask, lastRunStatus: "succeeded" }],
 		}
-		rerender(<ScheduledTasksView onDone={vi.fn()} targetTaskId="schedule-1" />)
+		rerender(<ScheduledTasksView onDone={vi.fn()} target={target} />)
 
 		expect(screen.getByLabelText("Name")).toHaveValue("Unsaved schedule edit")
 		expect(screen.getByLabelText("Prompt")).toHaveValue("Keep the existing prompt")

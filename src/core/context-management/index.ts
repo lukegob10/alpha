@@ -4,11 +4,14 @@ import crypto from "crypto"
 import { ApiHandler, ApiHandlerCreateMessageMetadata } from "../../api"
 import {
 	countContextTokens,
+	countHistoryTokens,
 	createTokenCountContext,
 	getEffectiveApiHistory,
 	getLogicalStepStarts,
 	hasToolCallResultIntegrity,
+	MAX_PRESERVED_USER_MESSAGE_TOKENS,
 	selectRecentTail,
+	selectVerbatimUserMessages,
 	summarizeConversation,
 	SummarizeResponse,
 	TokenCountContext,
@@ -88,11 +91,13 @@ async function truncateToTokenBudget(
 			remoteDeadline: metadata?.deadline,
 		})
 	signal?.throwIfAborted()
-	const active = getEffectiveApiHistory(messages, apiHandler.nativeCompaction?.scope ?? null)
+	const scope = apiHandler.nativeCompaction?.scope ?? null
+	const projectionSources = new Map<ApiMessage, ApiMessage>()
+	const active = getEffectiveApiHistory(messages, scope, projectionSources)
+	const storedRecord = (message: ApiMessage) => projectionSources.get(message) ?? message
 	const truncationId = crypto.randomUUID()
 	const unchanged = { messages, truncationId, messagesRemoved: 0, tokens: 0, status: "exhausted" as const }
-	const storedMessages = new Set(messages)
-	if (!hasToolCallResultIntegrity(active) || active.some((message) => !storedMessages.has(message))) return unchanged
+	if (!hasToolCallResultIntegrity(active)) return unchanged
 	const starts = getLogicalStepStarts(active)
 	if (starts.length < 2) return unchanged
 	const firstStepEnd = starts[1]
@@ -115,39 +120,72 @@ async function truncateToTokenBudget(
 	const eligibleStarts = starts.filter((start) => start > firstStepEnd)
 	const minimumTailStart =
 		eligibleStarts.filter((start) => start <= requestedStart).at(-1) ?? eligibleStarts[0] ?? active.length
+	const newestStepStart = starts[starts.length - 1]
+	const newestStep = active.slice(newestStepStart)
+	const newestTokens = await countHistoryTokens(newestStep, apiHandler, operation)
+	if (!Number.isFinite(newestTokens) || newestTokens < 0) {
+		return { ...unchanged, tokens: Number.NaN, status: "no_progress" }
+	}
+	// Codex 007add6a compact.rs keeps unread mail exactly once. Mail in the first or
+	// newest step is already mandatory; reserve intervening mail even if the tail moves across it.
+	const prefix = active.slice(firstStepEnd, newestStepStart)
+	const pendingMailIds = getPendingAgentMailIds(messages)
+	const reservedMail = new Set(
+		prefix.filter((message) => message.agent_message_id && pendingMailIds.has(message.agent_message_id)),
+	)
+	const reservedMailTokens = await countHistoryTokens([...reservedMail], apiHandler, operation)
+	if (!Number.isFinite(reservedMailTokens) || reservedMailTokens < 0) {
+		return { ...unchanged, tokens: Number.NaN, status: "no_progress" }
+	}
+	const historyBudget = maxContextTokens - fixedTokens - reservedMailTokens
+	// Like Codex ba4148fa local compaction, keep bounded direct user records beside
+	// the shortened history. A steer may share a record with a much larger tool result.
+	const canCarryUserText = (message: ApiMessage) => message.input_origin !== "agent" && !message.agent_message_id
+	const carried = await selectVerbatimUserMessages(
+		prefix.filter(canCarryUserText),
+		newestStep.filter(canCarryUserText),
+		Math.max(0, Math.min(MAX_PRESERVED_USER_MESSAGE_TOKENS, historyBudget - newestTokens)),
+		apiHandler,
+		operation,
+	)
+	if (!Number.isFinite(carried.tokens)) {
+		return { ...unchanged, tokens: Number.NaN, status: "no_progress" }
+	}
 	const tail = await selectRecentTail(
 		active,
 		apiHandler,
-		maxContextTokens - fixedTokens,
+		historyBudget - carried.tokens,
 		minimumTailStart,
 		signal,
 		operation,
+		reservedMail,
 	)
 	if (!Number.isFinite(tail.tokens) || tail.tokens < 0) {
 		return { ...unchanged, tokens: Number.NaN, status: "no_progress" }
 	}
 	if (tail.startIndex === active.length || tail.startIndex <= firstStepEnd) return unchanged
-	const pendingMailIds = getPendingAgentMailIds(messages)
+	// Codex 007add6a normalizes orphan outputs for requests. Tag the saved originals
+	// so rewind can also restore mixed records whose provider-visible content was filtered.
 	const hidden = new Set(
 		active
 			.slice(firstStepEnd, tail.startIndex)
-			.filter((message) => !message.agent_message_id || !pendingMailIds.has(message.agent_message_id)),
+			.filter((message) => !reservedMail.has(message))
+			.map(storedRecord),
 	)
-	if (hidden.size === 0) return unchanged
-	const insertIndex = messages.indexOf(active[tail.startIndex])
-	const tagged = messages.map((message) =>
-		hidden.has(message) ? { ...message, truncationParent: truncationId } : message,
-	)
-	tagged.splice(insertIndex, 0, marker)
-	if (!hasToolCallResultIntegrity(getEffectiveApiHistory(tagged, apiHandler.nativeCompaction?.scope ?? null)))
+	if (hidden.size === 0 || (carried.unrepresentedNewest && hidden.has(storedRecord(carried.unrepresentedNewest))))
 		return unchanged
-	const tokens = await countContextTokens(
-		getEffectiveApiHistory(tagged, apiHandler.nativeCompaction?.scope ?? null),
-		apiHandler,
-		systemPrompt,
-		metadata,
-		operation,
-	)
+	const copies = new Map(carried.sources.map((source, index) => [storedRecord(source), carried.messages[index]]))
+	const tailStart = storedRecord(active[tail.startIndex])
+	const tagged = messages.flatMap((message) => {
+		if (message === tailStart) return [marker, message]
+		if (!hidden.has(message)) return [message]
+		const archived = { ...message, truncationParent: truncationId }
+		const copy = copies.get(message)
+		return copy ? [archived, { ...copy, condenseCopyParent: truncationId }] : [archived]
+	})
+	const candidate = getEffectiveApiHistory(tagged, scope)
+	if (!hasToolCallResultIntegrity(candidate)) return unchanged
+	const tokens = await countContextTokens(candidate, apiHandler, systemPrompt, metadata, operation)
 	signal?.throwIfAborted()
 	if (
 		!Number.isFinite(tokens) ||

@@ -6,38 +6,50 @@ import { constants as fsConstants } from "fs"
 import { Package } from "../shared/package"
 import { t } from "../i18n"
 
+function isAbsoluteStoragePath(value: unknown): value is string {
+	return typeof value === "string" && !value.includes("\0") && path.isAbsolute(value)
+}
+
 /**
  * Gets the base storage path for conversations
  * If a custom path is configured, uses that path
  * Otherwise uses the default VSCode extension global storage path
  */
-export async function getStorageBasePath(defaultPath: string): Promise<string> {
-	// Get user-configured custom storage path
-	let customStoragePath = ""
+export async function getStorageBasePath(defaultPath: string, { readOnly = false } = {}): Promise<string> {
+	let customStoragePath: unknown
 
 	try {
-		// This is the line causing the error in tests
-		const config = vscode.workspace.getConfiguration(Package.name)
-		customStoragePath = config.get<string>("customStoragePath", "")
-	} catch (error) {
+		customStoragePath = vscode.workspace.getConfiguration(Package.name).get("customStoragePath", "")
+	} catch {
 		console.warn("Could not access VSCode configuration - using default path")
 		return defaultPath
 	}
 
-	// If no custom path is set, use default path
-	if (!customStoragePath) {
+	if (!isAbsoluteStoragePath(customStoragePath)) {
+		if (!readOnly && typeof customStoragePath === "string" && customStoragePath && vscode.window) {
+			void vscode.window.showErrorMessage(
+				t("common:errors.custom_storage_path_unusable", { path: customStoragePath }),
+			)
+		}
 		return defaultPath
 	}
 
 	try {
-		// Ensure custom path exists
-		await fs.mkdir(customStoragePath, { recursive: true })
+		if (readOnly) {
+			if (!(await fs.stat(customStoragePath)).isDirectory()) return defaultPath
+		} else {
+			await fs.mkdir(customStoragePath, { recursive: true })
+		}
 
 		// Check directory write permission without creating temp files
 		await fs.access(customStoragePath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK)
 
 		return customStoragePath
 	} catch (error) {
+		if (readOnly) {
+			// A missing path may be a new configured root that the next write creates.
+			return (error as NodeJS.ErrnoException).code === "ENOENT" ? customStoragePath : defaultPath
+		}
 		// If path is unusable, report error and fall back to default path
 		console.error(`Custom storage path is unusable: ${error instanceof Error ? error.message : String(error)}`)
 		if (vscode.window) {
@@ -50,8 +62,8 @@ export async function getStorageBasePath(defaultPath: string): Promise<string> {
 /** Resolves the configured storage location without creating or modifying directories. */
 export function getStorageBasePathReadOnly(defaultPath: string): string {
 	try {
-		const customStoragePath = vscode.workspace.getConfiguration(Package.name).get<string>("customStoragePath", "")
-		return customStoragePath || defaultPath
+		const customStoragePath = vscode.workspace.getConfiguration(Package.name).get("customStoragePath", "")
+		return isAbsoluteStoragePath(customStoragePath) ? customStoragePath : defaultPath
 	} catch {
 		return defaultPath
 	}

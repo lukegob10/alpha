@@ -477,7 +477,7 @@ describe("native provider projections of accepted freeform history", () => {
 						functionResponse: {
 							id: "reused",
 							name: "apply_patch",
-							response: { name: "apply_patch", content: "Error: denied" },
+							response: { name: "apply_patch", error: "Error: denied" },
 						},
 					},
 				],
@@ -498,7 +498,7 @@ describe("native provider projections of accepted freeform history", () => {
 						functionResponse: {
 							id: "reused",
 							name: "read_file",
-							response: { name: "read_file", content: "" },
+							response: { name: "read_file", error: "" },
 						},
 					},
 				],

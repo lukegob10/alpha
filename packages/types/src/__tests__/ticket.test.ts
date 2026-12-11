@@ -204,16 +204,21 @@ describe("ticket wire contracts", () => {
 		expect(createTicketSchema.safeParse({ name: "Ticket", path: "../escape" }).success).toBe(false)
 		expect(createTicketSchema.safeParse({ name: "", context: "x".repeat(16001) }).success).toBe(false)
 	})
-	it("accepts an optional initial status on editor creates only", () => {
+	it("accepts an optional initial status and creation ID on editor creates only", () => {
 		const operation = { action: "create", input: { name: "Ticket" } }
 		const base = { type: "ticketRequest", project: "project", requestId: "create-ticket" }
 		expect(ticketRequestSchema.parse({ ...base, operation }).operation).toEqual(operation)
-		const withStatus = { ...operation, initialStatus: "complete" }
-		expect(ticketRequestSchema.parse({ ...base, operation: withStatus }).operation).toEqual(withStatus)
+		const creationId = "1f049f4e-3e93-4a9e-9b51-9b434422ce97"
+		const withIntent = { ...operation, initialStatus: "complete", creationId }
+		expect(ticketRequestSchema.parse({ ...base, operation: withIntent }).operation).toEqual(withIntent)
 		expect(
 			ticketRequestSchema.safeParse({ ...base, operation: { ...operation, initialStatus: "unknown" } }).success,
 		).toBe(false)
+		expect(ticketRequestSchema.safeParse({ ...base, operation: { ...operation, creationId: "../" } }).success).toBe(
+			false,
+		)
 		expect(createTicketSchema.safeParse({ ...operation.input, initialStatus: "complete" }).success).toBe(false)
+		expect(createTicketSchema.safeParse({ ...operation.input, creationId }).success).toBe(false)
 	})
 	it("requires a revision and rejects unknown message actions", () => {
 		expect(

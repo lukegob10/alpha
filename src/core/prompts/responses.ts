@@ -1,6 +1,6 @@
 import { Anthropic } from "@anthropic-ai/sdk"
 import * as path from "path"
-import * as diff from "diff"
+import { createPrettyPatch } from "../diff/stats"
 import { AlphaIgnoreController, LOCK_TEXT_SYMBOL } from "../ignore/AlphaIgnoreController"
 import { AlphaProtectedController } from "../protect/AlphaProtectedController"
 
@@ -198,15 +198,8 @@ Otherwise, continue the remaining work.
 		}
 	},
 
-	createPrettyPatch: (filename = "file", oldStr?: string, newStr?: string) => {
-		// strings cannot be undefined or diff throws exception
-		const patch = diff.createPatch(filename.toPosix(), oldStr || "", newStr || "", undefined, undefined, {
-			context: 3,
-		})
-		const lines = patch.split("\n")
-		const prettyPatchLines = lines.slice(4)
-		return prettyPatchLines.join("\n")
-	},
+	createPrettyPatch: (filename = "file", oldStr?: string, newStr?: string) =>
+		createPrettyPatch(filename.toPosix(), oldStr || "", newStr || ""),
 }
 
 // to avoid circular dependency

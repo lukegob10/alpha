@@ -16,6 +16,7 @@ export const ChatGptAuth = () => {
 	const [pending, setPending] = useState<AuthAction>()
 	const [error, setError] = useState<string>()
 	const pendingRef = useRef<AuthAction>()
+	const pendingSignOutRequestId = useRef<string>()
 
 	useEffect(() => {
 		const receive = (event: MessageEvent<ExtensionMessage>) => {
@@ -28,10 +29,17 @@ export const ChatGptAuth = () => {
 					accountId: next.accountId,
 					accounts: next.accounts?.map(({ id, email, connected }) => ({ id, email, connected })),
 				})
+				if (pendingRef.current === "signOut") return
 				pendingRef.current = undefined
 				setPending(undefined)
 				if (next.connected) setError(undefined)
-			} else if (event.data.type === "chatGptAuthError") {
+			} else if (event.data.type === "chatGptSignOutResult") {
+				if (!pendingSignOutRequestId.current || event.data.requestId !== pendingSignOutRequestId.current) return
+				pendingSignOutRequestId.current = undefined
+				pendingRef.current = undefined
+				setPending(undefined)
+				setError(event.data.text)
+			} else if (event.data.type === "chatGptAuthError" && pendingRef.current !== "signOut") {
 				setError(event.data.text)
 				setStatus((previous) => ({ ...previous, connecting: false }))
 				pendingRef.current = undefined
@@ -106,8 +114,16 @@ export const ChatGptAuth = () => {
 					<Button
 						type="button"
 						variant="secondary"
-						disabled={busy}
-						onClick={() => startAction("signOut", () => vscode.postMessage({ type: "chatGptSignOut" }))}>
+						disabled={busy || !status.accountId}
+						onClick={() => {
+							const accountId = status.accountId
+							if (!accountId) return
+							startAction("signOut", () => {
+								const requestId = crypto.randomUUID()
+								pendingSignOutRequestId.current = requestId
+								vscode.postMessage({ type: "chatGptSignOut", accountId, requestId })
+							})
+						}}>
 						{t("settings:providers.chatGpt.signOut")}
 					</Button>
 				) : (

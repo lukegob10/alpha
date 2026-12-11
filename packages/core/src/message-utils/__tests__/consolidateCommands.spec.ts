@@ -90,6 +90,16 @@ describe("consolidateCommands", () => {
 		expect(consolidateCommands([request, first])[0]).not.toBe(consolidateCommands([request, first])[0])
 	})
 
+	it("projects a replacement undefined field from the command source", () => {
+		const command: AlphaMessage = { ts: 1, type: "ask", ask: "command", text: "pwd", images: undefined }
+		consolidateCommands([command])
+		delete command.images
+		command.isAnswered = undefined
+		const [projected] = consolidateCommands([command])
+		expect(projected).toHaveProperty("isAnswered", undefined)
+		expect(projected).not.toHaveProperty("images")
+	})
+
 	it("associates batched outputs with their own approvals across other commands and reload", () => {
 		const messages: AlphaMessage[] = [
 			{ type: "ask", ask: "command", text: "git status", ts: 1000 },
@@ -106,6 +116,26 @@ describe("consolidateCommands", () => {
 			`legacy\n${COMMAND_OUTPUT_STRING}legacy output`,
 		])
 		expect(messages[0]!.text).toBe("git status")
+	})
+
+	it("preserves distinct source rows when command and MCP approvals share a saved timestamp", () => {
+		const text: AlphaMessage = { ts: 1, type: "say", say: "text", text: "saved response" }
+		const command: AlphaMessage = { ts: 1, type: "ask", ask: "command", text: "pwd" }
+		const mcp: AlphaMessage = { ts: 1, type: "ask", ask: "use_mcp_server", text: "{}", toolCallId: "mcp" }
+		for (const commandExecutionId of ["1", undefined]) {
+			const messages: AlphaMessage[] = [
+				text,
+				command,
+				mcp,
+				{ ts: 2, type: "say", say: "command_output", text: "repo", commandExecutionId },
+				{ ts: 3, type: "say", say: "mcp_server_response", text: "result", toolCallId: "mcp" },
+			]
+			expect(consolidateCommands(messages)).toEqual([
+				text,
+				{ ...command, text: `pwd\n${COMMAND_OUTPUT_STRING}repo` },
+				{ ...mcp, text: '{"response":"result"}' },
+			])
+		}
 	})
 	describe("command sequences", () => {
 		it("should consolidate command and command_output messages", () => {

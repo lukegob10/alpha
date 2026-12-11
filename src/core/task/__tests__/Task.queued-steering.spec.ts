@@ -369,6 +369,8 @@ it("returns accepted steering input to the queue if a command timeout supersedes
 	vi.useFakeTimers()
 	vi.setSystemTime(1_000)
 	const { task, queue } = harness()
+	Object.assign(task, { commandExecutionEvidence: new Map() })
+	task.beginCommandExecution("command-call", "command-attempt")
 	const publishing = deferred()
 	const publication = deferred()
 	vi.mocked(task["addToAlphaMessages"]).mockImplementationOnce(async () => {
@@ -379,11 +381,14 @@ it("returns accepted steering input to the queue if a command timeout supersedes
 	const rejected = expect(pending).rejects.toThrow("superseded")
 	void rejected.catch(() => undefined)
 	await publishing.promise
-	expect(task["activeAsk"]?.type).toBe("command_output")
+	expect(task["activeAsk"]).toMatchObject({ type: "command_output", commandExecutionId: "command-attempt" })
 	const message = queue.addMessage("STEER_BEFORE_COMMAND_TIMEOUT")!
 	await task.steerQueuedUserMessage(message.id)
 	vi.setSystemTime(1_001)
 	task.supersedePendingAsk()
+	const stop = vi.spyOn(task, "stopCommandExecution").mockResolvedValue(undefined)
+	await task.handleTerminalOperation("abort", 1_000)
+	expect(stop).not.toHaveBeenCalled()
 	publication.resolve()
 	await vi.advanceTimersByTimeAsync(100)
 	await rejected

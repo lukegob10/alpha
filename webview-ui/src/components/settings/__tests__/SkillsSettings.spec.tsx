@@ -564,8 +564,11 @@ describe("SkillsSettings", () => {
 			.getAllByTestId("button")
 			.find((button) => button.querySelector(".lucide-settings"))
 		fireEvent.click(configureButton!)
-		fireEvent.click(screen.getByTestId("checkbox-mode-any"))
+		const anyMode = screen.getByLabelText("settings:skills.modeDialog.anyMode")
+		fireEvent.click(anyMode)
 		expect(screen.getByTestId("checkbox-mode-code")).not.toBeChecked()
+		fireEvent.click(anyMode)
+		expect(anyMode).toBeChecked()
 		fireEvent.click(screen.getByText("settings:skills.modeDialog.save"))
 		expect(vscode.postMessage).toHaveBeenLastCalledWith({
 			type: "updateSkillModes",

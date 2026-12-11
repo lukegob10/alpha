@@ -17,9 +17,8 @@ const fixture = (historyReady: Promise<void> = Promise.resolve()) => {
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskNavigationGeneration: 0,
 		taskHistoryStoreReady: historyReady,
-		taskHistoryStore: { readExistingTask: lookup },
-		taskSessions: { isHistoryDeleting: () => false },
 		focusTask: focus,
+		getTaskWithId: lookup,
 		createTaskWithHistoryItem: restore,
 	})
 	return { provider, focus, lookup, restore }
@@ -33,7 +32,7 @@ describe("editor chat identity restoration", () => {
 		expect(focus).not.toHaveBeenCalled()
 		ready.resolve()
 		await expect(restoring).resolves.toBe(true)
-		expect(lookup).toHaveBeenCalledWith("saved-task", expect.any(Function))
+		expect(lookup).toHaveBeenCalledWith("saved-task", { includeApiConversationHistory: false })
 		expect(restore).toHaveBeenCalledWith(
 			{ id: "saved-task" },
 			expect.objectContaining({
@@ -108,7 +107,7 @@ describe("editor chat identity restoration", () => {
 
 	it("propagates missing history so the panel can explain the failure without resetting data", async () => {
 		const { provider, lookup, restore } = fixture()
-		lookup.mockResolvedValue(undefined)
+		lookup.mockRejectedValue(new Error("Task not found"))
 		await expect(provider.restoreEditorTask("deleted-task", () => true)).rejects.toThrow("Task not found")
 		expect(restore).not.toHaveBeenCalled()
 	})

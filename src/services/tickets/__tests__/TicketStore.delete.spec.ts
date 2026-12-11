@@ -75,6 +75,23 @@ describe("TicketStore deletion", () => {
 		expect(await store.read(child.id)).toEqual(detached)
 	})
 
+	it("preserves a parent when a malformed child cannot be checked for deletion", async () => {
+		const parent = await store.create({ name: "Parent" })
+		const child = await store.create({ name: "Child", parentId: parent.id })
+		const childFile = await store.markdownPath(child.id)
+		const original = await fs.readFile(childFile, "utf8")
+		const malformed = original.replace(/^name:.*$/m, "name: ''")
+		await fs.writeFile(childFile, malformed)
+		const target = { id: parent.id, expectedRevision: parent.revision }
+
+		await expect(store.deleteMany({ tickets: [target] })).rejects.toThrow("Repair invalid ticket Markdown")
+		await expect(store.delete(target)).rejects.toThrow("Repair invalid ticket Markdown")
+		expect(await store.read(parent.id)).toEqual(parent)
+		expect(await fs.readFile(childFile, "utf8")).toBe(malformed)
+		await fs.writeFile(childFile, original)
+		expect((await store.read(child.id)).parentId).toBe(parent.id)
+	})
+
 	it.each([false, true])(
 		"never reuses a deleted reference when sequence metadata is missing: %s",
 		async (missingSequence) => {

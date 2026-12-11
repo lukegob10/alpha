@@ -969,6 +969,31 @@ export async function runHistoryUi(executable: string, output: string, expectedH
 			`d.querySelector(${javascriptLiteral(modalOpener)})`,
 		)
 		await capture("diagram-ready")
+		await activateSelector('button[aria-label="Open diagram"]')
+		let previewSession: string | undefined
+		await waitUntil(
+			async () => {
+				if (!previewSession) {
+					const { targetInfos } = await connection.request<{ targetInfos: Target[] }>("Target.getTargets")
+					const preview = targetInfos.find((target) =>
+						target.url.includes("extensionId=vscode.media-preview"),
+					)
+					if (!preview) return false
+					previewSession = (await attach(preview.targetId)).sessionId
+				}
+				return evaluate<boolean>("!!d.querySelector('body.ready img')?.naturalWidth", previewSession)
+			},
+			Date.now() + 15_000,
+			"Native diagram preview did not load",
+		)
+		const fits = await evaluate<boolean>(
+			`(()=>{const image=d.querySelector("img"), page=d.scrollingElement;
+				return image.naturalWidth<=page.clientWidth && image.naturalHeight<=page.clientHeight
+					&& page.scrollWidth===page.clientWidth && page.scrollHeight===page.clientHeight})()`,
+			previewSession,
+		)
+		assert.ok(fits, "The two-node diagram fits at natural size without blank scrolling")
+		await capture("diagram-open")
 		await fs.writeFile(
 			path.join(directory, "diagram-lazy-loading.json"),
 			JSON.stringify({

@@ -17,8 +17,8 @@ export async function writeJsonAtomic(filePath: string, value: unknown): Promise
 	await writeAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`)
 }
 
-export async function readJson<T>(filePath: string): Promise<T> {
-	return JSON.parse(await fs.readFile(filePath, "utf8")) as T
+export async function readJson(filePath: string): Promise<unknown> {
+	return JSON.parse(await fs.readFile(filePath, "utf8"))
 }
 
 export async function fileExists(filePath: string): Promise<boolean> {

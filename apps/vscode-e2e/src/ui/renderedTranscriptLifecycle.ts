@@ -187,6 +187,36 @@ export async function exerciseRenderedTranscriptLifecycle(
 		await acknowledge("transcript-hydrated")
 		for (const cycle of ["one", "two", "three"]) {
 			await sample(`transcript-growing-${cycle}`)
+			if (cycle === "one") {
+				const { taskId } = JSON.parse(
+					await fs.readFile(path.join(directory, "ui-stage-transcript-growing-one.json"), "utf8"),
+				)
+				await activate(`d.querySelector('button[aria-label="Switch chat"]')`)
+				const item = `d.querySelector('[data-testid="task-item-'+CSS.escape(${javascriptLiteral(taskId)})+'"]')`
+				await waitUntil(
+					() => evaluate<boolean>(`!!(${item})`),
+					Date.now() + 10_000,
+					"transcript_switcher_timeout",
+				)
+				// Watch through the host receipt and full delivery. A final-state check misses a blank painted frame.
+				const continuity = await evaluate<{ minimum: number; refreshed: boolean }>(`new Promise(resolve=>{
+					const w=d.defaultView,id=${javascriptLiteral(taskId)},rows=()=>d.querySelectorAll('[data-chat-message-index]').length;
+					let minimum=rows(),opened=false,delivered=false,frame;
+					const observe=()=>{minimum=Math.min(minimum,rows())};
+					const changes=new w.MutationObserver(observe);
+					const finish=refreshed=>{w.clearTimeout(timer);w.cancelAnimationFrame(frame);changes.disconnect();
+						w.removeEventListener('message',receive);observe();resolve({minimum,refreshed})};
+					const receive=({data:m})=>{
+						if(m?.type==='taskOpenResult'&&m.taskId===id&&m.success)opened=true;
+						if(m?.type==='state'&&m.state?.currentTaskId===id&&m.state.alphaMessages?.length)delivered=true};
+					const tick=()=>{observe();frame=w.requestAnimationFrame(opened&&delivered?()=>finish(true):tick)};
+					const timer=w.setTimeout(()=>finish(false),10000);
+					changes.observe(d.body,{childList:true,subtree:true});w.addEventListener('message',receive);
+					tick();(${item}).click()})`)
+				observations.push({ stage: "reselect-running-chat", ...continuity })
+				assert.ok(continuity.refreshed, "Reselecting the running chat must receive its transcript")
+				assert.equal(continuity.minimum, 80, "The selected chat must keep its rows throughout reselect")
+			}
 			await acknowledge(`transcript-growing-${cycle}`)
 			await sample(`transcript-compact-${cycle}`)
 			if (cycle === "three") {
@@ -269,6 +299,23 @@ export async function exerciseRenderedTranscriptLifecycle(
 			"Appending while browsing must preserve the visible history",
 		)
 		const scrollerSelector = "d.querySelector('[data-testid=chat-transcript-scroller]')"
+		const reflow = await evaluate<{ grown: number; restored: number }>(`(async()=>{
+			const s=${scrollerSelector},w=d.defaultView,paint=()=>new Promise(r=>w.requestAnimationFrame(()=>w.requestAnimationFrame(r)));
+			const rows=[...s.querySelectorAll('[data-chat-message-ts]')].filter(e=>e.getBoundingClientRect().height>32);
+			const above=rows[2],reading=rows[10],offset=()=>reading.getBoundingClientRect().top-s.getBoundingClientRect().top;
+			s.focus({preventScroll:true});s.scrollTop+=offset()+8;await paint();
+			const before=offset(),old=above.style.minHeight;
+			try {
+				above.style.minHeight=(above.getBoundingClientRect().height+120)+'px';await paint();
+				const grown=offset()-before;above.style.minHeight=old;await paint();
+				return {grown,restored:offset()-before};
+			} finally {above.style.minHeight=old}
+		})()`)
+		observations.push({ stage: "reading-during-row-resize", ...reflow })
+		assert.ok(
+			Math.abs(reflow.grown) <= 1 && Math.abs(reflow.restored) <= 1,
+			"Resizing content above the reader must keep their passage in place",
+		)
 		const passage = await evaluate<{ timestamp: string; offset: number }>(`(()=>{
 			const s=${scrollerSelector};
 			const row=[...s.querySelectorAll('[data-chat-message-ts]')].find(e=>e.getBoundingClientRect().height>32&&e.textContent.includes('Lifecycle fixture row'));

@@ -7,7 +7,6 @@ import { cn } from "@src/lib/utils"
 import { vscode } from "@src/utils/vscode"
 import { useAppTranslation } from "@/i18n/TranslationContext"
 
-import { useShellState } from "@src/context/ExtensionStateContext"
 import { PopoverTrigger, StandardTooltip, Button } from "@src/components/ui"
 
 import { CodeIndexPopover } from "./CodeIndexPopover"
@@ -18,7 +17,6 @@ interface IndexingStatusBadgeProps {
 
 export const IndexingStatusBadge: React.FC<IndexingStatusBadgeProps> = ({ className }) => {
 	const { t } = useAppTranslation()
-	const { cwd } = useShellState()
 
 	const [indexingStatus, setIndexingStatus] = useState<IndexingStatus>({
 		systemStatus: "Standby",
@@ -28,25 +26,22 @@ export const IndexingStatusBadge: React.FC<IndexingStatusBadgeProps> = ({ classN
 	})
 
 	useEffect(() => {
-		// Request initial indexing status.
-		vscode.postMessage({ type: "requestIndexingStatus" })
-
-		// Set up message listener for status updates.
 		const handleMessage = (event: MessageEvent<IndexingStatusUpdateMessage>) => {
 			if (event.data.type === "indexingStatusUpdate") {
-				const status = event.data.values
-				if (!status.workspacePath || status.workspacePath === cwd) {
-					setIndexingStatus(status)
-				}
+				const { values: status, codeIndexWorkspaceSelected } = event.data
+				setIndexingStatus((current) =>
+					codeIndexWorkspaceSelected || status.workspacePath === current.workspacePath ? status : current,
+				)
 			}
 		}
 
 		window.addEventListener("message", handleMessage)
+		vscode.postMessage({ type: "requestIndexingStatus" })
 
 		return () => {
 			window.removeEventListener("message", handleMessage)
 		}
-	}, [cwd])
+	}, [])
 
 	const progressPercentage = useMemo(
 		() =>

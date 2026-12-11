@@ -5,7 +5,7 @@ import { PathTooltip } from "../ui/PathTooltip"
 
 interface DirPermissionItem {
 	path: string
-	key: string
+	key?: string
 }
 
 interface BatchListFilesPermissionProps {

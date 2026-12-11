@@ -412,25 +412,28 @@ export type CheckpointRestoreOptions = {
 	commitHash: string
 	mode: "preview" | "restore"
 	operation?: "delete" | "edit" // Optional to maintain backward compatibility
+	/** Host request authority can expire independently of the stopped task. */
+	isRestoreCurrent?: () => boolean
 }
 
 export async function checkpointRestore(
 	task: Task,
-	{ ts, commitHash, mode, operation = "delete" }: CheckpointRestoreOptions,
+	{ ts, commitHash, mode, operation = "delete", isRestoreCurrent }: CheckpointRestoreOptions,
 ) {
-	const service = await getCheckpointService(task)
+	const provider = task.providerRef.deref()
+	if (!provider) return false
+	const ownsTask = () => provider.getLiveTask(task.taskId) === task
+	const isCurrent = () => ownsTask() && (isRestoreCurrent?.() ?? true)
+	if (!isCurrent()) return false
 
-	if (!service) {
-		return false
-	}
+	const service = await getCheckpointService(task)
+	if (!service || !isCurrent()) return false
 
 	const index = task.alphaMessages.findIndex((m) => m.ts === ts)
 
 	if (index === -1) {
 		return false
 	}
-
-	const provider = task.providerRef.deref()
 
 	try {
 		// Workspace restoration and transcript rewind must not race the task that
@@ -441,9 +444,10 @@ export async function checkpointRestore(
 			abortResult = await task.abortTask()
 		}
 		await awaitTaskCancellationBoundary(task, abortResult)
+		if (!isCurrent()) return false
 
-		await service.restoreCheckpoint(commitHash)
-		await provider?.postMessageToWebview({ type: "currentCheckpointUpdated", text: commitHash })
+		const restored = await service.restoreCheckpoint(commitHash, isCurrent)
+		if (restored === false || !ownsTask()) return false
 
 		if (mode === "restore") {
 			// Calculate metrics from messages that will be deleted (must be done before rewind)
@@ -458,6 +462,7 @@ export async function checkpointRestore(
 			await task.messageManager.rewindToTimestamp(ts, {
 				includeTargetMessage: operation === "edit",
 			})
+			if (!ownsTask()) return false
 
 			// The task is stopped; say() correctly rejects new agent output after abort.
 			// Persist the host's accounting row through the transcript owner instead.
@@ -476,11 +481,14 @@ export async function checkpointRestore(
 					} satisfies AlphaApiReqInfo),
 				},
 			])
-			await provider?.postStateToWebview()
+			if (!ownsTask()) return false
+			await provider.postStateToWebview()
 		}
+		if (!ownsTask()) return false
+		await provider.postMessageToWebview({ type: "currentCheckpointUpdated", text: commitHash })
 		return true
 	} catch (err) {
-		provider?.log("[checkpointRestore] disabling checkpoints for this task")
+		provider.log("[checkpointRestore] disabling checkpoints for this task")
 		task.enableCheckpoints = false
 		throw err
 	}
@@ -557,15 +565,14 @@ export async function checkpointDiff(task: Task, { ts, previousCommitHash, commi
 		await vscode.commands.executeCommand(
 			"vscode.changes",
 			title,
-			changes.map((change) => [
-				vscode.Uri.file(change.paths.absolute),
-				vscode.Uri.parse(`${DIFF_VIEW_URI_SCHEME}:${change.paths.relative}`).with({
-					query: Buffer.from(change.content.before ?? "").toString("base64"),
-				}),
-				vscode.Uri.parse(`${DIFF_VIEW_URI_SCHEME}:${change.paths.relative}`).with({
-					query: Buffer.from(change.content.after ?? "").toString("base64"),
-				}),
-			]),
+			changes.map((change) => {
+				const snapshot = vscode.Uri.from({ scheme: DIFF_VIEW_URI_SCHEME, path: `/${change.paths.relative}` })
+				return [
+					vscode.Uri.file(change.paths.absolute),
+					snapshot.with({ query: Buffer.from(change.content.before ?? "").toString("base64") }),
+					snapshot.with({ query: Buffer.from(change.content.after ?? "").toString("base64") }),
+				]
+			}),
 		)
 	} catch (err) {
 		const provider = task.providerRef.deref()

@@ -666,6 +666,28 @@ describe("OutputInterceptor", () => {
 	})
 
 	describe("Head/Tail split behavior", () => {
+		it("returns all unarchived output when a character spans the preview midpoint", async () => {
+			const interceptor = new OutputInterceptor({
+				executionId: "12345",
+				taskId: "task-1",
+				command: "test",
+				storageDir,
+				previewSize: "small",
+			})
+			const head = "x".repeat(2559)
+			const tail = "🚀" + "y".repeat(2557)
+			await interceptor.writeWithBackpressure(head)
+			await interceptor.writeWithBackpressure(tail)
+
+			expect(await interceptor.finalize()).toEqual({
+				totalBytes: 5120,
+				preview: head + tail,
+				artifactPath: null,
+				truncated: false,
+			})
+			expect(interceptor.getBufferForUI()).toBe(head + tail)
+		})
+
 		it("should preserve first 50% and last 50% of output", async () => {
 			const interceptor = new OutputInterceptor({
 				executionId: "12345",

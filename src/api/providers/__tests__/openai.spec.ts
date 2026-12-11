@@ -2463,9 +2463,9 @@ describe("getOpenAiModels", () => {
 	it("does not dispatch after the lookup owner has cancelled", async () => {
 		const controller = new AbortController()
 		controller.abort()
-		expect(await getOpenAiModels("https://api.example.com/v1", "test-key", undefined, controller.signal)).toEqual(
-			[],
-		)
+		expect(
+			await getOpenAiModels("https://api.example.com/v1", "test-key", undefined, controller.signal),
+		).toBeUndefined()
 		expect(axios.get).not.toHaveBeenCalled()
 	})
 
@@ -2482,25 +2482,28 @@ describe("getOpenAiModels", () => {
 			const timedOut = getOpenAiModels("https://api.example.com/v1", "test-key")
 			await vi.advanceTimersToNextTimerAsync()
 			expect(vi.mocked(axios.get).mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
-			await expect(timedOut).resolves.toEqual([])
+			await expect(timedOut).resolves.toEqual({ status: "error" })
 
 			vi.mocked(axios.get).mockResolvedValueOnce({ data: { data: [{ id: "model" }] } })
-			await expect(getOpenAiModels("https://api.example.com/v1", "test-key")).resolves.toEqual(["model"])
+			await expect(getOpenAiModels("https://api.example.com/v1", "test-key")).resolves.toEqual({
+				status: "success",
+				models: ["model"],
+			})
 			expect(vi.getTimerCount()).toBe(0)
 		} finally {
 			vi.useRealTimers()
 		}
 	})
 
-	it("should return empty array when baseUrl is not provided", async () => {
+	it("reports failure when a base URL is missing", async () => {
 		const result = await getOpenAiModels(undefined, "test-key")
-		expect(result).toEqual([])
+		expect(result).toEqual({ status: "error" })
 		expect(axios.get).not.toHaveBeenCalled()
 	})
 
-	it("should return empty array when baseUrl is empty string", async () => {
+	it("reports failure when the base URL is empty", async () => {
 		const result = await getOpenAiModels("", "test-key")
-		expect(result).toEqual([])
+		expect(result).toEqual({ status: "error" })
 		expect(axios.get).not.toHaveBeenCalled()
 	})
 
@@ -2515,7 +2518,7 @@ describe("getOpenAiModels", () => {
 		const result = await getOpenAiModels("  https://api.openai.com/v1  ", "test-key")
 
 		expect(axios.get).toHaveBeenCalledWith("https://api.openai.com/v1/models", expect.any(Object))
-		expect(result).toEqual(["gpt-4", "gpt-3.5-turbo"])
+		expect(result).toEqual({ status: "success", models: ["gpt-4", "gpt-3.5-turbo"] })
 	})
 
 	it("should handle baseUrl with trailing spaces", async () => {
@@ -2529,7 +2532,7 @@ describe("getOpenAiModels", () => {
 		const result = await getOpenAiModels("https://api.example.com/v1 ", "test-key")
 
 		expect(axios.get).toHaveBeenCalledWith("https://api.example.com/v1/models", expect.any(Object))
-		expect(result).toEqual(["model-1", "model-2"])
+		expect(result).toEqual({ status: "success", models: ["model-1", "model-2"] })
 	})
 
 	it("should handle baseUrl with leading spaces", async () => {
@@ -2543,12 +2546,12 @@ describe("getOpenAiModels", () => {
 		const result = await getOpenAiModels(" https://api.example.com/v1", "test-key")
 
 		expect(axios.get).toHaveBeenCalledWith("https://api.example.com/v1/models", expect.any(Object))
-		expect(result).toEqual(["model-1"])
+		expect(result).toEqual({ status: "success", models: ["model-1"] })
 	})
 
-	it("should return empty array for invalid URL after trimming", async () => {
+	it("reports failure for an invalid URL after trimming", async () => {
 		const result = await getOpenAiModels("   not-a-valid-url   ", "test-key")
-		expect(result).toEqual([])
+		expect(result).toEqual({ status: "error" })
 		expect(axios.get).not.toHaveBeenCalled()
 	})
 
@@ -2597,20 +2600,24 @@ describe("getOpenAiModels", () => {
 		)
 	})
 
-	it("should handle API errors gracefully", async () => {
+	it("reports network failures without error details", async () => {
 		vi.mocked(axios.get).mockRejectedValueOnce(new Error("Network error"))
 
 		const result = await getOpenAiModels("https://api.example.com/v1", "test-key")
 
-		expect(result).toEqual([])
+		expect(result).toEqual({ status: "error" })
 	})
 
-	it("should handle malformed response data", async () => {
-		vi.mocked(axios.get).mockResolvedValueOnce({ data: null })
-
+	it.each([null, { data: [{ wrongField: "model-1" }] }])("reports malformed response data (%j)", async (data) => {
+		vi.mocked(axios.get).mockResolvedValueOnce({ data })
 		const result = await getOpenAiModels("https://api.example.com/v1", "test-key")
+		expect(result).toEqual({ status: "error" })
+	})
 
-		expect(result).toEqual([])
+	it("reports a successful empty catalog", async () => {
+		vi.mocked(axios.get).mockResolvedValueOnce({ data: { data: [] } })
+		const result = await getOpenAiModels("https://api.example.com/v1", "test-key")
+		expect(result).toEqual({ status: "success", models: [] })
 	})
 
 	it("should deduplicate model IDs", async () => {
@@ -2623,6 +2630,6 @@ describe("getOpenAiModels", () => {
 
 		const result = await getOpenAiModels("https://api.example.com/v1", "test-key")
 
-		expect(result).toEqual(["gpt-4", "gpt-3.5-turbo"])
+		expect(result).toEqual({ status: "success", models: ["gpt-4", "gpt-3.5-turbo"] })
 	})
 })

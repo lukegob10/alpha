@@ -783,6 +783,22 @@ describe("TaskSessionRegistry", () => {
 		expect(registry.getMetadata()[task.taskId].lifecycle).toBe(TaskLifecycleState.Running)
 	})
 
+	it("projects the owned approval past background output until the ask is answered", () => {
+		const registry = new TaskSessionRegistry()
+		const task = createTask("pending-approval", {
+			alphaMessages: [
+				{ ts: 1, type: "ask", ask: "command" },
+				{ ts: 2, type: "say", say: "command_output", text: "background output" },
+			],
+			lastMessageTs: 1,
+			getActiveAskTimestamp: () => 1,
+		})
+		registry.register(task)
+		expect(registry.getMetadataForTask(task.taskId)).toMatchObject({ activeAskTs: 1 })
+		task.alphaMessages[0].isAnswered = true
+		expect(registry.getMetadataForTask(task.taskId)).toMatchObject({ activeAskTs: null })
+	})
+
 	it.each([false, true])("does not revive an answered ask in fallback metadata (degraded: %s)", (degraded) => {
 		const registry = new TaskSessionRegistry(1)
 		const task = createTask("answered-ask", {

@@ -568,15 +568,17 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 		}
 	}
 
-	public restoreCheckpoint(commitHash: string): Promise<void> {
-		return this.enqueueCheckpointOperation(() => this.restoreCheckpointTransaction(commitHash))
+	public restoreCheckpoint(commitHash: string, isCurrent?: () => boolean): Promise<void | false> {
+		return this.enqueueCheckpointOperation(() => this.restoreCheckpointTransaction(commitHash, isCurrent))
 	}
 
-	private async restoreCheckpointTransaction(commitHash: string) {
+	private async restoreCheckpointTransaction(commitHash: string, isCurrent?: () => boolean): Promise<void | false> {
+		if (isCurrent?.() === false) return false
 		try {
 			this.log(`[${this.constructor.name}#restoreCheckpoint] starting checkpoint restore`)
 
-			if (!this.git) {
+			const git = this.git
+			if (!git) {
 				throw new Error("Shadow git repo not initialized")
 			}
 
@@ -584,10 +586,12 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 				throw new Error("Invalid checkpoint commit hash")
 			}
 
-			const resolvedCommitHash = (await this.git.revparse(["--verify", `${commitHash}^{commit}`])).trim()
+			const resolvedCommitHash = (await git.revparse(["--verify", `${commitHash}^{commit}`])).trim()
+			if (isCurrent?.() === false) return false
 			const start = Date.now()
-			await this.git.clean("f", ["-d", "-f"])
-			await this.git.reset(["--hard", resolvedCommitHash])
+			// Once clean starts, keep the restore transaction joined through reset.
+			await git.clean("f", ["-d", "-f"])
+			await git.reset(["--hard", resolvedCommitHash])
 
 			// Remove all checkpoints after the specified commitHash.
 			const checkpointIndex = this._checkpoints.indexOf(resolvedCommitHash)
@@ -642,12 +646,13 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 		}
 
 		this.log(`[${this.constructor.name}#getDiff] diffing ${to ? `${from}..${to}` : `${from}..HEAD`}`)
-		const { files } = to ? await this.git.diffSummary([`${from}..${to}`]) : await this.git.diffSummary([from])
+		// Each checkpoint diff entry has one path. Keep both paths of a rename as separate entries.
+		const revision = to ? `${from}..${to}` : from
+		const files = await this.git.raw(["diff", "--name-only", "--no-renames", "-z", revision, "--"])
 
 		const cwdPath = (await this.getShadowGitConfigWorktree(this.git)) || this.workspaceDir || ""
 
-		for (const file of files) {
-			const relPath = file.file
+		for (const relPath of files.split("\0").filter(Boolean)) {
 			const absPath = path.join(cwdPath, relPath)
 			const before = await this.git.show([`${from}:${relPath}`]).catch(() => "")
 

@@ -132,11 +132,60 @@ describe("importExport", () => {
 			secrets: {
 				get: vi.fn().mockImplementation((key: string) => map.get(key)),
 				store: vi.fn().mockImplementation((key: string, value: string) => map.set(key, value)),
+				delete: vi.fn().mockImplementation((key: string) => map.delete(key)),
 			},
 		} as unknown as ReturnType<typeof vi.mocked<vscode.ExtensionContext>>
 	})
 
 	describe("importSettings", () => {
+		it("preserves legacy global rate limits for imported profiles without overriding explicit limits", async () => {
+			const globals = new Map<string, unknown>()
+			const extensionContext = {
+				...mockExtensionContext,
+				globalState: {
+					get: (key: string) => globals.get(key),
+					update: async (key: string, value: unknown) => void globals.set(key, value),
+				},
+			} as unknown as vscode.ExtensionContext
+			const manager = new ProviderSettingsManager(extensionContext)
+			const contextProxy = new ContextProxy(extensionContext)
+			await contextProxy.initialize()
+			await manager.saveConfig("local", { apiProvider: "vscode-lm" })
+			;(fs.readFile as Mock).mockResolvedValueOnce(
+				JSON.stringify({
+					providerProfiles: {
+						currentApiConfigName: "inherited",
+						apiConfigs: {
+							inherited: { id: "inherited-id", apiProvider: "openai" },
+							explicit: { id: "explicit-id", apiProvider: "openai", rateLimitSeconds: 43 },
+							disabled: { id: "disabled-id", apiProvider: "openai", rateLimitSeconds: 0 },
+						},
+						migrations: { rateLimitSecondsMigrated: false },
+					},
+					globalSettings: { rateLimitSeconds: 42 },
+				}),
+			)
+
+			const result = await importSettingsFromPath("/mock/settings.json", {
+				providerSettingsManager: manager,
+				contextProxy,
+				customModesManager: mockCustomModesManager,
+			})
+
+			expect(result).toMatchObject({ success: true })
+			expect(contextProxy.getProviderSettings().rateLimitSeconds).toBe(42)
+			const expectRates = async (profiles: ProviderSettingsManager) => {
+				await expect(profiles.getProfile({ name: "inherited" })).resolves.toMatchObject({
+					rateLimitSeconds: 42,
+				})
+				await expect(profiles.getProfile({ name: "explicit" })).resolves.toMatchObject({ rateLimitSeconds: 43 })
+				await expect(profiles.getProfile({ name: "disabled" })).resolves.toMatchObject({ rateLimitSeconds: 0 })
+				expect((await profiles.getProfile({ name: "local" })).rateLimitSeconds).toBeUndefined()
+			}
+			await expectRates(manager)
+			await expectRates(new ProviderSettingsManager(extensionContext))
+		})
+
 		it.each(["save", "rename", "delete", "activate", "mode"] as const)(
 			"preserves a concurrent profile %s while reading an unrelated settings import",
 			async (mutation) => {
@@ -1387,12 +1436,13 @@ describe("importExport", () => {
 
 			expect(mockProviderSettingsManager.export).toHaveBeenCalled()
 			expect(mockContextProxy.export).toHaveBeenCalled()
-			expect(fs.mkdir).toHaveBeenCalledWith("/mock/path", { recursive: true })
 
-			expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/alpha-code-settings.json", {
-				providerProfiles: mockProviderProfiles,
-				globalSettings: mockGlobalSettings,
-			})
+			expect(safeWriteJson).toHaveBeenCalledWith(
+				"/mock/path/alpha-code-settings.json",
+				{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+				{ atomicReplace: true },
+			)
+			expect(vscode.window.showInformationMessage).toHaveBeenCalledOnce()
 		})
 
 		it("should include globalSettings when allowedMaxRequests is null", async () => {
@@ -1421,13 +1471,14 @@ describe("importExport", () => {
 				contextProxy: mockContextProxy,
 			})
 
-			expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/alpha-code-settings.json", {
-				providerProfiles: mockProviderProfiles,
-				globalSettings: mockGlobalSettings,
-			})
+			expect(safeWriteJson).toHaveBeenCalledWith(
+				"/mock/path/alpha-code-settings.json",
+				{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+				{ atomicReplace: true },
+			)
 		})
 
-		it("should handle errors during the export process", async () => {
+		it("reports a write failure without advancing the remembered destination", async () => {
 			;(vscode.window.showSaveDialog as Mock).mockResolvedValue({
 				fsPath: "/mock/path/alpha-code-settings.json",
 			})
@@ -1450,37 +1501,10 @@ describe("importExport", () => {
 			expect(vscode.window.showSaveDialog).toHaveBeenCalled()
 			expect(mockProviderSettingsManager.export).toHaveBeenCalled()
 			expect(mockContextProxy.export).toHaveBeenCalled()
-			expect(fs.mkdir).toHaveBeenCalledWith("/mock/path", { recursive: true })
-			expect(safeWriteJson).toHaveBeenCalled() // safeWriteJson is called, but it will throw
-			// The error is caught and the function exits silently.
-			// Optionally, ensure no error message was shown if that's part of "silent"
-			// expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
-		})
-
-		it("should handle errors during directory creation", async () => {
-			;(vscode.window.showSaveDialog as Mock).mockResolvedValue({
-				fsPath: "/mock/path/alpha-code-settings.json",
-			})
-
-			mockProviderSettingsManager.export.mockResolvedValue({
-				currentApiConfigName: "test",
-				apiConfigs: { test: { apiProvider: "openai" as ProviderName, id: "test-id" } },
-				migrations: { rateLimitSecondsMigrated: false },
-			})
-
-			mockContextProxy.export.mockResolvedValue({ mode: "code" })
-			;(fs.mkdir as Mock).mockRejectedValue(new Error("Directory creation error"))
-
-			await exportSettings({
-				providerSettingsManager: mockProviderSettingsManager,
-				contextProxy: mockContextProxy,
-			})
-
-			expect(vscode.window.showSaveDialog).toHaveBeenCalled()
-			expect(mockProviderSettingsManager.export).toHaveBeenCalled()
-			expect(mockContextProxy.export).toHaveBeenCalled()
-			expect(fs.mkdir).toHaveBeenCalled()
-			expect(safeWriteJson).not.toHaveBeenCalled() // Should not be called since mkdir failed.
+			expect(safeWriteJson).toHaveBeenCalledOnce()
+			expect(mockContextProxy.setValue).not.toHaveBeenCalled()
+			expect(vscode.window.showErrorMessage).toHaveBeenCalledOnce()
+			expect(vscode.window.showInformationMessage).not.toHaveBeenCalled()
 		})
 
 		it("should use the correct default save location", async () => {
@@ -1546,10 +1570,11 @@ describe("importExport", () => {
 					contextProxy: mockContextProxy,
 				})
 
-				expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/alpha-code-settings.json", {
-					providerProfiles: mockProviderProfiles,
-					globalSettings: mockGlobalSettings,
-				})
+				expect(safeWriteJson).toHaveBeenCalledWith(
+					"/mock/path/alpha-code-settings.json",
+					{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+					{ atomicReplace: true },
+				)
 			})
 
 			it("should export model dimension for OpenAI Compatible provider", async () => {
@@ -1699,10 +1724,11 @@ describe("importExport", () => {
 				})
 
 				// Should not throw an error and should preserve original settings
-				expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/alpha-code-settings.json", {
-					providerProfiles: mockProviderProfiles,
-					globalSettings: mockGlobalSettings, // Should remain unchanged
-				})
+				expect(safeWriteJson).toHaveBeenCalledWith(
+					"/mock/path/alpha-code-settings.json",
+					{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+					{ atomicReplace: true },
+				)
 			})
 
 			it("should maintain backward compatibility with existing exports", async () => {
@@ -1742,10 +1768,11 @@ describe("importExport", () => {
 				})
 
 				// Should not modify settings for non-openai-compatible providers
-				expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/alpha-code-settings.json", {
-					providerProfiles: mockProviderProfiles,
-					globalSettings: mockGlobalSettings, // Should remain unchanged
-				})
+				expect(safeWriteJson).toHaveBeenCalledWith(
+					"/mock/path/alpha-code-settings.json",
+					{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+					{ atomicReplace: true },
+				)
 			})
 
 			it("should handle missing current provider gracefully", async () => {
@@ -1787,10 +1814,11 @@ describe("importExport", () => {
 				})
 
 				// Should not throw an error and should preserve original settings
-				expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/alpha-code-settings.json", {
-					providerProfiles: mockProviderProfiles,
-					globalSettings: mockGlobalSettings, // Should remain unchanged
-				})
+				expect(safeWriteJson).toHaveBeenCalledWith(
+					"/mock/path/alpha-code-settings.json",
+					{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+					{ atomicReplace: true },
+				)
 			})
 		})
 
@@ -2031,10 +2059,11 @@ describe("importExport", () => {
 			})
 
 			// Step 4: Verify the exported data includes the model dimension
-			expect(safeWriteJson).toHaveBeenCalledWith("/mock/path/test-settings.json", {
-				providerProfiles: mockProviderProfiles,
-				globalSettings: mockGlobalSettings,
-			})
+			expect(safeWriteJson).toHaveBeenCalledWith(
+				"/mock/path/test-settings.json",
+				{ providerProfiles: mockProviderProfiles, globalSettings: mockGlobalSettings },
+				{ atomicReplace: true },
+			)
 
 			// Step 5: Get the exported data for import test
 			const exportedData = (safeWriteJson as Mock).mock.calls[0][1]

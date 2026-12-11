@@ -78,13 +78,13 @@ export const threadOrchestrationTools = [
 	),
 	threadTool(
 		"create_thread",
-		"Create and start a fresh chat only when the user requests a new task, thread, or chat. This starts with empty conversation history. For a handoff, supply a concise, self-contained prompt with ticket references, the objective, essential decisions and constraints; do not copy the old transcript or compaction summary. The task inherits the working directory, mode, policy, and model route. Set provider, profile, model, or reasoning_effort only when explicitly requested by the user. Use spawn_agent for bounded delegated work.",
+		"Create and start a separate chat when the user explicitly requests a new task, thread, or chat. Start the chat first and include any sub-agent work requested there in its prompt. Use spawn_agent here for delegation requested in the current chat. A short request to launch a thread can refer to the work already outlined in this conversation. Use the request and preceding discussion to write a concise, self-contained first prompt with the objective, essential decisions, constraints, and relevant references. Ask what to start if the conversation does not establish a task. The new chat starts with that prompt and its own history. Keep the source transcript and compaction summary out of the prompt. The task inherits the working directory, mode, policy, and model route. Set provider, profile, model, or reasoning_effort only when explicitly requested by the user.",
 		{ prompt, title: { type: "string", minLength: 1 }, ...modelSelectionProperties() },
 		["prompt"],
 	),
 	threadTool(
 		"fork_thread",
-		"Copy a task's completed conversation history into a new chat only when the user explicitly requests a fork or retaining that history. A request for a new or fresh chat uses create_thread. Omit threadId to fork the calling task. The fork excludes an unfinished source turn and remains idle; send a follow-up to continue work there. Set provider, profile, model, or reasoning_effort only when explicitly requested by the user.",
+		"Copy a task's completed conversation history into a new chat only when the user explicitly requests a fork or asks to retain the transcript. To hand off work using the current discussion as context, use create_thread. Omit threadId to fork the calling task. The fork excludes an unfinished source turn and remains idle; send a follow-up to continue work there. Set provider, profile, model, or reasoning_effort only when explicitly requested by the user.",
 		{ threadId, ...modelSelectionProperties() },
 	),
 	threadTool(

@@ -145,7 +145,7 @@ const McpView = ({
 					<div className="flex flex-col gap-2">
 						{servers.map((server) => (
 							<ServerRow
-								key={`${server.name}-${server.source || "global"}`}
+								key={JSON.stringify([server.name, server.source, server.projectPath])}
 								server={server}
 								mcpEnabled={mcpEnabled}
 								alwaysAllowMcp={grantsEnabled}
@@ -214,6 +214,11 @@ const ServerRow = ({
 		const configTimeout = JSON.parse(server.config)?.timeout
 		return configTimeout ?? 60 // Default 1 minute (60 seconds)
 	})
+	const target = {
+		serverName: server.name,
+		source: server.source ?? "global",
+		...(server.source === "project" ? { projectPath: server.projectPath } : {}),
+	}
 
 	const timeoutOptions = [
 		{ value: 15, label: t("mcp:networkTimeout.options.15seconds") },
@@ -245,8 +250,7 @@ const ServerRow = ({
 	const handleRestart = () => {
 		vscode.postMessage({
 			type: "restartMcpServer",
-			text: server.name,
-			source: server.source || "global",
+			...target,
 		})
 	}
 
@@ -255,8 +259,7 @@ const ServerRow = ({
 		setTimeoutValue(seconds)
 		vscode.postMessage({
 			type: "updateMcpTimeout",
-			serverName: server.name,
-			source: server.source || "global",
+			...target,
 			timeout: seconds,
 		})
 	}
@@ -264,8 +267,7 @@ const ServerRow = ({
 	const handleDelete = () => {
 		vscode.postMessage({
 			type: "deleteMcpServer",
-			serverName: server.name,
-			source: server.source || "global",
+			...target,
 		})
 		setShowDeleteConfirm(false)
 	}
@@ -345,8 +347,7 @@ const ServerRow = ({
 						onChange={() => {
 							vscode.postMessage({
 								type: "toggleMcpServer",
-								serverName: server.name,
-								source: server.source || "global",
+								...target,
 								disabled: !server.disabled,
 							})
 						}}
@@ -399,6 +400,7 @@ const ServerRow = ({
 											tool={tool}
 											serverName={server.name}
 											serverSource={server.source || "global"}
+											projectPath={server.projectPath}
 											alwaysAllowMcp={alwaysAllowMcp}
 										/>
 									))}

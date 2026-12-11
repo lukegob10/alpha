@@ -37,7 +37,6 @@ describe("API - SendMessage Command", () => {
 	let mockOutputChannel: vscode.OutputChannel
 	let mockProvider: AlphaProvider
 	let mockPostMessageToWebview: import("vitest").Mock
-	let mockLog: import("vitest").Mock
 
 	beforeEach(() => {
 		ipcMock.listen.mockReset()
@@ -52,19 +51,16 @@ describe("API - SendMessage Command", () => {
 		mockProvider = {
 			context: { subscriptions: [] } as unknown as vscode.ExtensionContext,
 			postMessageToWebview: mockPostMessageToWebview,
+			sendMessageToDraft: vi.fn().mockResolvedValue(undefined),
 			on: vi.fn(),
 			getCurrentTaskStack: vi.fn().mockReturnValue([]),
 			getCurrentTask: vi.fn().mockReturnValue(undefined),
+			getScheduledTaskService: vi.fn(),
 			viewLaunched: true,
 			waitForWebviewLaunch: vi.fn(async () => true),
 		} as unknown as AlphaProvider
 
-		mockLog = vi.fn()
-
-		// Create API instance with logging enabled for testing
-		api = new API(mockOutputChannel, mockProvider, undefined, true)
-		// Override the log method to use our mock
-		;(api as any).log = mockLog
+		api = new API(mockOutputChannel, mockProvider)
 	})
 
 	it.each([false, true])("preserves existing API chats when starting another task with newTab=%s", async (newTab) => {
@@ -94,7 +90,10 @@ describe("API - SendMessage Command", () => {
 	})
 
 	it("opens an API chat through canonical navigation without reconstructing its runtime", async () => {
-		const show = vi.fn(async () => undefined)
+		const show = vi.fn(async (taskId: string) => {
+			vi.mocked(mockProvider.getCurrentTask).mockReturnValue({ taskId } as Task)
+			return true
+		})
 		const read = vi.fn(async () => ({ historyItem: { id: "running-task" } }))
 		const replace = vi.fn(async () => ({}) as Task)
 		Object.assign(mockProvider, { showTaskWithId: show, getTaskWithId: read, createTaskWithHistoryItem: replace })
@@ -107,20 +106,95 @@ describe("API - SendMessage Command", () => {
 		expect(replace).not.toHaveBeenCalled()
 	})
 
-	it("should handle SendMessage command with text only", async () => {
-		// Arrange
-		const messageText = "Hello, this is a test message"
+	it("reports its own superseded open when a newer API resume selected the same task", async () => {
+		Object.assign(mockProvider, { showTaskWithId: vi.fn().mockResolvedValue(false) })
+		vi.mocked(mockProvider.getCurrentTask).mockReturnValue({ taskId: "running-task" } as Task)
 
-		// Act
-		await api.sendMessage(messageText)
+		await expect(api.resumeTask("running-task")).rejects.toThrow("The requested task is no longer selected")
+	})
 
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images: undefined,
+	it("routes current-task API operations to an opened editor and leaves the sidebar alone after close", async () => {
+		const sidebarTask = { taskId: "sidebar-task", submitUserMessage: vi.fn() } as unknown as Task
+		const editorTask = {
+			taskId: "editor-task",
+			submitUserMessage: vi.fn().mockResolvedValue(undefined),
+			messageQueueService: { removeMessageDurably: vi.fn().mockResolvedValue(undefined) },
+		}
+		const sidebarCancel = vi.fn()
+		const sidebarRemove = vi.fn()
+		const inputTarget = { kind: "task", taskId: editorTask.taskId, instanceId: "editor-runtime", askMessageTs: 5 }
+		vi.mocked(mockProvider.getCurrentTask).mockReturnValue(sidebarTask)
+		Object.assign(mockProvider, { cancelTask: sidebarCancel, removeTaskFromStack: sidebarRemove })
+		const editor = {
+			on: vi.fn(),
+			createTask: vi.fn().mockResolvedValue(editorTask),
+			getCurrentTask: vi.fn().mockReturnValue(editorTask),
+			captureNativeChatInputTarget: vi.fn().mockReturnValue(inputTarget),
+			getCurrentTaskStack: vi.fn().mockReturnValue([editorTask.taskId]),
+			postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+			postStateToWebview: vi.fn().mockResolvedValue(undefined),
+			cancelTask: vi.fn().mockResolvedValue(undefined),
+			removeTaskFromStack: vi.fn().mockResolvedValue(undefined),
+			viewLaunched: true,
+			isDisposed: false,
+		}
+		vi.mocked(openAlphaInNewTab).mockResolvedValueOnce(editor as unknown as AlphaProvider)
+
+		await expect(api.startNewTask({ configuration: { apiProvider: "vertex" }, newTab: true })).resolves.toBe(
+			editorTask.taskId,
+		)
+		expect(api.getCurrentTaskStack()).toEqual([editorTask.taskId])
+		await api.sendMessage("Finish editor work")
+		await api.deleteQueuedMessage("queued")
+		await api.pressPrimaryButton()
+		await api.pressSecondaryButton()
+		await api.cancelCurrentTask()
+		await api.clearCurrentTask()
+		expect(editorTask.submitUserMessage).toHaveBeenCalledExactlyOnceWith("Finish editor work", undefined)
+		expect(editorTask.messageQueueService.removeMessageDurably).toHaveBeenCalledExactlyOnceWith("queued")
+		for (const invoke of ["primaryButtonClick", "secondaryButtonClick"]) {
+			expect(editor.postMessageToWebview).toHaveBeenCalledWith({
+				type: "invoke",
+				invoke,
+				nativeChatInputTarget: inputTarget,
+			})
+		}
+		expect(editor.cancelTask).toHaveBeenCalledExactlyOnceWith(editorTask.taskId)
+		expect(editor.removeTaskFromStack).toHaveBeenCalledExactlyOnceWith({
+			taskId: editorTask.taskId,
+			expectedTask: editorTask,
 		})
+
+		editor.isDisposed = true
+		expect(api.isReady()).toBe(false)
+		expect(api.getCurrentTaskStack()).toEqual([])
+		await expect(api.sendMessage("Do not deliver")).rejects.toThrow("without a current task")
+		await api.cancelCurrentTask()
+		await api.clearCurrentTask()
+		expect(sidebarTask.submitUserMessage).not.toHaveBeenCalled()
+		expect(sidebarCancel).not.toHaveBeenCalled()
+		expect(sidebarRemove).not.toHaveBeenCalled()
+		expect(mockPostMessageToWebview).not.toHaveBeenCalled()
+	})
+
+	it("leaves background stack entries alone when clearing a blank draft", async () => {
+		const remove = vi.fn()
+		Object.assign(mockProvider, { removeTaskFromStack: remove })
+		vi.mocked(mockProvider.getCurrentTaskStack).mockReturnValue(["background"])
+
+		await api.clearCurrentTask()
+
+		expect(remove).not.toHaveBeenCalled()
+		expect(api.getCurrentTaskStack()).toEqual(["background"])
+	})
+
+	it("awaits admission of a message in the selected draft", async () => {
+		const failure = new Error("The chat draft is already submitting a message")
+		vi.mocked(mockProvider.sendMessageToDraft).mockRejectedValueOnce(failure)
+
+		await expect(api.sendMessage("Keep this draft prompt")).rejects.toBe(failure)
+		expect(mockProvider.sendMessageToDraft).toHaveBeenCalledExactlyOnceWith("Keep this draft prompt", undefined)
+		expect(mockPostMessageToWebview).not.toHaveBeenCalled()
 	})
 
 	it("admits host guidance in the addressed runtime while the webview is open", async () => {
@@ -150,102 +224,13 @@ describe("API - SendMessage Command", () => {
 		expect(mockPostMessageToWebview).not.toHaveBeenCalled()
 	})
 
-	it("should handle SendMessage command with text and images", async () => {
-		// Arrange
-		const messageText = "Analyze this image"
-		const images = [
-			"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-		]
+	it.each(["Compare these images", undefined])("preserves draft attachments with caption %s", async (text) => {
+		const images = ["data:image/png;base64,image1data", "data:image/png;base64,image2data"]
 
-		// Act
-		await api.sendMessage(messageText, images)
+		await api.sendMessage(text, images)
 
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images,
-		})
-	})
-
-	it("should handle SendMessage command with images only", async () => {
-		// Arrange
-		const images = [
-			"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-		]
-
-		// Act
-		await api.sendMessage(undefined, images)
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: undefined,
-			images,
-		})
-	})
-
-	it("should handle SendMessage command with empty parameters", async () => {
-		// Act
-		await api.sendMessage()
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: undefined,
-			images: undefined,
-		})
-	})
-
-	it("should log SendMessage command when processed via IPC", async () => {
-		// This test verifies the logging behavior when the command comes through IPC
-		// We need to simulate the IPC handler directly since we can't easily test the full IPC flow
-
-		const messageText = "Test message from IPC"
-		const commandData = {
-			text: messageText,
-			images: undefined,
-		}
-
-		// Simulate the IPC command handler calling sendMessage
-		mockLog(`[API] SendMessage -> ${commandData.text}`)
-		await api.sendMessage(commandData.text, commandData.images)
-
-		// Assert that logging occurred
-		expect(mockLog).toHaveBeenCalledWith(`[API] SendMessage -> ${messageText}`)
-
-		// Assert that the message was sent
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images: undefined,
-		})
-	})
-
-	it("should handle SendMessage with multiple images", async () => {
-		// Arrange
-		const messageText = "Compare these images"
-		const images = [
-			"data:image/png;base64,image1data",
-			"data:image/png;base64,image2data",
-			"data:image/png;base64,image3data",
-		]
-
-		// Act
-		await api.sendMessage(messageText, images)
-
-		// Assert
-		expect(mockPostMessageToWebview).toHaveBeenCalledWith({
-			type: "invoke",
-			invoke: "sendMessage",
-			text: messageText,
-			images,
-		})
-		expect(mockPostMessageToWebview).toHaveBeenCalledTimes(1)
+		expect(mockProvider.sendMessageToDraft).toHaveBeenCalledExactlyOnceWith(text, images)
+		expect(mockPostMessageToWebview).not.toHaveBeenCalled()
 	})
 
 	it("registers the IPC server for context disposal before listening", () => {
@@ -275,7 +260,7 @@ describe("API - SendMessage Command", () => {
 
 		await vi.waitFor(() => {
 			expect(startNewTask).toHaveBeenCalledOnce()
-			expect(ipcLog).toHaveBeenCalledWith(`[API] ${TaskCommandName.StartNewTask} failed: task start failed`)
+			expect(ipcLog).toHaveBeenCalledWith(`[API] ${TaskCommandName.StartNewTask} failed`)
 		})
 	})
 })

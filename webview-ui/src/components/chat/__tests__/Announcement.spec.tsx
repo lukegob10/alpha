@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Alpha saves sub-agent results together so your chat can continue sooner. The agents panel now loads its cards when you first open it."
+		"Chat keeps your reading position and focus as history and background work load. Diagram previews trim empty space, and the new Mermaid design skill helps create readable diagrams."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

@@ -732,6 +732,8 @@ suite("Alpha native compaction acceptance", function () {
 		assert.ok(provider)
 		const original = api.getConfiguration()
 		const model = new CompactionScriptedAI()
+		const profileName = "Owned compaction reload fixture"
+		let profileId: string | undefined
 		const postTurnPercent = 60
 		const modelInfo = model.getModel().info
 		// Match the fixture's input allowance after output reservation and the 10% safety buffer.
@@ -748,8 +750,10 @@ suite("Alpha native compaction acceptance", function () {
 		api.on(AlphaCodeEventName.TaskCreated, onCreated)
 		try {
 			await fs.writeFile(fixturePath, "fixture answer=42\n", { flag: "wx" })
+			profileId = await api.createProfile(profileName, { apiProvider: "fake-ai", fakeAi: model }, false)
 			const configuration: AlphaCodeSettings = {
 				...original,
+				currentApiConfigName: profileName,
 				apiProvider: "fake-ai",
 				fakeAi: model,
 				mode: "code",
@@ -867,6 +871,7 @@ suite("Alpha native compaction acceptance", function () {
 			api.off(AlphaCodeEventName.TaskCreated, onCreated)
 			await api.clearCurrentTask().catch(() => undefined)
 			await api.setConfiguration(original)
+			if (profileId) await api.deleteProfile(profileName)
 			model.removeFromCache?.()
 			await fs.rm(fixturePath, { force: true })
 		}

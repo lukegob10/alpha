@@ -5,6 +5,38 @@ import { transcriptTurnIdentity } from "../utils/transcriptTurns"
 import { fileChangesFromMessages, fileChangeTurnsFromMessages } from "../utils/fileChangesFromMessages"
 
 describe("action activity projection", () => {
+	it("keeps earlier answer items visible when the turn's work is folded", () => {
+		const turn = { runId: "run", turnId: "turn" }
+		const messages: AlphaMessage[] = [
+			{ ts: 1, type: "say", say: "text", text: "Checking.", assistantMessage: { phase: "commentary" }, turn },
+			{
+				ts: 2,
+				type: "say",
+				say: "text",
+				text: "First result.",
+				assistantMessage: { phase: "partial_answer" },
+				turn,
+			},
+			{
+				ts: 3,
+				type: "say",
+				say: "text",
+				text: "More detail.",
+				assistantMessage: { phase: "final_answer" },
+				turn,
+			},
+			{
+				ts: 4,
+				type: "say",
+				say: "completion_result",
+				text: "Done.",
+				turn: { ...turn, terminalStatus: "completed" },
+			},
+		]
+
+		expect([...getCompletedTurnActivity(messages).keys()]).toEqual([0])
+	})
+
 	it("reuses completed tool payloads while the tail streams and refreshes replaced or reloaded history", () => {
 		const turn = { runId: "cached-run", turnId: "completed-turn" }
 		const edit: AlphaMessage = {

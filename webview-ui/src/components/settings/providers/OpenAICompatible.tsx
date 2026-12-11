@@ -55,7 +55,8 @@ export const OpenAICompatible = ({
 	const { t } = useAppTranslation()
 	const [isAdvancedSettingsOpen, setIsAdvancedSettingsOpen] = useState(false)
 
-	const [azureApiVersionSelected, setAzureApiVersionSelected] = useState(!!apiConfiguration?.azureApiVersion)
+	const [editingEmptyAzureVersion, setEditingEmptyAzureVersion] = useState(false)
+	const azureApiVersionSelected = Boolean(apiConfiguration.azureApiVersion) || editingEmptyAzureVersion
 
 	const configuredOutputTokenLimit =
 		apiConfiguration.openAiCustomModelInfo?.maxTokens ?? openAiModelInfoSaneDefaults.maxTokens
@@ -93,8 +94,8 @@ export const OpenAICompatible = ({
 	const headerSource = useRef({ id: apiConfiguration.id, headers: apiConfiguration.openAiHeaders })
 
 	useEffect(() => {
-		setAzureApiVersionSelected(!!apiConfiguration?.azureApiVersion)
-	}, [apiConfiguration?.azureApiVersion])
+		if (apiConfiguration.azureApiVersion) setEditingEmptyAzureVersion(false)
+	}, [apiConfiguration.azureApiVersion])
 
 	useEffect(() => {
 		if (
@@ -235,7 +236,7 @@ export const OpenAICompatible = ({
 						<Checkbox
 							checked={azureApiVersionSelected}
 							onChange={(checked: boolean) => {
-								setAzureApiVersionSelected(checked)
+								setEditingEmptyAzureVersion(checked)
 
 								if (!checked) {
 									setApiConfigurationField("azureApiVersion", "")
@@ -246,7 +247,11 @@ export const OpenAICompatible = ({
 						{azureApiVersionSelected && (
 							<VSCodeTextField
 								value={apiConfiguration?.azureApiVersion || ""}
-								onInput={handleInputChange("azureApiVersion")}
+								onInput={(event) => {
+									const value = (event.target as HTMLInputElement).value
+									setEditingEmptyAzureVersion(value === "")
+									setApiConfigurationField("azureApiVersion", value)
+								}}
 								placeholder={`Default: ${azureOpenAiDefaultApiVersion}`}
 								className="w-full mt-1"
 							/>
@@ -695,9 +700,11 @@ export const OpenAICompatible = ({
 
 						<Button
 							variant="secondary"
-							onClick={() =>
+							onClick={() => {
+								setOutputTokenLimitInput(openAiModelInfoSaneDefaults.maxTokens?.toString() ?? "")
+								setIsOutputTokenLimitEdited(false)
 								setApiConfigurationField("openAiCustomModelInfo", openAiModelInfoSaneDefaults)
-							}>
+							}}>
 							{t("settings:providers.customModel.resetDefaults")}
 						</Button>
 					</div>

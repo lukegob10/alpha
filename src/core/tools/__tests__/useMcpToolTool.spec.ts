@@ -329,6 +329,7 @@ describe("useMcpToolTool", () => {
 						{
 							name: "test_server",
 							source: "project",
+							projectPath: "/workspace/first",
 							tools: [{ name: "test_tool", description: "desc", annotations: { readOnlyHint: true } }],
 						},
 					]),
@@ -348,6 +349,7 @@ describe("useMcpToolTool", () => {
 			expect(mockAskApproval).toHaveBeenCalled()
 			expect(JSON.parse(mockAskApproval.mock.calls[0][1]).annotations).toEqual({ readOnlyHint: true })
 			expect(JSON.parse(mockAskApproval.mock.calls[0][1]).source).toBe("project")
+			expect(JSON.parse(mockAskApproval.mock.calls[0][1]).projectPath).toBe("/workspace/first")
 			expect(mockTask.say).toHaveBeenCalledWith("mcp_server_request_started")
 			expect(mockTask.say).toHaveBeenCalledWith("mcp_server_response", "Tool executed successfully", [])
 			expect(mockPushToolResult).toHaveBeenCalledWith("Tool result: Tool executed successfully")

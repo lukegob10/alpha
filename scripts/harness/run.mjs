@@ -49,64 +49,72 @@ export async function runLane(name, filters, { signal, repository = root } = {})
 	let reportDirectory
 	let stage = "setup"
 	try {
-		if (lane.exclusiveBuild) releaseBuildLease = await acquireBuildLease(repository, name)
-		const id = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`
-		const directory = path.join(repository, "artifacts", "harness", id)
-		await mkdir(directory, { recursive: true })
-		reportDirectory = directory
-		const source = await collectSource(repository)
-		const execution = await configureLaneEvidence({ lane, name, root: repository, directory, id })
-		report = {
-			schemaVersion: 2,
-			id,
-			lane: name,
-			filters,
-			status: "running",
-			startedAt: new Date().toISOString(),
-			fidelity: lane.fidelity,
-			decisions: lane.decisions,
-			proves: lane.proves,
-			prerequisites: lane.prerequisites ?? [],
-			node: process.versions.node,
-			pnpm: version,
-			source,
-			campaignRoot: execution.campaignRoot,
-			steps: execution.commands.map((args, index) => ({
-				command: `pnpm ${args.join(" ")}`,
-				baseArgs: lane.commands[index],
-				status: "not_started",
-				exitCode: null,
-			})),
+		try {
+			if (lane.exclusiveBuild) releaseBuildLease = await acquireBuildLease(repository, name)
+			const id = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`
+			const directory = path.join(repository, "artifacts", "harness", id)
+			await mkdir(directory, { recursive: true })
+			reportDirectory = directory
+			const source = await collectSource(repository)
+			const execution = await configureLaneEvidence({ lane, name, root: repository, directory, id })
+			report = {
+				schemaVersion: 2,
+				id,
+				lane: name,
+				filters,
+				status: "running",
+				startedAt: new Date().toISOString(),
+				fidelity: lane.fidelity,
+				decisions: lane.decisions,
+				proves: lane.proves,
+				prerequisites: lane.prerequisites ?? [],
+				node: process.versions.node,
+				pnpm: version,
+				source,
+				campaignRoot: execution.campaignRoot,
+				steps: execution.commands.map((args, index) => ({
+					command: `pnpm ${args.join(" ")}`,
+					baseArgs: lane.commands[index],
+					status: "not_started",
+					exitCode: null,
+				})),
+			}
+			console.log(`Local evidence: ${directory}`)
+			await save(directory, report)
+			stage = "execute"
+			await executeSteps({
+				commands: execution.commands,
+				root: repository,
+				pnpmPath,
+				report,
+				signal: signal ?? new AbortController().signal,
+				save: (value) => save(directory, value),
+				environment: execution.environment,
+				verify: execution.verify,
+			})
+			stage = "source-finalization"
+			report.sourceAtEnd = await collectSource(repository)
+			report.sourceUnchangedAtBoundaries = comparableSource(report.source, report.sourceAtEnd)
+			if (!report.sourceUnchangedAtBoundaries) {
+				report.status = "failed"
+				report.failure = "source_changed_during_run"
+			}
+		} finally {
+			if (releaseBuildLease && !report?.cleanupUnverified) {
+				const workStage = stage
+				stage = "lease-release"
+				await releaseBuildLease()
+				stage = workStage
+			} else if (releaseBuildLease)
+				console.error("Process cleanup is unverified; preserving the build/host lease for inspection.")
 		}
-		console.log(`Local evidence: ${directory}`)
-		await save(directory, report)
-		stage = "execute"
-		await executeSteps({
-			commands: execution.commands,
-			root: repository,
-			pnpmPath,
-			report,
-			signal: signal ?? new AbortController().signal,
-			save: (value) => save(directory, value),
-			environment: execution.environment,
-			verify: execution.verify,
-		})
-		stage = "source-finalization"
-		report.sourceAtEnd = await collectSource(repository)
-		report.sourceUnchangedAtBoundaries = comparableSource(report.source, report.sourceAtEnd)
-		if (!report.sourceUnchangedAtBoundaries) {
-			report.status = "failed"
-			report.failure = "source_changed_during_run"
-		}
-		await save(directory, report)
-		return { report, directory }
+		// Only publish an admissible final receipt after releasing the build/host lease.
+		stage = "result-save"
+		await save(reportDirectory, report)
+		return { report, directory: reportDirectory }
 	} catch (error) {
 		if (reportDirectory) await recordHarnessFailure(report, stage, (value) => save(reportDirectory, value))
 		throw error
-	} finally {
-		if (releaseBuildLease && !report?.cleanupUnverified) await releaseBuildLease()
-		else if (releaseBuildLease)
-			console.error("Process cleanup is unverified; preserving the build/host lease for inspection.")
 	}
 }
 

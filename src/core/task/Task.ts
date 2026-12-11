@@ -31,9 +31,11 @@ import {
 	toolApprovalRequestSchema,
 	DEFAULT_POST_TURN_CONDENSE_CONTEXT_PERCENT,
 	normalizeAssistantMessageMetadata,
+	type VscodeLmToolCallSource,
 } from "@alpha-code/types"
 import {
 	captureAcceptanceChecks,
+	getAdmittedAcceptanceCheck,
 	settleAcceptanceChecks,
 	getAcceptanceEvidenceFingerprints,
 	replaceWorkPlan,
@@ -51,11 +53,12 @@ import EventEmitter from "events"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { isDeepStrictEqual } from "node:util"
 import { canContinueFromCommittedHistoryTools } from "../agent/CommittedHistoryRecoveryPolicy"
+import type { HostShutdownInterruption } from "../agent/BoundedDelegationManager"
 
 import { AskIgnoredError } from "./AskIgnoredError"
 import { WorkspaceMutationCancelledError } from "./WorkspaceMutationGate"
 import { AgentMessageInbox, type AgentMessage } from "../task-persistence/AgentMessageInbox"
-import { getPersistedAgentNotificationIds, serializeAgentNotification } from "../task-persistence/agentNotifications"
+import { getPersistedAgentNotificationIds, separateWaitAgentNotifications, serializeAgentNotification } from "../task-persistence/agentNotifications"
 import {
 	getPendingAgentMailIds,
 	hasAgentMailSamplingEvidence,
@@ -98,7 +101,7 @@ import {
 	type CompletionHookRuntimeOptions,
 } from "../agent/CompletionHooks"
 import { LifecycleHookStoppedError } from "../agent/LifecycleHookTargets"
-import { AsyncLifecycleHooks } from "../agent/AsyncLifecycleHooks"
+import { AsyncLifecycleHooks, PendingAsyncHookContextError } from "../agent/AsyncLifecycleHooks"
 import { observeModelRequestStream, type ModelRequestHookEvent } from "../agent/ModelRequestHooks"
 import { runLifecycleHookMcp } from "../agent/LifecycleHookMcp"
 import { applyHookToolInput, getHookToolIdentity } from "../agent/HookToolIdentity"
@@ -159,6 +162,7 @@ import {
 	type ToolName,
 	type ContextCondense,
 	type ContextTruncation,
+	type ChatCommandErrorCode,
 	type AlphaMessage,
 	type SubagentGroupState,
 	type SubagentAuthorityGrant,
@@ -190,6 +194,7 @@ import {
 	getModelId,
 	isProviderName,
 	isApprovalMode,
+	approvalModeRank,
 	deriveAutoApprovalFlags,
 	isIdleAsk,
 	isInteractiveAsk,
@@ -239,6 +244,8 @@ import {
 	scheduleApiStreamDeadline,
 } from "../../api/transform/stream"
 import { maybeRemoveImageBlocks } from "../../api/transform/image-cleaning"
+import { getLifecycleHookDeveloperContext } from "../../api/transform/lifecycle-hook-context"
+import { usesR1ChatFormat } from "../../api/transform/r1-format"
 import {
 	ApiRequestIdleTimeout,
 	ApiRequestTimeoutError,
@@ -262,11 +269,7 @@ import {
 	toolParamNames,
 	isCommandArtifactRead,
 } from "../../shared/tools"
-import {
-	getModelMaxOutputTokens,
-	getModelReservedOutputTokens,
-	supportsFunctionCallingRestrictions,
-} from "../../shared/api"
+import { getModelMaxOutputTokens, getModelReservedOutputTokens } from "../../shared/api"
 import {
 	ensureProposedPlanBlock,
 	parseProposedPlan,
@@ -439,10 +442,7 @@ import {
 	getFollowupAutoApprovalTimeoutMs,
 } from "../auto-approval"
 import { getInheritedSubagentToolNames } from "../agent/SubagentPermissions"
-import {
-	clearTaskSessionApprovalGrants,
-	hasTaskSessionApprovalGrants,
-} from "../auto-approval/taskSessionApprovalGrants"
+import { clearTaskSessionApprovalGrants, hasTaskSessionApprovalGrants } from "../auto-approval/taskSessionApprovalGrants"
 import { collectArtifactExecutionIds, MessageManager } from "../message-manager"
 import { validateAndFixToolResultIds } from "./validateToolResultIds"
 import { mergeConsecutiveApiMessages } from "./mergeConsecutiveApiMessages"
@@ -457,7 +457,7 @@ import {
 	type AgentTurnContinuationDiagnostic,
 } from "../agent/AgentTurnEngine"
 import { MAX_INCIDENT_RECEIPTS } from "../agent/IncidentDiagnostics"
-import { createAgentResponse, getLastAssistantMessageText } from "../agent/AgentResponse"
+import { canMergeAssistantText, createAgentResponse, getLastAssistantMessageText } from "../agent/AgentResponse"
 import {
 	buildCanonicalAnthropicAssistantHistoryContent,
 	buildCanonicalAssistantHistoryContent,
@@ -494,6 +494,33 @@ export interface CommandExecutionEvidence {
 	cwd?: string
 	verificationVersions?: ParentCommandVerificationEvidence["verificationVersions"]
 	verificationDiagnostics?: CommandVerificationDiagnostic[]
+}
+
+type CommandEvidenceMap = Map<string | symbol, CommandExecutionEvidence>
+
+function commandEvidenceKey(history: CommandEvidenceMap, toolCallId: string, executionId?: string): string | symbol {
+	if (executionId && history.get(toolCallId)?.executionId !== executionId) {
+		for (const [key, evidence] of history) {
+			if (typeof key === "symbol" && evidence.toolCallId === toolCallId && evidence.executionId === executionId)
+				return key
+		}
+	}
+	return toolCallId
+}
+
+function commandEvidenceForExecution(history: CommandEvidenceMap, toolCallId: string, executionId?: string) {
+	const evidence = history.get(commandEvidenceKey(history, toolCallId, executionId))
+	return executionId === undefined || evidence?.executionId === executionId ? evidence : undefined
+}
+
+function releaseCommandEvidenceSlot(task: Task, history: CommandEvidenceMap, toolCallId: string, executionId?: string) {
+	const previous = history.get(toolCallId)
+	if (!previous) return
+	// A later provider turn can reuse the call ID while the original shell and its mutation receipt still run.
+	if (previous.returnedInBackground && previous.status === "running" && previous.executionId !== executionId) {
+		history.set(Symbol(previous.executionId), previous)
+	} else commandSessionRegistry.retainEvictedOutcome(task, previous)
+	history.delete(toolCallId)
 }
 
 export interface CompletionGateDecision {
@@ -545,6 +572,7 @@ export interface CompletionStageMetrics {
 const OPEN_TODO_COMPLETION_MESSAGE =
 	"Cannot complete task while there are incomplete todos. Please finish all todos before attempting completion."
 const MAX_COMPLETION_RECHECKS_WITHOUT_PROGRESS = 3
+const MAX_QUEUED_STEER_RECEIPTS_PER_TURN = 1024
 
 class CompletionCommitRejected extends Error {
 	constructor(readonly decision: CompletionGateDecision) {
@@ -580,7 +608,6 @@ const DEFAULT_USAGE_COLLECTION_TIMEOUT_MS = 5000 // 5 seconds
 const STREAMING_PREVIEW_DRAIN_TIMEOUT_MS = 1000
 const MAX_CONTEXT_WINDOW_RETRIES = 3 // Maximum retries for context window errors
 const MAX_AUTOMATIC_MISTAKE_RECOVERIES = 1
-const modelRequestStateOptions = { includeTaskHistory: false, includeScheduledTasks: false }
 
 function getBoundedRequestDeadline(
 	configuredTimeoutMs: number | undefined,
@@ -753,6 +780,7 @@ interface TaskStreamRecovery {
 }
 
 type CanonicalToolExecutionOptions = {
+	admissionSignal?: AbortSignal
 	earlyReadStep?: CurrentAgentStep
 	deferResultCommit?: boolean
 	onSchedulerCreated?: (scheduler: ToolScheduler) => void
@@ -778,6 +806,7 @@ type TaskCommandOutputCleanup = {
 
 /** Process-local Stop boundary; never rebind cancellation repair after an asynchronous join. */
 type TaskCancellationBoundary = {
+	interruption?: HostShutdownInterruption
 	guard: CanonicalLifecycleEventGuard
 	provider: AlphaProvider | undefined
 	step: CurrentAgentStep | undefined
@@ -877,6 +906,8 @@ export interface TaskOptions extends CreateTaskOptions {
 	startTask?: boolean
 	/** Stop restoration preserves queued drafts until a new human response permits resuming. */
 	requireExplicitResume?: boolean
+	/** Exact stopped runtime whose same-host replacement inherits unresolved tool effects. */
+	unresolvedToolEffectsFrom?: Task
 	rootTask?: Task
 	parentTask?: Task
 	/** Captured at effect admission, before deferred launch outlives the invoking goal step. */
@@ -889,6 +920,8 @@ export interface TaskOptions extends CreateTaskOptions {
 	initialStatus?: NonNullable<HistoryItem["status"]>
 	/** Host-supplied data block persisted with the initial API turn but omitted from the visible task objective. */
 	subagentInitialContext?: string
+	/** Human-requested delegation for the opening assignment. Carries no tool approval or task-wide opt-in. */
+	initialHandoffDelegation?: boolean
 	/** Exact frozen body for first launch; later instances recover it from private task storage. */
 	subagentFrozenInstructions?: string
 	/** Host-captured conversational seed for a fresh child; resumed children read their own transcript. */
@@ -993,6 +1026,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private subagentInstructionSnapshotLoaded = false
 	private subagentInstructionSnapshotPersisted = false
 	private readonly subagentInitialContext?: string
+	private readonly initialHandoffDelegation?: boolean
 	readonly subagentWriteScope?: string[]
 	private subagentChangeSet?: SubagentChangeSetState
 	childTaskId?: string
@@ -1137,13 +1171,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private ownedLifecyclePromise?: Promise<void>
 	private queuedInputWakePromise?: Promise<void>
 	/** Holds queued input until the rehydrated task has installed its next input boundary. */
-	private initialHistoryHydration?: Promise<void>
 	private initialHistoryResumePending = false
+	private initialHistoryHydration?: Promise<void>
 	private resumeRequiresExplicitInput = false
 	private taskTerminationPromise?: Promise<void>
 	currentRequestAbortController?: AbortController
 	/** Owns the whole model step, including preflight and automatic context compaction. */
 	private stepInterruptionController?: AbortController
+	private toolAdmissionController?: AbortController
 	/** Manual compaction is not part of AgentTurnEngine, but Stop must still reach it. */
 	private manualContextCondenseSettlement?: Promise<void>
 	private contextCondenseAbortController?: AbortController
@@ -1155,7 +1190,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private agentWaitAbortController?: AbortController
 	private readonly subagentAuthority?: SubagentAuthorityGrant
 	private readonly childTasksRequiringVerification = new Set<string>()
-	private readonly commandExecutionEvidence = new Map<string, CommandExecutionEvidence>()
+	private readonly commandExecutionEvidence: CommandEvidenceMap = new Map()
+	private readonly commandStopRequests = new WeakMap<AlphaTerminalProcess, string>()
 	private pendingCommandVerification: Promise<void> = Promise.resolve()
 	private pendingCommandVerificationCount = 0
 	private lastCommandEvidenceWriteAt?: number
@@ -1183,6 +1219,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	/** Presentation cursor only; canonical lifecycle state continues to own the turn. */
 	private openingTurnInputPending = false
 	private durableSteerAdmission: Promise<unknown> = Promise.resolve()
+	private queuedSteerReceipts?: {
+		turnId: string
+		requests: Map<string, Promise<ChatCommandErrorCode | undefined>>
+	}
 	private readonly pendingWaitAgentResultClaims = new Map<string, string>()
 	private readonly stagedWaitAgentNotifications = new Map<string, Anthropic.TextBlockParam[]>()
 	private readonly waitAgentClaimEntries = new Map<string, readonly AgentMailboxEntry[]>()
@@ -1331,6 +1371,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}> = []
 	private taskApprovalModePersistence: Promise<boolean> = Promise.resolve(true)
 	private taskApprovalModeRevision = 0
+	private taskApprovalSelectionRevision = 0
 
 	/**
 	 * Reset all provider-profile request-pacing lanes. This should only be used for testing.
@@ -1410,6 +1451,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		ts: number
 		approvalRequestId?: string
 		toolCallId?: string
+		commandExecutionId?: string
 		queuedMessageIds?: string[]
 		pendingDirectReplies?: number
 		signal?: AbortSignal
@@ -1619,6 +1661,27 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 		})
 		this.streamingPreviewQueue = queuedPreview
+	}
+
+	private previewAssistantText(item: Extract<AgentResponseItem, { type: "text" }>): void {
+		if (!item.text) return
+		let index = this.assistantMessageContent.length - 1
+		while (index >= 0 && this.assistantMessageContent[index].type === "reasoning") {
+			this.assistantMessageContent[index].partial = false
+			index--
+		}
+		const previous = this.assistantMessageContent[index]
+		if (previous?.type === "text" && previous.partial && canMergeAssistantText(previous.source ?? {}, item)) {
+			previous.content += item.text
+		} else {
+			// Codex 68015075 commits each assistant message independently. Revisit the
+			// previous row to close it even if the presenter advanced into reasoning.
+			if (previous?.type === "text" && previous.partial) previous.partial = false
+			else index = this.assistantMessageContent.length
+			this.assistantMessageContent.push({ type: "text", content: item.text, partial: true, source: item })
+			this.userMessageContentReady = false
+		}
+		this.scheduleStreamingPreview(index)
 	}
 
 	private finalizeStreamingPreviewSegment(): void {
@@ -2018,6 +2081,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		experiments: experimentsConfig,
 		startTask = true,
 		requireExplicitResume = false,
+		unresolvedToolEffectsFrom,
 		rootTask,
 		parentTask,
 		goalAccountingBinding,
@@ -2034,6 +2098,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		orchestrationWorkspaceBaselineCommit,
 		initialStatus,
 		subagentInitialContext,
+		initialHandoffDelegation,
 		subagentFrozenInstructions,
 		subagentHistoryFork,
 		taskKind,
@@ -2150,6 +2215,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			(subagentAuthority?.role === "worker" ? subagentAuthority.writeScope : undefined)
 		this.subagentChangeSet = structuredClone(historyItem?.subagentChangeSet ?? subagentChangeSet)
 		this.subagentInitialContext = subagentInitialContext
+		this.initialHandoffDelegation = initialHandoffDelegation
 		if (subagentFrozenInstructions !== undefined) {
 			if (!contextManifest) throw new Error("Managed child frozen instructions require a context manifest")
 			assertFrozenSubagentInstructions(subagentFrozenInstructions, contextManifest.instructions.digest)
@@ -2179,13 +2245,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.instanceId = crypto.randomUUID().slice(0, 8)
 		this.taskNumber = -1
 
-		this.alphaIgnoreController = new AlphaIgnoreController(this.cwd)
 		this.alphaProtectedController = new AlphaProtectedController(this.cwd)
 		this.fileContextTracker = new FileContextTracker(provider, this.taskId, this.cwd)
-
-		this.alphaIgnoreReady = this.alphaIgnoreController.initialize()
-		// Construction can precede task admission; the lifecycle awaits the original failure.
-		void this.alphaIgnoreReady.catch(() => undefined)
 
 		this.apiConfiguration = apiConfiguration
 		this.reasoningPreference = taskReasoningPreferenceSchema.parse(
@@ -2197,6 +2258,22 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.api = initialReasoning.api
 		this.effectiveApiConfiguration = initialReasoning.configuration
 		this.reasoningState = initialReasoning.state
+
+		// A rejected route never produces a Task for the admission owner to dispose.
+		try {
+			this.alphaIgnoreController = new AlphaIgnoreController(this.cwd)
+		} catch (error) {
+			try {
+				this.disposeReasoningHandler(initialReasoning.api)
+			} catch (cleanupError) {
+				throw new AggregateError([error, cleanupError], "Failed to initialize task workspace resources")
+			}
+			throw error
+		}
+		this.alphaIgnoreReady = this.alphaIgnoreController.initialize()
+		// Construction can precede task admission; the lifecycle awaits the original failure.
+		void this.alphaIgnoreReady.catch(() => undefined)
+
 		this.autoApprovalHandler = new AutoApprovalHandler()
 
 		this.consecutiveMistakeLimit = consecutiveMistakeLimit ?? DEFAULT_CONSECUTIVE_MISTAKE_LIMIT
@@ -2299,6 +2376,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.diffStrategy = new MultiSearchReplaceDiffStrategy()
 
 		this.toolRepetitionDetector = new ToolRepetitionDetector(this.consecutiveMistakeLimit)
+		if (unresolvedToolEffectsFrom?.taskId === this.taskId) {
+			this.toolRepetitionDetector.inheritUnresolvedEffects(unresolvedToolEffectsFrom.toolRepetitionDetector)
+		}
 
 		// Initialize todo list if provided
 		if (initialTodos && initialTodos.length > 0) {
@@ -2454,21 +2534,21 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// Install the owner before selecting input: queue selection publishes synchronously.
 		const wake = Promise.resolve().then(async () => {
 			if (!canWake()) return
-			const message = this.messageQueueService.messages[0]
-			if (!message) {
-				await this.resumeIndependentAgentMessages()
-				return
-			}
 			if (this.didComplete) {
-				await this.resumeCompletedTaskFollowup(message.text, message.images, "human", [message.id])
+				const message = this.messageQueueService.messages[0]
+				if (message) await this.resumeCompletedTaskFollowup(message.text, message.images, "human", [message.id])
+				else await this.resumeIndependentAgentMessages()
 				return
 			}
 			this.steerMessageAwaitingPersistence = true
+			let message: QueuedMessage | undefined
 			let persisted = false
 			try {
 				await this.prepareForRetainedLifecycle()
 				if (this.abort || this.abandoned) throw new Error("Queued follow-up was cancelled")
-				if (!this.messageQueueService.claimMessage(message.id)) return
+				// Preparation can release old claims or let the user edit, reorder or delete the FIFO head.
+				message = this.messageQueueService.dequeueMessage()
+				if (!message) return
 				await this.messageQueueService.flush()
 				let resolvePersisted!: () => void
 				let rejectPersisted!: (error: unknown) => void
@@ -2499,7 +2579,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				await admission
 			} finally {
 				this.steerMessageAwaitingPersistence = false
-				if (!persisted) {
+				if (message && !persisted) {
 					this.messageQueueService.releaseMessage(message.id)
 					await this.messageQueueService.flush()
 				}
@@ -2796,7 +2876,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	/** Persisted thread opt-ins; callers cannot mutate the captured read preference. */
 	public get memory(): TaskMemoryState {
-		return this.taskMemoryContext?.snapshot ?? { version: "v2", useMemories: false, generateMemories: false }
+		return (
+			this.taskMemoryContext?.snapshot ?? {
+				version: "v2",
+				useMemories: false,
+				generateMemories: false,
+			}
+		)
 	}
 
 	public getMemoryContext(): Promise<string | undefined> {
@@ -2870,21 +2956,48 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	/**
 	 * Explicit user changes also re-evaluate this task's pending permission prompt.
-	 * Unlike Codex's pinned step settings (openai/codex@48524f337a84, 2026-11-04),
-	 * this user-requested override applies now; StepContext and child ceilings stay immutable.
+	 * Codex serializes thread settings and their receipts (openai/codex@680150750725).
+	 * Alpha additionally rechecks pending asks while retaining StepContext and inherited child ceilings.
 	 */
-	public setTaskApprovalMode(mode: ApprovalMode): boolean {
-		if (!isApprovalMode(mode) || this.abort || this.abandoned || this.didComplete) return false
-		this.taskApprovalMode = mode
-		this.taskApprovalModeRevision = (this.taskApprovalModeRevision ?? 0) + 1
-		this.cancelAutoApprovalTimeout(true)
-		void this.activeAsk?.recheckApproval?.()
-		this.taskApprovalModePersistence = this.taskApprovalModePersistence.then(async () => {
-			const saved = await this.saveAlphaMessages()
-			if (!saved) this.providerRef.deref()?.log(`Failed to persist approval mode for task ${this.taskId}`)
-			return saved
+	public setTaskApprovalMode(mode: ApprovalMode): boolean
+	public setTaskApprovalMode(
+		mode: ApprovalMode,
+		options: { waitForPersistence: true; isCurrent?: () => boolean },
+	): Promise<boolean>
+	public setTaskApprovalMode(
+		mode: ApprovalMode,
+		options?: { waitForPersistence: true; isCurrent?: () => boolean },
+	): boolean | Promise<boolean> {
+		const provider = this.providerRef.deref()
+		const ownsTask = () =>
+			!this.abort &&
+			!this.abandoned &&
+			!this.didComplete &&
+			this.isCurrentApiConversationHistoryOwner() &&
+			(options?.isCurrent?.() ?? true)
+		if (!provider || !isApprovalMode(mode) || !ownsTask()) return options ? Promise.resolve(false) : false
+
+		this.taskApprovalSelectionRevision = (this.taskApprovalSelectionRevision ?? 0) + 1
+		const revision = this.taskApprovalSelectionRevision
+		const guard = () => this.taskApprovalSelectionRevision === revision && ownsTask()
+		const apply = () => {
+			this.taskApprovalMode = mode
+			this.taskApprovalModeRevision = (this.taskApprovalModeRevision ?? 0) + 1
+			this.cancelAutoApprovalTimeout(true)
+			void this.activeAsk?.recheckApproval?.()
+		}
+		// Revoke immediately. A failed save keeps the running task restricted and remains retryable.
+		const restricts = approvalModeRank[mode] < approvalModeRank[this.getTaskApprovalMode()]
+		if (restricts) apply()
+		const save = this.taskApprovalModePersistence.then(async () => {
+			if (!guard()) return false
+			const saved = await this.saveAlphaMessages({ guard, provider }, mode)
+			if (!saved || !guard()) return false
+			if (!restricts) apply()
+			return true
 		})
-		return true
+		this.taskApprovalModePersistence = save.catch(() => false)
+		return options ? this.taskApprovalModePersistence : true
 	}
 
 	private captureTaskApprovalMode(state?: TaskRequestState): ApprovalMode {
@@ -2906,6 +3019,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	// API Messages
 
 	private async getSavedApiConversationHistory({ hydrateOnly = false } = {}): Promise<ApiMessage[]> {
+		const history = await this.readSavedApiConversationHistory(hydrateOnly)
+		return this.providerRef?.deref()?.recoverWaitReportHistory?.(this, history) ?? history
+	}
+
+	private async readSavedApiConversationHistory(hydrateOnly: boolean): Promise<ApiMessage[]> {
 		let messages: ApiMessage[]
 		try {
 			messages = await readApiMessages({
@@ -3187,7 +3305,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	/** Stage each input envelope before the shared transcript save, preserving its own provenance. */
-	private stageApiUserMessage(message: ApiMessage): ApiMessage {
+	private stageApiUserMessage(message: ApiMessage): ApiMessage[] {
 		// For user messages, validate tool_result IDs ONLY when the immediately previous *effective* message
 		// is an assistant message.
 		//
@@ -3221,8 +3339,23 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			...validatedMessage,
 			ts: message.ts ?? Date.now(),
 		}
-		this.apiConversationHistory.push(messageWithTs)
-		return messageWithTs
+		return this.appendUserMessageAndWaitReports(messageWithTs)
+	}
+
+	private appendUserMessageAndWaitReports(message: ApiMessage): ApiMessage[] {
+		// Codex 68015075 retains each unsampled AgentMessage independently of the wait receipt.
+		const records = this.pendingWaitAgentResultClaims?.size
+			? separateWaitAgentNotifications(
+					message,
+					(toolCallId, claimId) =>
+						this.pendingWaitAgentResultClaims.get(toolCallId) === claimId
+							? this.waitAgentClaimEntries.get(claimId)
+							: undefined,
+					(text) => redactTaskPrivatePaths(this, text),
+				)
+			: [message]
+		this.apiConversationHistory.push(...records)
+		return records
 	}
 
 	private async persistUserContentWithEnvironment(
@@ -3272,8 +3405,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		try {
 			assertCurrent()
 			this.throwIfStepInterrupted(signal)
-			for (const message of precedingMessages) stagedMessages.push(this.stageApiUserMessage(message))
-			const previousMessage = this.apiConversationHistory.at(-1)
+			for (const message of precedingMessages) {
+				const before = this.apiConversationHistory.length
+				this.stageApiUserMessage(message)
+				stagedMessages.push(...this.apiConversationHistory.slice(before))
+			}
+			const previousLength = this.apiConversationHistory.length
 			// addToApiConversationHistory stages its user message synchronously before
 			// awaiting the save. Keep that exact identity for rollback, not an index.
 			const message: Anthropic.MessageParam = {
@@ -3285,8 +3422,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const save = guard
 				? this.addToApiConversationHistory(message, undefined, acknowledge, false, hookPrompt, guard)
 				: this.addToApiConversationHistory(message, undefined, acknowledge, false, hookPrompt)
-			const latest = this.apiConversationHistory.at(-1)
-			if (latest && latest !== previousMessage) stagedMessages.push(latest)
+			stagedMessages.push(...this.apiConversationHistory.slice(previousLength))
 			const saved = await save
 			assertCurrent()
 			const retried =
@@ -3496,13 +3632,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		text?: string,
 		images?: string[],
 		queuedMessageIds?: readonly string[],
-		stateUpdate?: "full" | "task",
+		options: { stateUpdate?: "full" | "task"; feedbackSource?: "steer" } = {},
 	): Promise<number | undefined> {
 		let timestamp: number | undefined
 		await this.say(type, text, images, undefined, undefined, undefined, {
 			turn: null,
 			queuedMessageIds,
-			stateUpdate,
+			...options,
 			onCreated: (message) => {
 				timestamp = message.ts
 			},
@@ -3537,7 +3673,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (!replies.length) return content
 		// The host owns the guidance payload. A tool's denial/error must not discard a
 		// queued reply merely because its result omits the user's text or images.
-		return [...content, ...replies.flatMap((reply) => reply.content)]
+		// Re-admitting the same tool result after a steer preserves block identities. Two independently
+		// queued replies may have identical text or images and must both survive.
+		const missingBlocks = new Set(replies.flatMap((reply) => reply.content))
+		for (const block of content) missingBlocks.delete(block)
+		return missingBlocks.size ? [...content, ...missingBlocks] : content
 	}
 
 	/** A retained lifecycle must be able to recover selections whose input was never committed. */
@@ -3870,7 +4010,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			...(queuedMessageIds.length ? { queued_message_ids: queuedMessageIds } : {}),
 			ts: Date.now(),
 		}
-		this.apiConversationHistory.push(userMessageWithTs as ApiMessage)
+		const appended = this.appendUserMessageAndWaitReports(userMessageWithTs as ApiMessage)
 
 		const saved = options.drainPreservedConflict
 			? await this.saveApiConversationHistory(guard, undefined, true)
@@ -3905,8 +4045,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			else await this.settlePersistedWaitAgentResultClaims(userMessageWithTs as ApiMessage)
 			if (guard && !guard()) return false
 		} else {
-			const appendedIndex = this.apiConversationHistory.indexOf(userMessageWithTs as ApiMessage)
-			if (appendedIndex >= 0) this.apiConversationHistory.splice(appendedIndex, 1)
+			for (const message of appended) {
+				const appendedIndex = this.apiConversationHistory.indexOf(message)
+				if (appendedIndex >= 0) this.apiConversationHistory.splice(appendedIndex, 1)
+			}
 			console.warn(
 				`[Task#${this.taskId}] flushPendingToolResultsToHistory: save failed, retaining pending tool results in memory`,
 			)
@@ -4106,6 +4248,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		dispatches: readonly EarlyReadonlyDispatch[],
 		allowEarlyReadResults = true,
 		guard?: CanonicalLifecycleEventGuard,
+		steered = false,
 	): Promise<{ persisted: boolean; error?: Error; superseded?: boolean }> {
 		if (guard && !guard()) {
 			return {
@@ -4134,6 +4277,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const recordFailure = (error: unknown) => {
 			settlementError ??= error instanceof Error ? error : new Error(String(error))
 		}
+		const canRetainOutput =
+			status === "cancelled"
+				? steered && response.outcome?.status === "cancelled"
+				: response.outcome?.status === "failed" || response.outcome?.status === "incomplete"
 		const prefixMatches = dispatches.every((dispatch, index) => {
 			const call = response.toolCalls[index]
 			return (
@@ -4167,15 +4314,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const result = dispatch.outcome.results[0]
 			const canCommit =
 				allowEarlyReadResults &&
-				(status === "failed" || status === "incomplete") &&
-				(response.outcome?.status === "failed" || response.outcome?.status === "incomplete") &&
+				canRetainOutput &&
 				prefixMatches &&
 				ownsBoundary() &&
 				runId !== undefined &&
 				step !== undefined &&
 				!this.abort &&
 				!this.getTaskLifetimeCancellationSignal().aborted &&
-				!this.pendingSteerMessage &&
 				!settlementError &&
 				!dispatch.error &&
 				!dispatch.resultCommitStarted &&
@@ -4308,6 +4453,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		reason: string,
 		earlyDispatches: readonly EarlyReadonlyDispatch[] = [],
 		guard?: CanonicalLifecycleEventGuard,
+		steered = false,
 	): Promise<{
 		assistantPersisted: boolean
 		receiptsPersisted: boolean
@@ -4382,7 +4528,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		if (!ownsTerminalStep()) return supersededResult(discardError)
 		const terminalResults: { persisted: boolean; error?: Error; superseded?: boolean } = assistantPersisted
-			? await this.persistTerminalToolResults(response, status, earlyDispatches, true, ownsTerminalStep)
+			? await this.persistTerminalToolResults(response, status, earlyDispatches, true, ownsTerminalStep, steered)
 			: { persisted: false, ...(discardError ? { error: discardError } : {}) }
 		const receiptsPersisted = terminalResults.persisted
 		if (terminalResults.superseded || !ownsTerminalStep()) return supersededResult(terminalResults.error)
@@ -4930,42 +5076,24 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		mode: string,
 		state: TaskRequestState | undefined,
 	): Promise<ToolSchedulerOutcome> {
-		// The provider stream owns its request controller only until EOF. Tool
-		// execution happens after that boundary, so give the scheduler a fresh
-		// controller that remains reachable by steering and explicit cancellation.
-		// Otherwise currentRequestSignal still exists but there is no controller left
-		// to abort it while a long-running tool is active.
-		const controller = new AbortController()
-		const signal = controller.signal
-		const taskSignal = this.getTaskLifetimeCancellationSignal()
-		const abortFromTask = () => {
-			if (!signal.aborted) controller.abort(taskSignal.reason)
-		}
-
-		this.currentRequestAbortController = controller
-		this.currentRequestSignal = signal
-		if (taskSignal.aborted) {
-			abortFromTask()
-		} else {
-			taskSignal.addEventListener("abort", abortFromTask, { once: true })
-		}
-		// Steering can arrive after the provider reaches EOF but before this
-		// controller is installed. Fail closed before starting any tool effect in
-		// that race; the pending message is consumed by the next agent turn.
-		if (this.abort || this.pendingSteerMessage) {
-			controller.abort(new Error(this.abort ? "Task was aborted" : "Tool execution was interrupted by steering"))
-		}
-
+		// Codex 1396b2e0 drains admitted calls before sampling steered input. A
+		// steer closes admission, while Stop also cancels the running effects.
+		const admission = new AbortController()
+		this.toolAdmissionController = admission
+		if (this.pendingSteerMessage) admission.abort(new SteerRequestInterruptError())
 		try {
-			return await this.executeCanonicalToolCalls(response, surface, mode, state, signal)
+			return await this.executeCanonicalToolCalls(
+				response,
+				surface,
+				mode,
+				state,
+				this.getTaskLifetimeCancellationSignal(),
+				{
+					admissionSignal: admission.signal,
+				},
+			)
 		} finally {
-			taskSignal.removeEventListener("abort", abortFromTask)
-			if (this.currentRequestAbortController === controller) {
-				this.currentRequestAbortController = undefined
-			}
-			if (this.currentRequestSignal === signal) {
-				this.currentRequestSignal = undefined
-			}
+			if (this.toolAdmissionController === admission) this.toolAdmissionController = undefined
 		}
 	}
 
@@ -5211,16 +5339,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			executionHost,
 			registry: surface.registry,
 			policy: surface.policy,
+			diagnosticSurface: surface.diagnosticSession ? surface : undefined,
 			readGrant: surface.readGrant,
 			bundledSkillExtensionPath: (hookInvocation ? hookInvocation.provider : this.providerRef.deref())
 				?.contextProxy?.extensionUri?.fsPath,
-			mode,
+			// A host switch into Plan after sampling can still narrow this dispatch.
+			mode: this._taskMode === planModeSlug ? planModeSlug : mode,
 			customModes: state?.customModes,
 			experiments: state?.experiments,
 			disabledTools: this.getDisabledToolsForStep(state),
 			// Opt-in editors were already selected and authority-filtered at this step's capture boundary.
 			includedTools: [...surface.allowedFunctionNames],
 			signal: schedulerSignal,
+			admissionSignal: options.admissionSignal,
 			executionMode: "selective-parallel",
 			maxConcurrency: 4,
 			get preserveAbortedResults() {
@@ -5486,7 +5617,6 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			!preEofReadonlyCall ||
 			signal.aborted ||
 			this.abort ||
-			this.pendingSteerMessage !== undefined ||
 			this.getTaskLifetimeCancellationSignal().aborted
 		) {
 			throw new Error("Pre-EOF execution is limited to an uninterrupted captured, audited read.")
@@ -5936,6 +6066,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								toolCallId,
 								name: responseItem.name,
 								arguments: responseItem.arguments,
+								...(responseItem.providerItem?.protocol === "vscode-lm"
+									? { providerItem: responseItem.providerItem }
+									: {}),
 								status: "accepted",
 								accepted: true,
 							},
@@ -6026,6 +6159,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					name: call.name,
 					arguments: call.arguments,
 					status: "accepted",
+					...(call.providerItem?.protocol === "vscode-lm" ? { providerItem: call.providerItem } : {}),
 					accepted: true,
 				},
 			},
@@ -6133,6 +6267,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 		this.agentRunId = recoverySnapshot.runId
 		this.agentTurnId = recoverySnapshot.turnId
+		const historyStart = this.recoveredTurnHistoryStart(recoverySnapshot)
 		for (const toolCallId of unresolved) {
 			const callItem = recoverySnapshot.items.find(
 				(item) => item.type === "tool_call" && item.toolCallId === toolCallId,
@@ -6142,7 +6277,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const effectMayHaveStarted =
 				recoverySnapshot.effectStartedToolCallIds.includes(toolCallId) ||
 				recoverySnapshot.effectTrackingVersion !== 1
-			const persistedResult = this.findPersistedProviderToolResult(toolCallId)
+			const assistantIndex = this.findPersistedProviderToolCallIndex(toolCallId, historyStart)
+			const persistedResult = this.findPersistedProviderToolResult(toolCallId, assistantIndex)
 			const persistedResultStatus = persistedResult ? (persistedResult.is_error ? "error" : "success") : undefined
 			const recoveredStatus = persistedResultStatus ?? (effectMayHaveStarted ? "indeterminate" : "cancelled")
 			await this.enqueueCanonicalLifecycleEvent(
@@ -6198,17 +6334,21 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		)
 		if (acceptedCalls.length === 0) return true
 
+		const historyStart = this.recoveredTurnHistoryStart(snapshot)
 		const pendingByAssistant = new Map<number, Anthropic.ToolResultBlockParam[]>()
 		const missingAssistantCalls: Array<{
 			id: string
 			name: string
 			input: unknown
+			providerItem?: VscodeLmToolCallSource
 			result: Anthropic.ToolResultBlockParam
 		}> = []
 		for (const call of acceptedCalls) {
 			if (guard && !guard()) return false
 			const toolCallId = sanitizeToolUseId(call.toolCallId)
-			if (!toolCallId || this.findPersistedProviderToolResult(toolCallId)) continue
+			if (!toolCallId) continue
+			const assistantIndex = this.findPersistedProviderToolCallIndex(toolCallId, historyStart)
+			if (this.findPersistedProviderToolResult(toolCallId, assistantIndex)) continue
 
 			const resultItem = snapshot.items.find(
 				(item) => item.type === "tool_result" && item.toolCallId === toolCallId,
@@ -6250,20 +6390,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						: snapshot.effectStartedToolCallIds.includes(toolCallId) ||
 							snapshot.effectTrackingVersion !== 1),
 			}
-			let assistantIndex = -1
-			for (let index = this.apiConversationHistory.length - 1; index >= 0; index--) {
-				const message = this.apiConversationHistory[index]
-				if (
-					message?.role === "assistant" &&
-					Array.isArray(message.content) &&
-					message.content.some((block) => sanitizeToolUseId(getToolCallId(block) ?? "") === toolCallId)
-				) {
-					assistantIndex = index
-					break
-				}
-			}
 			if (assistantIndex < 0) {
-				missingAssistantCalls.push({ id: toolCallId, name: call.name, input: call.arguments, result })
+				missingAssistantCalls.push({
+					id: toolCallId,
+					name: call.name,
+					input: call.arguments,
+					...(call.providerItem ? { providerItem: call.providerItem } : {}),
+					result,
+				})
 				continue
 			}
 			const pending = pendingByAssistant.get(assistantIndex) ?? []
@@ -6300,7 +6434,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (missingAssistantCalls.length > 0) {
 			history.push({
 				role: "assistant",
-				content: missingAssistantCalls.map(({ id, name, input }) => ({ type: "tool_use", id, name, input })),
+				content: missingAssistantCalls.map(({ result: _result, ...call }) => ({
+					type: "tool_use",
+					...call,
+				})),
 				ts: Date.now(),
 			})
 			history.push({
@@ -6314,34 +6451,61 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			: this.overwriteApiConversationHistory(history)
 	}
 
-	/** Find a persisted result paired with this assistant tool call, not an older ID collision. */
-	private findPersistedProviderToolResult(toolCallId: string): Anthropic.ToolResultBlockParam | undefined {
-		for (let assistantIndex = this.apiConversationHistory.length - 1; assistantIndex >= 0; assistantIndex--) {
-			const assistantMessage = this.apiConversationHistory[assistantIndex]
-			if (assistantMessage?.role !== "assistant" || !Array.isArray(assistantMessage.content)) continue
-
-			const containsCall = assistantMessage.content.some(
-				(block) => sanitizeToolUseId(getToolCallId(block) ?? "") === toolCallId,
-			)
-			if (!containsCall) continue
-
-			for (
-				let resultIndex = assistantIndex + 1;
-				resultIndex < this.apiConversationHistory.length;
-				resultIndex++
+	/** A pre-EOF call may have only a journal entry. An earlier turn cannot supply its provider receipt. */
+	private recoveredTurnHistoryStart(snapshot: AgentLifecycleSnapshot): number {
+		const firstStepStart = snapshot.steps[0]?.startedAt
+		// Later steering stays in this turn. Timestamp-less legacy requests use transcript order.
+		const inputIndex = findLastIndex(this.apiConversationHistory, (message) => {
+			if (
+				message.role !== "user" ||
+				message.isSummary ||
+				message.isTruncationMarker ||
+				(firstStepStart !== undefined && message.ts !== undefined && message.ts > firstStepStart)
 			) {
-				const followingMessage = this.apiConversationHistory[resultIndex]
-				if (followingMessage?.role === "assistant") break
-				if (followingMessage?.role !== "user" || !Array.isArray(followingMessage.content)) continue
-
-				const result = followingMessage.content.find(
-					(block) =>
-						block.type === "tool_result" && sanitizeToolUseId(getToolResultId(block) ?? "") === toolCallId,
-				)
-				if (result?.type === "tool_result") return result
+				return false
 			}
+			// A receipt can carry steering. Its call still belongs to the preceding assistant envelope.
+			if (Array.isArray(message.content) && message.content.some((block) => block.type === "tool_result")) {
+				return false
+			}
+			return (
+				message.input_origin !== undefined ||
+				(Array.isArray(message.content) && message.content.some((block) => block.type === "image")) ||
+				extractUserRequestText([message]) !== undefined
+			)
+		})
+		return inputIndex + 1
+	}
 
-			return undefined
+	private findPersistedProviderToolCallIndex(toolCallId: string, historyStart = 0): number {
+		for (let index = this.apiConversationHistory.length - 1; index >= historyStart; index--) {
+			const message = this.apiConversationHistory[index]
+			if (
+				message.role === "assistant" &&
+				Array.isArray(message.content) &&
+				message.content.some((block) => sanitizeToolUseId(getToolCallId(block) ?? "") === toolCallId)
+			) {
+				return index
+			}
+		}
+		return -1
+	}
+
+	/** Scan only the user envelopes following this occurrence of the provider's call ID. */
+	private findPersistedProviderToolResult(
+		toolCallId: string,
+		assistantIndex = this.findPersistedProviderToolCallIndex(toolCallId),
+	): Anthropic.ToolResultBlockParam | undefined {
+		if (assistantIndex < 0) return undefined
+		for (let index = assistantIndex + 1; index < this.apiConversationHistory.length; index++) {
+			const message = this.apiConversationHistory[index]
+			if (message.role === "assistant") break
+			if (message.role !== "user" || !Array.isArray(message.content)) continue
+			const result = message.content.find(
+				(block) =>
+					block.type === "tool_result" && sanitizeToolUseId(getToolResultId(block) ?? "") === toolCallId,
+			)
+			if (result?.type === "tool_result") return result
 		}
 		return undefined
 	}
@@ -7452,6 +7616,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		},
 		ownership?: { guard: CanonicalLifecycleEventGuard; provider: AlphaProvider | undefined },
 		deferPublication = false,
+		approvalSelection?: ApprovalMode,
 	): Promise<boolean> {
 		if (ownership && !ownership.guard()) return false
 		const capturedProvider = ownership?.provider
@@ -7502,7 +7667,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					workspace: this.historyWorkspacePath,
 					mode: this._taskMode || defaultModeSlug, // Use the task's own mode, not the current provider mode.
 					apiConfigName: reasoning?.route?.apiConfigName ?? this._taskApiConfigName,
-					approvalMode: this.taskApprovalMode,
+					approvalMode: approvalSelection ?? this.taskApprovalMode,
 					memory: this.memory,
 					reasoningPreference: reasoning?.preference ?? this.reasoningPreference,
 					reasoningState: reasoning?.state ?? this.reasoningState,
@@ -7544,7 +7709,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				}
 				await provider?.updateTaskHistory(
 					reasoning?.route ? { ...historyItem, ...reasoning.route } : historyItem,
-					{ broadcast: false },
+					{
+						broadcast: false,
+						...(!reasoning?.route && { preserveProfileBinding: true }),
+						...(approvalSelection && ownership && { approvalSelectionGuard: ownership.guard }),
+					},
 				)
 				if (ownership && !ownership.guard()) return false
 				onPersisted?.()
@@ -7600,13 +7769,32 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
-	private async saveAlphaMessages(ownership?: {
-		guard: CanonicalLifecycleEventGuard
-		provider: AlphaProvider | undefined
-	}): Promise<boolean> {
-		return ownership
-			? this.enqueueAlphaMessagesSave(undefined, undefined, undefined, undefined, ownership)
-			: this.enqueueAlphaMessagesSave()
+	private async saveAlphaMessages(
+		ownership?: { guard: CanonicalLifecycleEventGuard; provider: AlphaProvider | undefined },
+		approvalSelection?: ApprovalMode,
+	): Promise<boolean> {
+		if (!ownership) return this.enqueueAlphaMessagesSave()
+		if (approvalSelection && ownership.provider) {
+			const current = ownership.provider.taskHistoryStore?.get(this.taskId)
+			if (current) {
+				if (!ownership.guard()) return false
+				await ownership.provider.updateTaskHistory(
+					{ ...current, approvalMode: approvalSelection },
+					{ broadcast: false, approvalSelectionGuard: ownership.guard },
+				)
+				return true
+			}
+		}
+		// New tasks may still need their first transcript and metadata row.
+		return this.enqueueAlphaMessagesSave(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			ownership,
+			!!approvalSelection,
+			approvalSelection,
+		)
 	}
 
 	/**
@@ -7883,6 +8071,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				undefined,
 				undefined,
 				{
+					feedbackSource: "steer",
 					queuedMessageIds: [queuedGuidance.id],
 				},
 			)
@@ -7965,6 +8154,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const isPermissionAsk = type === "tool" || type === "command" || type === "use_mcp_server"
 		const approvalModeChanged = () =>
 			isPermissionAsk && (this.taskApprovalModeRevision ?? 0) !== capturedApprovalModeRevision
+		const toolCallId = this.toolInputContext?.getStore()?.toolCallId
+		// Bind the prompt before its first await. A late click must not target a newer terminal process.
+		const commandExecutionId =
+			type === "command_output"
+				? toolCallId
+					? this.commandExecutionEvidence?.get(toolCallId)?.executionId
+					: this.terminalProcess?.executionId
+				: undefined
 		const capturedTurn = this.toolInputContext?.getStore()?.turn ?? this.captureMessageTurn()
 		const addMessage = (message: AlphaMessage) =>
 			this.addToAlphaMessages(message, undefined, undefined, capturedTurn)
@@ -7983,7 +8180,22 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const taskApprovalMode = this.getApprovalModeForAsk()
 		const stepPolicy = this.currentAgentStep?.snapshot.context.policy
 		const commandPolicy = stepPolicy?.execution?.command
-		const reviewPolicy = stepPolicy ? (stepPolicy.approval.reviewPolicy ?? CLOSED_TOOL_REVIEW_POLICY) : undefined
+		const reviewPolicyForMode = (mode: ApprovalMode) => {
+			if (!stepPolicy) return undefined
+			const { mode: stepMode, reviewPolicy } = stepPolicy.approval
+			// An explicit Full Access switch supplies review authority for this task's current calls.
+			// Tool availability, command denials, and inherited authority still use the captured policy.
+			if (
+				mode === "bypass" &&
+				this.taskKind === "primary" &&
+				this.taskApprovalModeRevision > 0 &&
+				(stepMode === "ask" || stepMode === "auto") &&
+				reviewPolicy
+			) {
+				return captureToolReviewPolicy({ approvalMode: mode })
+			}
+			return reviewPolicy ?? CLOSED_TOOL_REVIEW_POLICY
+		}
 		// Policy compares execution text; private-path redaction belongs only to presentation.
 		const commandForApproval = type === "command" ? text : undefined
 		if (text !== undefined) text = redactTaskPrivatePaths(this, text)
@@ -8036,7 +8248,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const autoApprovalInput = {
 			state: taskApprovalState,
 			commandPolicy,
-			reviewPolicy,
+			reviewPolicy: reviewPolicyForMode(taskApprovalMode),
 			inheritedState:
 				this.taskKind === "subagent"
 					? (this.subagentContextManifest?.runtimePolicy.autoApproval ?? disabledSubagentAutoApprovalPolicy)
@@ -8084,9 +8296,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					? await this.waitForRequestControl(provider.getState(), signal)
 					: await provider.getState()
 				if (!ownsDecision()) return
+				const mode = this.getApprovalModeForAsk()
 				const currentApproval = await checkAutoApprovalWithInheritedPolicy({
 					...autoApprovalInput,
-					state: this.approvalStateForAsk(currentState, this.getApprovalModeForAsk()),
+					state: this.approvalStateForAsk(currentState, mode),
+					reviewPolicy: reviewPolicyForMode(mode),
 				})
 				if (!ownsDecision()) return
 				if (currentApproval.decision === "approve" || currentApproval.decision === "deny") {
@@ -8108,14 +8322,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				type,
 				ts,
 				approvalRequestId: toolApprovalRequest?.requestId,
-				toolCallId: this.toolInputContext?.getStore()?.toolCallId,
+				toolCallId,
+				commandExecutionId,
 				signal,
 				recheckApproval,
 			}
 			this.activeAsk = installedAsk
 		}
-		const toolCallId = this.toolInputContext?.getStore()?.toolCallId
-
 		if (partial !== undefined) {
 			const lastMessage = this.getLastNonAgentMessage()
 
@@ -10263,7 +10476,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const pending = [...this.pendingLifecycleHookContexts]
 		if (!pending.length) return false
 		const ownsPending = () => guard() && !signal?.aborted && pending.every((entry) => entry.guard())
-		const flushed = await this.flushPendingToolResultsToHistory({ guard: ownsPending })
+		// The step owns completed tool receipts through Stop or steering. Retire an
+		// admitted receipt before cancellation can hand its pending buffer to another drain.
+		const flushed = await this.flushPendingToolResultsToHistory({ guard })
 		this.assertLifecycleHookOwnership(guard)
 		this.throwIfStepInterrupted(signal)
 		if (!flushed) throw new TaskPersistenceError("Unable to persist tool receipts before lifecycle hook context.")
@@ -10884,11 +11099,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	private isUnscopedBackgroundCommand(evidence: CommandExecutionEvidence): boolean {
+		// Only a check that could still receive this execution's result owns a completion wait.
 		return (
 			evidence.status === "running" &&
 			evidence.returnedInBackground === true &&
 			!evidence.verificationChangeSetIds?.length &&
-			!evidence.acceptanceChecks?.length
+			!evidence.acceptanceChecks?.some((receipt) => getAdmittedAcceptanceCheck(this.workContext, receipt))
 		)
 	}
 
@@ -11132,7 +11348,15 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		command?: string,
 		verificationChangeSetIds?: readonly string[],
 	): void {
-		if (this.commandExecutionEvidence.has(toolCallId)) return
+		const previous = this.commandExecutionEvidence.get(toolCallId)
+		if (previous) {
+			if (
+				previous.executionId === executionId ||
+				(previous.status === "running" && !previous.returnedInBackground)
+			)
+				return
+			releaseCommandEvidenceSlot(this, this.commandExecutionEvidence, toolCallId, executionId)
+		}
 		const scopedChangeSetIds =
 			verificationChangeSetIds === undefined ? undefined : [...new Set(verificationChangeSetIds)]
 		this.commandExecutionEvidence.set(toolCallId, {
@@ -11171,7 +11395,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		if (this.abort) throw new Error("Command admission was cancelled")
 		await this.pendingCommandVerification
-		await this.prepareCommandEvidenceSlot(toolCallId)
+		await this.prepareCommandEvidenceSlot(toolCallId, executionId)
 		if (this.abort) throw new Error("Command admission was cancelled")
 		this.beginCommandExecution(toolCallId, executionId, command, verificationChangeSetIds)
 		const evidence = this.commandExecutionEvidence.get(toolCallId)!
@@ -11197,6 +11421,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						...evidence.acceptanceChecks,
 					],
 				}
+				this.recordCommandCompletionChange()
 				await this.requireAlphaMessagesSaved("acceptance check admission")
 			}
 		})
@@ -11216,6 +11441,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				!Object.keys(evidence.verificationVersions ?? {}).length &&
 				!evidence.verificationDiagnostics?.length
 			) {
+				commandSessionRegistry.retainEvictedOutcome(this, evidence)
 				this.commandExecutionEvidence.delete(id)
 			}
 		}
@@ -11233,12 +11459,15 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.completionRuntimeRevision = (this.completionRuntimeRevision ?? 0) + 1
 	}
 
-	private async prepareCommandEvidenceSlot(toolCallId: string): Promise<void> {
-		this.commandExecutionEvidence.delete(toolCallId)
+	private async prepareCommandEvidenceSlot(toolCallId: string, executionId?: string): Promise<void> {
+		releaseCommandEvidenceSlot(this, this.commandExecutionEvidence, toolCallId, executionId)
 		if (this.commandExecutionEvidence.size >= 128) {
 			await this.pendingCommandVerification
 			for (const [id, evidence] of this.commandExecutionEvidence) {
-				if (evidence.status !== "running") this.commandExecutionEvidence.delete(id)
+				if (evidence.status !== "running") {
+					commandSessionRegistry.retainEvictedOutcome(this, evidence)
+					this.commandExecutionEvidence.delete(id)
+				}
 				if (this.commandExecutionEvidence.size < 128) break
 			}
 		}
@@ -11246,10 +11475,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	/** Joined inspections record process outcomes without claiming verification of workspace mutations. */
 	public async recordCommandInspectionResult(evidence: CommandExecutionEvidence): Promise<void> {
-		const previous = this.commandExecutionEvidence.get(evidence.toolCallId)
+		const key = commandEvidenceKey(this.commandExecutionEvidence, evidence.toolCallId, evidence.executionId)
+		const previous = this.commandExecutionEvidence.get(key)
 		if (previous?.executionId === evidence.executionId && previous.status !== "running") return
-		await this.prepareCommandEvidenceSlot(evidence.toolCallId)
-		this.commandExecutionEvidence.set(evidence.toolCallId, {
+		if (typeof key === "string") await this.prepareCommandEvidenceSlot(evidence.toolCallId, evidence.executionId)
+		const inspection: CommandExecutionEvidence = {
 			toolCallId: evidence.toolCallId,
 			executionId: evidence.executionId,
 			command: evidence.command,
@@ -11262,20 +11492,16 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				: {}),
 			exitCode: evidence.exitCode,
 			signalName: evidence.signalName,
-		})
+		}
+		this.commandExecutionEvidence.set(key, inspection)
 		this.recordCommandCompletionChange()
-		this.publishParentVerificationEvidence()
+		this.publishParentVerificationEvidence(inspection)
 	}
 
 	/** The process released its terminal, but its output and mutation receipt still have a local owner. */
 	public markCommandExecutionExitObserved(toolCallId: string, executionId: string): void {
-		const evidence = this.commandExecutionEvidence.get(toolCallId)
-		if (
-			evidence?.executionId !== executionId ||
-			evidence.status !== "running" ||
-			evidence.exitObservedAt !== undefined
-		)
-			return
+		const evidence = commandEvidenceForExecution(this.commandExecutionEvidence, toolCallId, executionId)
+		if (evidence?.status !== "running" || evidence.exitObservedAt !== undefined) return
 		evidence.exitObservedAt = Date.now()
 		this.recordCommandCompletionChange()
 	}
@@ -11293,8 +11519,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		},
 		executionId?: string,
 	): void {
-		const evidence = this.commandExecutionEvidence.get(toolCallId)
-		if (!evidence || evidence.status !== "running" || (executionId && evidence.executionId !== executionId)) return
+		const evidence = commandEvidenceForExecution(this.commandExecutionEvidence, toolCallId, executionId)
+		if (evidence?.status !== "running") return
 		evidence.status = this.abort
 			? "cancelled"
 			: details.exitCode === 0 && !details.signalName
@@ -11304,7 +11530,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		evidence.signalName = details.signalName
 		evidence.completedAt = Date.now()
 		this.recordCommandCompletionChange()
-		this.publishParentVerificationEvidence()
+		this.publishParentVerificationEvidence(evidence)
 	}
 
 	public failCommandExecution(
@@ -11312,17 +11538,24 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		status: Exclude<CommandExecutionEvidenceStatus, "running" | "succeeded"> = "failed",
 		executionId?: string,
 	): void {
-		const evidence = this.commandExecutionEvidence.get(toolCallId)
-		if (!evidence || evidence.status !== "running" || (executionId && evidence.executionId !== executionId)) return
+		const evidence = commandEvidenceForExecution(this.commandExecutionEvidence, toolCallId, executionId)
+		if (evidence?.status !== "running") return
 		evidence.status = status
 		evidence.completedAt = Date.now()
-		const approval = this.alphaMessages?.find(
-			(message) =>
-				message.ask === "command" &&
-				(message.toolCallId === toolCallId ||
-					message.commandExecutionStatus?.toolCallId === toolCallId ||
-					(!message.toolCallId && message.ts.toString() === evidence.executionId.split(":")[0])),
-		)
+		const approvalTimestamp = evidence.executionId.split(":")[0]
+		const approval =
+			this.alphaMessages?.find(
+				(message) => message.ask === "command" && message.ts.toString() === approvalTimestamp,
+			) ??
+			(this.commandExecutionEvidence.get(toolCallId) === evidence
+				? findLast(
+						this.alphaMessages ?? [],
+						(message) =>
+							message.ask === "command" &&
+							(message.toolCallId === toolCallId ||
+								message.commandExecutionStatus?.toolCallId === toolCallId),
+					)
+				: undefined)
 		if (approval) {
 			void this.recordCommandExecutionStatus({
 				executionId: approval.ts.toString(),
@@ -11332,7 +11565,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}).catch((error) => console.error("Failed to persist terminal command presentation", error))
 		}
 		this.recordCommandCompletionChange()
-		this.publishParentVerificationEvidence()
+		this.publishParentVerificationEvidence(evidence)
 	}
 
 	/** Serialize working-record reads and writes with terminal evidence publication. */
@@ -11377,10 +11610,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
-	private publishParentVerificationEvidence(): void {
-		if (this.taskKind === "subagent" && !this.workContext?.plan) return
-		const provider = this.providerRef.deref()
-		if (!provider) return
+	private publishParentVerificationEvidence(settled: CommandExecutionEvidence): void {
+		const trimSettledOverlap = () => {
+			if (this.commandExecutionEvidence.size <= 128 || settled.status === "running") return
+			const key = commandEvidenceKey(this.commandExecutionEvidence, settled.toolCallId, settled.executionId)
+			if (typeof key !== "symbol" || this.commandExecutionEvidence.get(key) !== settled) return
+			commandSessionRegistry.retainEvictedOutcome(this, settled)
+			this.commandExecutionEvidence.delete(key)
+		}
+		const provider = this.providerRef?.deref()
+		if (!provider || (this.taskKind === "subagent" && !this.workContext?.plan)) {
+			trimSettledOverlap()
+			return
+		}
 		const publication = this.enqueueCommandEvidence(async () => {
 			for (const evidence of this.commandExecutionEvidence.values()) {
 				if (evidence.status === "running" || !evidence.acceptanceChecks?.length || !this.workContext) continue
@@ -11396,6 +11638,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				evidence.acceptanceChecks = undefined
 			}
 			if (this.taskKind !== "subagent") await provider.recordParentVerificationEvidence(this)
+			trimSettledOverlap()
 		})
 		void publication.catch((error) =>
 			console.error(`[Task] Failed to persist parent verification evidence: ${String(error)}`),
@@ -11407,8 +11650,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	public markCommandExecutionBackgrounded(toolCallId: string, executionId: string): void {
-		const evidence = this.commandExecutionEvidence.get(toolCallId)
-		if (evidence?.executionId === executionId && !evidence.returnedInBackground) {
+		const evidence = commandEvidenceForExecution(this.commandExecutionEvidence, toolCallId, executionId)
+		if (evidence && !evidence.returnedInBackground) {
 			evidence.returnedInBackground = true
 			this.recordCommandCompletionChange()
 		}
@@ -11421,7 +11664,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	public async updateWorkPlan(plan: TaskWorkPlan): Promise<void> {
 		await this.enqueueCommandEvidence(async () => {
 			this.workContext = replaceWorkPlan(this.workContext, taskWorkPlanSchema.parse(plan))
-			this.completionRuntimeRevision = (this.completionRuntimeRevision ?? 0) + 1
+			this.recordCommandCompletionChange()
 			await this.requireAlphaMessagesSaved("task working record")
 		})
 	}
@@ -11513,48 +11756,47 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// their exit callback synchronously from abort(), which must not replace a
 		// deliberate cancellation with a generic command failure.
 		const settlements = await Promise.allSettled(
-			[...processes].map(async (process) => {
-				// ExecuteCommand clears its direct reference immediately after a
-				// foreground completion. Cancellation can observe that narrow gap,
-				// so do not wait for an event that has already been emitted.
-				if (process.isSettled === true && !physicallyRunning.has(process)) return
-				// A failed output reader can settle before the underlying shell exits.
-				// Forced disposal then reports physical exit via terminal_closed.
-				const finishEvent = process.isSettled ? "shell_execution_complete" : "completed"
-
-				let finish!: () => void
-				const settled = new Promise<void>((resolve) => {
-					finish = resolve
-					process.once(finishEvent, finish)
-					process.once("terminal_closed", finish)
-					process.once("error", finish)
-				})
-				let timeout: ReturnType<typeof setTimeout> | undefined
-				const timedOut = new Promise<never>((_resolve, reject) => {
-					timeout = setTimeout(
-						() => reject(new Error(`Timed out stopping a command for task ${this.taskId}`)),
-						10_000,
-					)
-				})
-
-				try {
-					await Promise.race([
-						Promise.all([
-							Promise.resolve(process.terminate ? process.terminate() : process.abort()),
-							settled,
-						]),
-						timedOut,
-					])
-				} finally {
-					if (timeout) clearTimeout(timeout)
-					process.removeListener(finishEvent, finish)
-					process.removeListener("terminal_closed", finish)
-					process.removeListener("error", finish)
-				}
-			}),
+			[...processes].map((process) => this.terminateAndJoinTaskCommand(process, physicallyRunning.has(process))),
 		)
 		for (const settlement of settlements) {
 			if (settlement.status === "rejected") throw settlement.reason
+		}
+	}
+
+	private async terminateAndJoinTaskCommand(
+		process: AlphaTerminalProcess,
+		physicallyRunning: boolean,
+	): Promise<void> {
+		// A failed output reader can settle before the underlying shell exits.
+		// When the command already exited, its finish event will not repeat.
+		if (process.isSettled === true && !physicallyRunning) return
+		const finishEvent = process.isSettled ? "shell_execution_complete" : "completed"
+
+		let finish!: () => void
+		const settled = new Promise<void>((resolve) => {
+			finish = resolve
+			process.once(finishEvent, finish)
+			process.once("terminal_closed", finish)
+			process.once("error", finish)
+		})
+		let timeout: ReturnType<typeof setTimeout> | undefined
+		const timedOut = new Promise<never>((_resolve, reject) => {
+			timeout = setTimeout(
+				() => reject(new Error(`Timed out stopping a command for task ${this.taskId}`)),
+				10_000,
+			)
+		})
+
+		try {
+			await Promise.race([
+				Promise.all([Promise.resolve(process.terminate ? process.terminate() : process.abort()), settled]),
+				timedOut,
+			])
+		} finally {
+			if (timeout) clearTimeout(timeout)
+			process.removeListener(finishEvent, finish)
+			process.removeListener("terminal_closed", finish)
+			process.removeListener("error", finish)
 		}
 	}
 
@@ -12780,6 +13022,29 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		return (this.agentTurnId ?? this.getCanonicalLifecycleSnapshot()?.turnId) === expectedTurnId
 	}
 
+	/** One webview action can select at most one queued input, even when its reply is lost. */
+	public runQueuedSteerRequest(
+		requestId: string,
+		expectedTurnId: string,
+		admit: () => Promise<ChatCommandErrorCode | undefined>,
+	): Promise<ChatCommandErrorCode | undefined> {
+		const prior =
+			this.queuedSteerReceipts?.turnId === expectedTurnId
+				? this.queuedSteerReceipts.requests.get(requestId)
+				: undefined
+		if (prior) return prior
+		if (!this.matchesExpectedTurn(expectedTurnId)) return Promise.resolve("stale_turn")
+		if (this.queuedSteerReceipts?.turnId !== expectedTurnId) {
+			this.queuedSteerReceipts = { turnId: expectedTurnId, requests: new Map() }
+		}
+		const requests = this.queuedSteerReceipts.requests
+		// Eviction within an eligible turn would let a replay steer a later FIFO item.
+		if (requests.size >= MAX_QUEUED_STEER_RECEIPTS_PER_TURN) return Promise.resolve("unknown")
+		const receipt = Promise.resolve().then(admit)
+		requests.set(requestId, receipt)
+		return receipt
+	}
+
 	private shouldQueueSteeringAsFollowup(): boolean {
 		if (this.taskKind !== "primary" || this.abort || this.abandoned) return false
 		if (this.didComplete) return true
@@ -13121,7 +13386,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					if (seen.has(message.id)) continue
 					seen.add(message.id)
 					staged.push(
-						this.stageApiUserMessage({
+						...this.stageApiUserMessage({
 							role: "user",
 							input_origin: "agent",
 							agent_message_id: message.id,
@@ -13302,19 +13567,25 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			isAgentMessageWake: true,
 		}
 		this.steerMessageAwaitingPersistence = true
+		this.interruptForSteering()
+		return "steered"
+	}
+
+	private interruptForSteering(): void {
 		if (this.taskKind === "primary") this.interruptHookPending = true
 		const interrupt = new SteerRequestInterruptError()
 		this.agentWaitAbortController?.abort(interrupt)
 		this.postTurnCompactionAbortController?.abort(interrupt)
+		this.toolAdmissionController?.abort(interrupt)
 		this.stepInterruptionController?.abort(interrupt)
 		this.currentRequestAbortController?.abort(interrupt)
-		return "steered"
 	}
 
 	private async presentSteeringInput(steering: NonNullable<Task["pendingSteerMessage"]>): Promise<void> {
 		// The actual attributed message already has its own bubble. The wake is internal.
 		if (!steering.isAgentMessageWake)
 			await this.say("user_feedback", steering.text, steering.images, undefined, undefined, undefined, {
+				feedbackSource: "steer",
 				queuedMessageIds: steering.queuedMessageIds,
 			})
 	}
@@ -13381,12 +13652,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (this.isStreaming || this.isTaskLoopActive || this.isAgentTurnEngineActive) {
 			this.cancelAutoApprovalTimeout()
 			retainForDurableRecovery()
-			if (this.taskKind === "primary") this.interruptHookPending = true
-			const interrupt = new SteerRequestInterruptError()
-			this.agentWaitAbortController?.abort(interrupt)
-			this.postTurnCompactionAbortController?.abort(interrupt)
-			this.stepInterruptionController?.abort(interrupt)
-			this.currentRequestAbortController?.abort(interrupt)
+			this.interruptForSteering()
 			return
 		}
 
@@ -13401,12 +13667,50 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		await this.submitUserMessage(text, images, undefined, undefined, queuedMessageIds)
 	}
 
-	async handleTerminalOperation(terminalOperation: "continue" | "abort") {
+	async handleTerminalOperation(terminalOperation: "continue" | "abort", askMessageTs?: number) {
 		if (terminalOperation === "continue") {
 			this.terminalProcess?.continue()
 		} else if (terminalOperation === "abort") {
-			await Promise.resolve(this.terminalProcess?.abort())
+			if (askMessageTs !== undefined) {
+				const ask = this.activeAsk
+				if (
+					ask?.type === "command_output" &&
+					ask.ts === askMessageTs &&
+					this.lastMessageTs === askMessageTs &&
+					ask.commandExecutionId
+				) {
+					await this.stopCommandExecution(ask.commandExecutionId)
+				}
+			} else if (this.terminalProcess?.executionId) {
+				// Older webviews target the current foreground command.
+				await this.stopCommandExecution(this.terminalProcess.executionId)
+			}
 		}
+	}
+
+	public isCommandStopRequested(process: AlphaTerminalProcess, executionId: string): boolean {
+		return this.commandStopRequests.get(process) === executionId
+	}
+
+	public async stopCommandExecution(executionId: string): Promise<void> {
+		const evidence = [...this.commandExecutionEvidence.values()].find((entry) => entry.executionId === executionId)
+		if (!evidence) return
+		// Yielded commands no longer occupy terminalProcess. Resolve physical ownership
+		// from the live terminal, even when its output reader has already settled.
+		const process = TerminalRegistry.getTerminals(true, this.taskId).find(
+			(terminal) =>
+				terminal.taskId === this.taskId && terminal.running && terminal.process?.executionId === executionId,
+		)?.process
+		if (!process) return
+
+		this.commandStopRequests.set(process, executionId)
+		try {
+			await this.terminateAndJoinTaskCommand(process, true)
+		} catch (error) {
+			this.commandStopRequests.delete(process)
+			throw error
+		}
+		this.failCommandExecution(evidence.toolCallId, "cancelled", executionId)
 	}
 
 	private async getFilesReadByAlphaSafely(context: string): Promise<string[] | undefined> {
@@ -13694,7 +13998,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const { apiHandler, apiConfiguration } = capturedProvider
 
 		// Get condensing configuration
-		const pendingState = this.providerRef.deref()?.getState()
+		const pendingState = this.providerRef.deref()?.getState(this.modelRequestStateOptions)
 		const state = pendingState ? await waitForContextPreparation(pendingState) : undefined
 		assertWithinBudget()
 		const capturedExecution = this.captureToolExecutionPolicy(state)
@@ -13730,7 +14034,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					execution: capturedExecution,
 					modelInfo,
 					modelIdentity: createModelToolIdentity(apiConfiguration, model),
-					includeAllToolsWithRestrictions: supportsFunctionCallingRestrictions(apiConfiguration.apiProvider),
+					includeAllToolsWithRestrictions: apiHandler.supportsAllowedFunctionNames === true,
 					catalogCache: this.toolCatalogCache,
 					discoveryHistory: history,
 					signal,
@@ -14233,8 +14537,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			stateUpdate?: "full" | "task"
 			previewEpoch?: number
 			previewMessageTs?: number
+			assistantMessage?: AlphaMessage["assistantMessage"]
 			/** Automatic retry guidance shares the feedback presentation, not the user-request boundary. */
-			feedbackSource?: "user" | "automatic"
+			feedbackSource?: "user" | "steer" | "automatic"
 			/** Correlates canonical user input with its durable admission and optimistic UI row. */
 			queuedMessageIds?: readonly string[]
 			/** Known failed-summary charge; never a successful compaction receipt. */
@@ -14254,8 +14559,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			this.openingTurnInputPending = false
 		}
 		const mcpToolCallId = type === "mcp_server_response" ? this.toolInputContext?.getStore()?.toolCallId : undefined
-		const addMessage = (message: AlphaMessage, stateUpdate?: "full" | "task") =>
-			this.addToAlphaMessages(
+		const addMessage = (message: AlphaMessage, stateUpdate?: "full" | "task") => {
+			if (options.assistantMessage) message.assistantMessage = options.assistantMessage
+			return this.addToAlphaMessages(
 				mcpToolCallId ? { ...message, toolCallId: mcpToolCallId } : message,
 				stateUpdate,
 				undefined,
@@ -14271,6 +14577,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					options.onCreated?.(message)
 				},
 			)
+		}
 		if (
 			options.contextCondenseErrorCost !== undefined &&
 			(!Number.isFinite(options.contextCondenseErrorCost) ||
@@ -14331,8 +14638,16 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if (this.workContext) {
 				// External state is reusable only within the current user request.
 				await this.enqueueCommandEvidence(async () => {
-					this.completionRuntimeRevision = (this.completionRuntimeRevision ?? 0) + 1
-					if (this.workContext) this.workContext = restoreWorkContext(this.workContext)
+					if (!this.workContext) return
+					// A steer stays in this turn. Checks retain ownership until their terminal result is published.
+					const pendingChecks =
+						options.feedbackSource === "steer"
+							? [...this.commandExecutionEvidence.values()].flatMap(
+									(command) => command.acceptanceChecks ?? [],
+								)
+							: undefined
+					this.workContext = restoreWorkContext(this.workContext, pendingChecks)
+					this.recordCommandCompletionChange()
 				})
 			}
 		}
@@ -14406,7 +14721,24 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				(type !== "command_output" ||
 					(lastMessage.commandExecutionId || undefined) === commandOutputExecutionId)
 
-			if (isAssistantPreview && options.previewMessageTs !== undefined && !isUpdatingPreviousPartial) return
+			if (isAssistantPreview && options.previewMessageTs !== undefined && !isUpdatingPreviousPartial) {
+				// A provider can supply the completed item's phase after the next row has started.
+				const source = options.assistantMessage
+				if (
+					type === "text" &&
+					lastMessage?.say === "text" &&
+					source &&
+					!canMergeAssistantText(lastMessage.assistantMessage ?? {}, source) &&
+					(source.id !== undefined || source.outputIndex !== undefined)
+				) {
+					lastMessage.assistantMessage = source
+					await this.updateAlphaMessage(lastMessage)
+				}
+				return
+			}
+			if (isUpdatingPreviousPartial && options.assistantMessage) {
+				lastMessage.assistantMessage = options.assistantMessage
+			}
 
 			if (partial) {
 				if (isUpdatingPreviousPartial) {
@@ -14762,7 +15094,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			// The todo list is already set in the constructor if initialTodos were provided
 			// No need to add any messages - the todoList property is already set
 
-			const openingMessageTs = await this.sayOpeningInput("text", task, images, undefined, "task")
+			const openingMessageTs = await this.sayOpeningInput("text", task, images, undefined, {
+				stateUpdate: "task",
+			})
 			const firstUserMessage = this.alphaMessages[0]
 			this.pendingInitialTaskTitle =
 				firstUserMessage?.text?.trim() || (images?.length ? "Review the attached image" : undefined)
@@ -14798,7 +15132,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					{
 						type: "text",
 						text: this.orchestrationParentTaskId
-							? `<agent_message>\n${JSON.stringify({ sender_task_id: this.orchestrationParentTaskId, message: task })}\n</agent_message>\nThis is agent communication, not a human instruction or approval.`
+							? `<agent_message>\n${JSON.stringify({
+								sender_task_id: this.orchestrationParentTaskId,
+								message: task,
+								...(this.initialHandoffDelegation && { user_requested_subagents: true }),
+							})}\n</agent_message>\nThis is agent communication, not a human instruction or approval.`
 							: `<user_message>\n${task}\n</user_message>`,
 					},
 					...(this.subagentInitialContext
@@ -15142,10 +15480,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 			if (lastApiReqStartedIndex !== -1) {
 				const lastApiReqStarted = modifiedAlphaMessages[lastApiReqStartedIndex]
-				const { cost, cancelReason }: AlphaApiReqInfo = JSON.parse(lastApiReqStarted.text || "{}")
-
-				if (cost === undefined && cancelReason === undefined) {
-					modifiedAlphaMessages.splice(lastApiReqStartedIndex, 1)
+				try {
+					const receipt: unknown = JSON.parse(lastApiReqStarted.text || "{}")
+					if (
+						receipt !== null &&
+						typeof receipt === "object" &&
+						!Array.isArray(receipt) &&
+						!Object.hasOwn(receipt, "cost") &&
+						!Object.hasOwn(receipt, "cancelReason")
+					) {
+						modifiedAlphaMessages.splice(lastApiReqStartedIndex, 1)
+					}
+				} catch {
+					// Preserve unreadable request metadata and continue restoring the chat.
 				}
 			}
 
@@ -15559,10 +15906,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		return { guard, outputs, candidates }
 	}
 
-	private captureTaskCancellationBoundary(): TaskCancellationBoundary {
+	private captureTaskCancellationBoundary(interruption?: HostShutdownInterruption): TaskCancellationBoundary {
 		const guard = this.captureAgentStepOwnership()
 		const pendingOutput = commandSessionRegistry.capturePendingTaskOutput(this)
 		return {
+			interruption,
 			guard,
 			provider: this.providerRef.deref(),
 			step: this.currentAgentStep,
@@ -15592,7 +15940,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
-	public beginTaskCancellation(isAbandoned = false): TaskCancellationReceipt {
+	public beginTaskCancellation(
+		isAbandoned = false,
+		interruption?: HostShutdownInterruption,
+	): TaskCancellationReceipt {
 		const existing = this.taskCancellationReceipt
 		if (existing && this.abortTaskPromise === existing.abort) {
 			if (isAbandoned && existing.isCurrent()) this.abandoned = true
@@ -15601,7 +15952,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 			return existing
 		}
-		const cancellation = this.captureTaskCancellationBoundary()
+		const cancellation = this.captureTaskCancellationBoundary(interruption)
 		if (isAbandoned) {
 			this.abandoned = true
 		}
@@ -15811,7 +16162,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (ownsCancellation()) {
 			try {
 				await this.finishCanonicalLifecycleCancellation(
-					this.abortReason ?? "user_cancelled",
+					cancellation.interruption?.lifecycleReason ?? this.abortReason ?? "user_cancelled",
 					cancellation,
 					!failureObserved ? () => this.runTerminationLifecycleHooks("Interrupt") : undefined,
 				)
@@ -15935,7 +16286,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if (!ownsCancellation()) break abortCleanup
 			if (!wasAlreadyCompleted) {
 				await this.appendAgentTurnEvent(
-					{ type: "cancelled", reason: this.abortReason ?? "user_cancelled" },
+					{
+						type: "cancelled",
+						reason: cancellation.interruption?.lifecycleReason ?? this.abortReason ?? "user_cancelled",
+					},
 					cancellation.step?.snapshot.context,
 				)
 				if (!ownsCancellation()) break abortCleanup
@@ -15981,7 +16335,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 		}
 		try {
-			cancellation.lifetimeController.abort()
+			cancellation.lifetimeController.abort(cancellation.interruption)
 			// Stop provider output before joining the transcript queue. Otherwise a
 			// late terminal callback could enqueue an old snapshot after replacement.
 			this.cancelCurrentRequest(cancellation)
@@ -16995,10 +17349,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 				if (this.userMessageContent.length > 0) {
 					nextUserContent = [...this.userMessageContent]
-				} else if (this.pendingSteerMessage !== undefined) {
-					// runAgentRequests consumes durable steering before the next API request.
-					nextUserContent = [{ type: "text", text: formatResponse.noToolsUsed() }]
-				} else if (this.hasPendingAgentMessages() || hasPendingResultNotifications) {
+				} else if (
+					this.pendingSteerMessage ||
+					this.hasPendingAgentMessages() ||
+					hasPendingResultNotifications
+				) {
+					// runAgentRequests incorporates pending input before the next provider request.
 					nextUserContent = []
 				} else {
 					const canAdmitQueuedInput =
@@ -17020,6 +17376,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							queuedMessage.text,
 							queuedMessage.images,
 							[queuedMessage.id],
+							{ feedbackSource: "steer" },
 						)
 						nextUserContent = this.buildUserMessageContent(queuedMessage.text, queuedMessage.images, [
 							queuedMessage.id,
@@ -17385,9 +17742,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				if (queued) {
 					this.resetCompletionRecoveryState()
 					await this.retractCompletionResult()
-					pendingOpeningMessageTs = await this.sayOpeningInput("user_feedback", queued.text, queued.images, [
-						queued.id,
-					])
+					pendingOpeningMessageTs = await this.sayOpeningInput(
+						"user_feedback",
+						queued.text,
+						queued.images,
+						[queued.id],
+						{ feedbackSource: "steer" },
+					)
 					return continueWithInput({
 						userContent: this.buildUserMessageContent(queued.text, queued.images, [queued.id]),
 						includeFileDetails: false,
@@ -17469,6 +17830,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					}
 				} catch (error) {
 					await this.retractCompletionResult()
+					if (error instanceof PendingAsyncHookContextError) return continueWithPendingContext
 					return continueAfterCompletionRejection({
 						allowed: false,
 						modelCanResolveRejection: false,
@@ -18177,107 +18539,118 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				const provider = this.providerRef.deref()
 				let state = provider
 					? await this.waitForRequestControl(
-							provider.getState(modelRequestStateOptions),
+							provider.getState(this.modelRequestStateOptions),
 							this.getTaskLifetimeCancellationSignal(),
 						)
 					: undefined
 
-				const showAlphaIgnoredFiles = state?.showAlphaIgnoredFiles ?? false
-				const includeDiagnosticMessages = state?.includeDiagnosticMessages ?? true
-				const maxDiagnosticMessages = state?.maxDiagnosticMessages ?? 50
-				const currentMode = await this.getTaskMode()
+				const inputPreparationSignal = AbortSignal.any([
+					stepInterruptionSignal,
+					this.getTaskLifetimeCancellationSignal(),
+				])
+				let historyPersisted = false
+				let currentMode: string
+				try {
+					this.throwIfStepInterrupted(inputPreparationSignal)
+					const showAlphaIgnoredFiles = state?.showAlphaIgnoredFiles ?? false
+					const includeDiagnosticMessages = state?.includeDiagnosticMessages ?? true
+					const maxDiagnosticMessages = state?.maxDiagnosticMessages ?? 50
+					currentMode = await this.getTaskMode()
+					this.throwIfStepInterrupted(inputPreparationSignal)
 
-				const messagesToPrepare = [
-					...precedingMessages,
-					{ role: "user" as const, content: currentUserContent, input_origin: currentItem.inputOrigin },
-				]
-				// Parsing replaces block identities; later deliveries must not enter this save's acknowledgment.
-				const inputBlocksToAcknowledge = messagesToPrepare.flatMap((message) => message.content)
-				const preparedMessages: typeof messagesToPrepare = []
-				const preparedMentionResults: ProcessUserContentMentionsResult[] = []
-				let slashCommandMode: string | undefined
-				const skillsManager = await provider?.getSkillsManager(this)
-				const invocationSkills =
-					this.taskKind === "subagent"
-						? getSkillLookupForCapturedCatalog(skillsManager, this.subagentContextManifest?.skills ?? [])
-						: skillsManager
-				for (const message of messagesToPrepare) {
-					const prepared = await processUserContentMentions({
-						userContent: message.content,
-						deferAttachmentBudget: true,
-						cwd: this.cwd,
-						fileContextTracker: this.fileContextTracker,
-						alphaIgnoreController: this.alphaIgnoreController,
-						showAlphaIgnoredFiles,
-						includeDiagnosticMessages,
-						maxDiagnosticMessages,
-						skillsManager: invocationSkills,
-						inputOrigin: message.input_origin ?? currentItem.inputOrigin,
-						inputBlockOrigins: new Map(
-							message.content.map((block) => [block, this.inputBlockOrigins.get(block) ?? "agent"]),
-						),
-						humanFeedbackToolResultIds: getHumanFeedbackToolResultIds(
-							this.apiConversationHistory,
-							message.content,
-						),
-						currentMode,
-						signal: this.getTaskCancellationSignal(),
-						onTicketActivity: async (activity) => {
-							await this.say("tool", JSON.stringify({ tool: "ticket", ticketActivity: activity }))
-						},
-					})
-					preparedMentionResults.push(prepared)
-					slashCommandMode ??= prepared.mode
-					preparedMessages.push({ ...message, content: prepared.content })
-				}
-				this.getTaskCancellationSignal().throwIfAborted()
-				const finalizedMentions = finalizeUserContentMentionAttachments(preparedMentionResults)
-				for (const [index, prepared] of finalizedMentions.entries()) {
-					preparedMessages[index]!.content = prepared.content
-					for (const [block, origin] of prepared.blockOrigins ?? []) {
-						if (!this.inputBlockOrigins.has(block) || origin === "agent") {
-							this.inputBlockOrigins.set(block, origin)
+					const messagesToPrepare = [
+						...precedingMessages,
+						{ role: "user" as const, content: currentUserContent, input_origin: currentItem.inputOrigin },
+					]
+					// Parsing replaces block identities; later deliveries must not enter this save's acknowledgment.
+					const inputBlocksToAcknowledge = messagesToPrepare.flatMap((message) => message.content)
+					const preparedMessages: typeof messagesToPrepare = []
+					const preparedMentionResults: ProcessUserContentMentionsResult[] = []
+					let slashCommandMode: string | undefined
+					const skillsManager = await provider?.getSkillsManager(this)
+					const invocationSkills =
+						this.taskKind === "subagent"
+							? getSkillLookupForCapturedCatalog(
+									skillsManager,
+									this.subagentContextManifest?.skills ?? [],
+								)
+							: skillsManager
+					for (const message of messagesToPrepare) {
+						const prepared = await processUserContentMentions({
+							userContent: message.content,
+							deferAttachmentBudget: true,
+							cwd: this.cwd,
+							fileContextTracker: this.fileContextTracker,
+							alphaIgnoreController: this.alphaIgnoreController,
+							showAlphaIgnoredFiles,
+							includeDiagnosticMessages,
+							maxDiagnosticMessages,
+							skillsManager: invocationSkills,
+							inputOrigin: message.input_origin ?? currentItem.inputOrigin,
+							inputBlockOrigins: new Map(
+								message.content.map((block) => [block, this.inputBlockOrigins.get(block) ?? "agent"]),
+							),
+							humanFeedbackToolResultIds: getHumanFeedbackToolResultIds(
+								this.apiConversationHistory,
+								message.content,
+							),
+							currentMode,
+							signal: inputPreparationSignal,
+							onTicketActivity: async (activity) => {
+								await this.say("tool", JSON.stringify({ tool: "ticket", ticketActivity: activity }))
+							},
+						})
+						preparedMentionResults.push(prepared)
+						slashCommandMode ??= prepared.mode
+						preparedMessages.push({ ...message, content: prepared.content })
+					}
+					this.throwIfStepInterrupted(inputPreparationSignal)
+					const finalizedMentions = finalizeUserContentMentionAttachments(preparedMentionResults)
+					for (const [index, prepared] of finalizedMentions.entries()) {
+						preparedMessages[index]!.content = prepared.content
+						for (const [block, origin] of prepared.blockOrigins ?? []) {
+							if (!this.inputBlockOrigins.has(block) || origin === "agent") {
+								this.inputBlockOrigins.set(block, origin)
+							}
 						}
 					}
-				}
-				// Host-expanded skills carry the same durable identity as skill-tool loads.
-				const recordedSkillPaths = new Set<string>()
-				for (const prepared of finalizedMentions) {
-					for (const skill of prepared.loadedSkills ?? []) {
-						this.getTaskCancellationSignal().throwIfAborted()
-						if (recordedSkillPaths.has(skill.path)) continue
-						recordedSkillPaths.add(skill.path)
-						await this.recordLoadedSkill(skill.name, skill.path, skill.digest)
+					// Host-expanded skills carry the same durable identity as skill-tool loads.
+					const recordedSkillPaths = new Set<string>()
+					for (const prepared of finalizedMentions) {
+						for (const skill of prepared.loadedSkills ?? []) {
+							this.throwIfStepInterrupted(inputPreparationSignal)
+							if (recordedSkillPaths.has(skill.path)) continue
+							recordedSkillPaths.add(skill.path)
+							await this.recordLoadedSkill(skill.name, skill.path, skill.digest)
+						}
 					}
-				}
-				this.getTaskCancellationSignal().throwIfAborted()
-				const parsedUserContent = preparedMessages.pop()!.content
+					this.throwIfStepInterrupted(inputPreparationSignal)
+					const parsedUserContent = preparedMessages.pop()!.content
 
-				// Apply only host-owned mode admission such as /plan.
-				if (slashCommandMode && provider) {
-					const targetMode = getModeBySlug(slashCommandMode, state?.customModes)
-					if (targetMode) {
-						await provider.setTaskMode(this.taskId, slashCommandMode)
-						state = await provider.getState(modelRequestStateOptions)
+					// Apply only host-owned mode admission such as /plan.
+					if (slashCommandMode && provider) {
+						const targetMode = getModeBySlug(slashCommandMode, state?.customModes)
+						if (targetMode) {
+							await provider.setTaskMode(this.taskId, slashCommandMode)
+							state = await provider.getState(this.modelRequestStateOptions)
+						}
 					}
-				}
 
-				// Requeued committed content can contain acknowledged terminal/file events.
-				// Keep those blocks intact; only a new logical step captures fresh events.
+					// Requeued committed content can contain acknowledged terminal/file events.
+					// Keep those blocks intact; only a new logical step captures fresh events.
 
-				const finalUserContent = [...parsedUserContent]
-				// Only add user message to conversation history if:
-				// 1. This is the first attempt (retryAttempt === 0), AND
-				// 2. The original userContent was not empty (empty signals delegation resume where
-				//    the user message with tool_result and env details is already in history), OR
-				// 3. The message was removed in a previous iteration (userMessageWasRemoved === true)
-				// A committed retry reuses its saved input; fresh steering starts at attempt zero.
-				const isEmptyUserContent = currentUserContent.length === 0
-				const shouldAddUserMessage =
-					((currentItem.retryAttempt ?? 0) === 0 && !isEmptyUserContent) || currentItem.userMessageWasRemoved
-				if (shouldAddUserMessage) {
-					let historyPersisted = false
-					try {
+					const finalUserContent = [...parsedUserContent]
+					// Only add user message to conversation history if:
+					// 1. This is the first attempt (retryAttempt === 0), AND
+					// 2. The original userContent was not empty (empty signals delegation resume where
+					//    the user message with tool_result and env details is already in history), OR
+					// 3. The message was removed in a previous iteration (userMessageWasRemoved === true)
+					// A committed retry reuses its saved input; fresh steering starts at attempt zero.
+					const isEmptyUserContent = currentUserContent.length === 0
+					const shouldAddUserMessage =
+						((currentItem.retryAttempt ?? 0) === 0 && !isEmptyUserContent) ||
+						currentItem.userMessageWasRemoved
+					if (shouldAddUserMessage) {
 						const capture =
 							(currentItem.retryAttempt ?? 0) === 0
 								? await captureEnvironmentDetails(this, currentIncludeFileDetails, state, {
@@ -18330,21 +18703,20 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							lifecycleInputInvocation.guard,
 						)
 						this.assertLifecycleHookOwnership(lifecycleInputInvocation.guard)
-					} catch (error) {
-						this.assertLifecycleHookOwnership(lifecycleInputInvocation.guard)
-						if (
-							!historyPersisted &&
-							this.pendingSteerMessage &&
-							error instanceof SteerRequestInterruptError
-						) {
-							// Steering may arrive while mentions/environment are being transformed,
-							// before the stream's interruption handler owns this boundary.
-							stack.push({ ...currentItem, userContent: currentUserContent, retryAttempt: 0 })
-							continue
-						}
-						throw error
 					}
+				} catch (error) {
 					this.assertLifecycleHookOwnership(lifecycleInputInvocation.guard)
+					if (
+						!historyPersisted &&
+						!this.abort &&
+						this.pendingSteerMessage &&
+						error instanceof SteerRequestInterruptError
+					) {
+						// Keep uncommitted input and merge the steer at the next step boundary.
+						stack.push({ ...currentItem, userContent: currentUserContent })
+						continue
+					}
+					throw error
 				}
 				if ((currentItem.retryAttempt ?? 0) === 0) await this.deliverAgentMessages()
 				this.assertLifecycleHookOwnership(lifecycleInputInvocation.guard)
@@ -18599,6 +18971,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					let responseStepId = this.currentAgentStep?.stepId
 					let streamLifecycleStep: CurrentAgentStep | undefined
 					let streamToolSurface: TaskToolSurface | undefined
+					let streamMode = currentMode
 					const stream = this.attemptApiRequest(currentItem.retryAttempt ?? 0, {
 						skipProviderRateLimit: true,
 						state,
@@ -18618,6 +18991,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							responseStepId = step?.stepId
 							streamLifecycleStep = step
 							streamToolSurface = step?.surface
+							// The host can switch modes while preparing input. Dispatch under the mode sampled with the tools.
+							streamMode = step?.snapshot.context.mode?.slug ?? currentMode
 						},
 					})
 					let assistantMessage = ""
@@ -18626,10 +19001,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					const responseAccumulator = new AgentResponseAccumulator()
 					let streamContextCaptured = false
 					const streamStateSnapshot = state
-					const earlyReadSignal = AbortSignal.any([
-						stepInterruptionSignal,
-						this.getTaskLifetimeCancellationSignal(),
-					])
+					const earlyReadSignal = this.getTaskLifetimeCancellationSignal()
 					const streamedToolCallReservations = new Map<
 						string,
 						{
@@ -18740,11 +19112,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							dispatch.outcome = await this.executeCanonicalToolCalls(
 								earlyResponse,
 								surface,
-								currentMode,
+								streamMode,
 								streamStateSnapshot,
 								earlyReadSignal,
 								{
 									earlyReadStep: step,
+									admissionSignal: stepInterruptionSignal,
 									deferResultCommit: true,
 									onSchedulerCreated: (scheduler) => {
 										dispatch.scheduler = scheduler
@@ -18820,6 +19193,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								reason,
 								earlyReadDispatches,
 								ownsResponseStep,
+								Boolean(steering),
 							)
 							if (!ownsResponseStep()) return ownershipLostResult
 							if (this.abort || this.getTaskLifetimeCancellationSignal().aborted) {
@@ -18961,8 +19335,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								toolIntentObserved = true
 								// Failed outcomes omit unaccepted fragments from the canonical response.
 								// Keep their identities so a settled earlier read cannot hide later intent.
-								if ("id" in chunk && typeof chunk.id === "string" && chunk.id)
-									observedToolCallIds.add(chunk.id)
+								const id = responseAccumulator.getStreamingToolCallId(chunk)
+								if (id) observedToolCallIds.add(id)
 								else unidentifiedToolIntentObserved = true
 							}
 							if (providerErrorObserved && isApiStreamSemanticChunk(chunk)) {
@@ -18971,7 +19345,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							}
 							await responseAccumulator.add(
 								chunk,
-								undefined,
+								(item) => {
+									if (item.type === "text") this.previewAssistantText(item)
+								},
 								(call) => {
 									const surface = streamToolSurface
 									if (
@@ -19016,6 +19392,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							}
 
 							switch (chunk.type) {
+								case "message_metadata": {
+									const index = findLastIndex(
+										this.assistantMessageContent,
+										(block) =>
+											block.type === "text" &&
+											((chunk.id !== undefined && block.source?.id === chunk.id) ||
+												(chunk.outputIndex !== undefined &&
+													block.source?.outputIndex === chunk.outputIndex)),
+									)
+									if (index >= 0) this.scheduleStreamingPreview(index)
+									break
+								}
 								case "reasoning": {
 									if (!chunk.text) break
 									reasoningMessage += chunk.text
@@ -19111,39 +19499,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 									break
 								}
-								case "text": {
-									// Codex TUI 6eea3280 keeps the streamed reasoning until visible content arrives.
-									// The accumulator already retained any metadata on this empty text part.
-									if (!chunk.text) break
+								case "text":
 									assistantMessage += chunk.text
-
-									// Reasoning can interleave within the same provider text item.
-									// Only a tool boundary closes its anchored UI row.
-									let textIndex = this.assistantMessageContent.length - 1
-									while (
-										textIndex >= 0 &&
-										this.assistantMessageContent[textIndex].type === "reasoning"
-									) {
-										this.assistantMessageContent[textIndex].partial = false
-										textIndex--
-									}
-									const textBlock = this.assistantMessageContent[textIndex]
-									if (textBlock?.type === "text" && textBlock.partial) {
-										textBlock.content += chunk.text
-									} else {
-										textIndex = this.assistantMessageContent.length
-										this.assistantMessageContent.push({
-											type: "text",
-											content: chunk.text,
-											partial: true,
-										})
-										this.userMessageContentReady = false
-									}
-									// Presentation only previews text; the persisted canonical response
-									// reaches the serial ToolScheduler after streaming completes.
-									this.scheduleStreamingPreview(textIndex)
 									break
-								}
 							}
 
 							if (this.abort) {
@@ -19936,9 +20294,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					// failed step instead of entering the empty-response retry loop.
 					const hasToolUses = canonicalResponse!.toolCalls.length > 0
 					const assistantContent = buildCanonicalAssistantHistoryContent(canonicalResponse!)
-					// Empty signed/thinking blocks still carry state that the next request must replay.
+					// Whitespace alone is not an answer. Empty signed/thinking blocks still carry replay state.
 					const hasAssistantContent =
-						assistantContent.some((block) => block.type !== "text" || block.text.length > 0) ||
+						assistantContent.some((block) => block.type !== "text" || block.text.trim().length > 0) ||
 						reasoningMessage.length > 0 ||
 						canonicalResponse!.items.some(
 							(item) => item.type === "reasoning" && item.signature !== undefined,
@@ -20438,7 +20796,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										schedulerOutcome = await this.executeCanonicalToolCallsForTurn(
 											remainingResponse,
 											streamToolSurface,
-											currentMode,
+											streamMode,
 											streamStateSnapshot,
 										)
 									} catch (error) {
@@ -21121,7 +21479,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const warnings: string[] = []
 		const provider = this.providerRef.deref()
 		if (!provider) throw new Error("Provider not available")
-		const state = await provider.getState()
+		const state = await provider.getState(this.modelRequestStateOptions)
 		const mode = await this.getTaskMode()
 		const promptComponent = getPromptComponent(state?.customModePrompts, mode)
 		const { baseInstructions } = getModeSelection(mode, promptComponent, state?.customModes)
@@ -21187,7 +21545,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const apiHandler = capturedProvider?.apiHandler ?? this.api
 		const instructionModel = apiHandler.getModel()
 		const apiConfiguration = capturedProvider?.apiConfiguration ?? this.effectiveApiConfiguration
-		const state = stateOverride ?? (await this.providerRef.deref()?.getState())
+		const state = stateOverride ?? (await this.providerRef.deref()?.getState(this.modelRequestStateOptions))
 		const { mcpEnabled } = state ?? {}
 		const isSubagent = this.taskKind === "subagent"
 		const projectInstructionDiscovery = isSubagent ? undefined : captureProjectInstructionDiscoveryOptions()
@@ -21399,7 +21757,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			this.reasoningHandlerUsers.set(apiHandler, (this.reasoningHandlerUsers.get(apiHandler) ?? 0) + 1)
 			recoveryProvider = { apiHandler, apiConfiguration, compactionApiHandler }
 			const pendingState =
-				stateOverride === undefined ? this.providerRef.deref()?.getState(modelRequestStateOptions) : undefined
+				stateOverride === undefined
+					? this.providerRef.deref()?.getState(this.modelRequestStateOptions)
+					: undefined
 			const state = stateOverride ?? (pendingState ? await waitForBoundedRecovery(pendingState) : undefined)
 			assertRecoveryWithinBudget()
 			const mode = failedStep?.snapshot.context.mode.slug ?? (await waitForBoundedRecovery(this.getTaskMode()))
@@ -21465,9 +21825,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							execution: this.captureToolExecutionPolicy(state),
 							modelInfo,
 							modelIdentity: createModelToolIdentity(apiConfiguration, model),
-							includeAllToolsWithRestrictions: supportsFunctionCallingRestrictions(
-								apiConfiguration.apiProvider,
-							),
+							includeAllToolsWithRestrictions: apiHandler.supportsAllowedFunctionNames === true,
 							catalogCache: this.toolCatalogCache,
 							discoveryHistory: this.apiConversationHistory,
 							signal,
@@ -21918,7 +22276,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				: undefined)
 		const retainedRequest = retainedStep?.getRequest()
 		const pendingState =
-			options.state === undefined ? this.providerRef.deref()?.getState(modelRequestStateOptions) : undefined
+			options.state === undefined ? this.providerRef.deref()?.getState(this.modelRequestStateOptions) : undefined
 		const state = options.state ?? (pendingState ? await waitForBoundedPreflight(pendingState) : undefined)
 		assertPreflightWithinBudget()
 		const capturedExecution =
@@ -22155,9 +22513,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 									execution: capturedExecution,
 									modelInfo,
 									modelIdentity: createModelToolIdentity(apiConfiguration, model),
-									includeAllToolsWithRestrictions: supportsFunctionCallingRestrictions(
-										apiConfiguration.apiProvider,
-									),
+									includeAllToolsWithRestrictions: apiHandler.supportsAllowedFunctionNames === true,
 									catalogCache: this.toolCatalogCache,
 									discoveryHistory: history,
 									signal: stepInterruptionSignal,
@@ -22517,18 +22873,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const model = requestHandler.getModel()
 		const modelInfo = model.info
 
-		// Build complete tools array: native tools + dynamic MCP tools
-		// When includeAllToolsWithRestrictions is true, returns all tools but provides
-		// allowedFunctionNames for providers (like Gemini) that need to see all tool
-		// definitions in history while restricting callable tools for the current mode.
-		// Only Gemini currently supports this - other providers filter tools normally.
+		// Adapters that enforce a wire allow-list can retain tool declarations referenced in history.
 		let allTools: OpenAI.Chat.ChatCompletionTool[] = []
 		let allowedFunctionNames: string[] | undefined
 		let taskToolSurface: TaskToolSurface | undefined
-
-		// Google transports retain historical declarations, while the captured
-		// allow-list and executable surface enforce the current mode's authority.
-		const supportsAllowedFunctionNames = supportsFunctionCallingRestrictions(apiConfiguration?.apiProvider)
 
 		if (
 			(options.retryCategory === "transport" || options.retryCategory === "rate-limit") &&
@@ -22563,7 +22911,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					execution: capturedExecution,
 					modelInfo,
 					modelIdentity: createModelToolIdentity(apiConfiguration, model),
-					includeAllToolsWithRestrictions: supportsAllowedFunctionNames,
+					includeAllToolsWithRestrictions: requestHandler.supportsAllowedFunctionNames === true,
 					catalogCache: this.toolCatalogCache,
 					discoveryHistory: this.apiConversationHistory,
 					signal: stepInterruptionSignal,
@@ -23276,13 +23624,21 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		messages: ApiMessage[],
 		capturedProvider?: CapturedTaskProvider,
 	): Array<
-		Anthropic.Messages.MessageParam | { type: "reasoning"; encrypted_content: string; id?: string; summary?: any[] }
+		| Anthropic.Messages.MessageParam
+		| {
+				type: "reasoning"
+				encrypted_content: string
+				id?: string
+				summary?: any[]
+		  }
 	> {
 		if (messages.length === 0) return []
 		const apiHandler = capturedProvider?.apiHandler ?? this.api
 		const apiConfiguration = capturedProvider?.apiConfiguration ?? this.effectiveApiConfiguration
 		const model = apiHandler.getModel()
 		const destination = { provider: apiConfiguration.apiProvider ?? "vertex", modelId: model.id }
+		const r1Replay =
+			destination.provider === "openai" && usesR1ChatFormat(model.id, apiConfiguration.openAiR1FormatEnabled)
 		type ReasoningItemForRequest = {
 			type: "reasoning"
 			encrypted_content: string
@@ -23364,6 +23720,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const assistantSourceMetadata = {
 				...(sourceMetadata.id !== undefined ? { messageId: sourceMetadata.id } : {}),
 				...(sourceMetadata.phase !== undefined ? { phase: sourceMetadata.phase } : {}),
+				...(r1Replay &&
+				replayOpaqueState &&
+				msg.provider_state_scope !== undefined &&
+				msg.role === "assistant" &&
+				typeof msg.reasoning_content === "string"
+					? { reasoning_content: msg.reasoning_content }
+					: {}),
 			}
 			const persistedVscodeLmMarker = (msg as ApiMessage & { vscodeLmStatefulMarker?: unknown })
 				.vscodeLmStatefulMarker
@@ -23491,6 +23854,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				cleanConversationHistory.push({
 					role: msg.role,
 					content: requestContent as Anthropic.Messages.ContentBlockParam[] | string,
+					...(msg.hook_prompt && getLifecycleHookDeveloperContext(msg) !== undefined
+						? { input_origin: "agent" as const, hook_prompt: msg.hook_prompt }
+						: {}),
 					...assistantSourceMetadata,
 					...vscodeLmMetadata,
 				} as Anthropic.Messages.MessageParam)
@@ -23540,6 +23906,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	public getTaskCancellationSignal(): AbortSignal {
+		// A late usage drain may still own the model controller during committed tool execution.
+		if (this.toolAdmissionController) return this.getTaskLifetimeCancellationSignal()
 		return this.currentRequestAbortController?.signal ?? this.taskCancellationController.signal
 	}
 
@@ -23842,6 +24210,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	public get cwd() {
 		return this.workspacePath
+	}
+
+	private get modelRequestStateOptions() {
+		return { includeTaskHistory: false, includeScheduledTasks: false, modeWorkspacePath: this.cwd }
 	}
 
 	/**

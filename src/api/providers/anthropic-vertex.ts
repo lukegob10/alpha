@@ -1,7 +1,7 @@
-import { assertNativeVertexSettings } from "./utils/native-vertex-settings"
+import { assertNativeVertexSettings, getNativeVertexGoogleAuthOptions } from "./utils/native-vertex-settings"
 import { Anthropic } from "@anthropic-ai/sdk"
 import { AnthropicVertex } from "@anthropic-ai/vertex-sdk"
-import { GoogleAuth, JWTInput } from "google-auth-library"
+import { GoogleAuth } from "google-auth-library"
 
 import {
 	type ModelInfo,
@@ -13,7 +13,6 @@ import {
 	resolveModelParameterApplicability,
 	validateOptionalOutputTokenLimit,
 } from "@alpha-code/types"
-import { safeJsonParse } from "@alpha-code/core"
 
 import { type ApiHandlerOptions, shouldUseReasoningBudget } from "../../shared/api"
 
@@ -58,25 +57,18 @@ export class AnthropicVertexHandler extends AnthropicMessageHandler {
 			maxRetries: 0,
 		}
 
-		if (this.options.vertexJsonCredentials) {
-			this.directClient = new AnthropicVertex({
-				...clientOptions,
-				googleAuth: new GoogleAuth({
-					scopes: ["https://www.googleapis.com/auth/cloud-platform"],
-					credentials: safeJsonParse<JWTInput>(this.options.vertexJsonCredentials, undefined),
-				}),
-			})
-		} else if (this.options.vertexKeyFile) {
-			this.directClient = new AnthropicVertex({
-				...clientOptions,
-				googleAuth: new GoogleAuth({
-					scopes: ["https://www.googleapis.com/auth/cloud-platform"],
-					keyFile: this.options.vertexKeyFile,
-				}),
-			})
-		} else {
-			this.directClient = new AnthropicVertex(clientOptions)
-		}
+		const googleAuthOptions = getNativeVertexGoogleAuthOptions(this.options)
+		this.directClient = new AnthropicVertex({
+			...clientOptions,
+			...(googleAuthOptions
+				? {
+						googleAuth: new GoogleAuth({
+							scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+							...googleAuthOptions,
+						}),
+					}
+				: {}),
+		})
 
 		return this.directClient
 	}

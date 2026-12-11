@@ -13,6 +13,25 @@ describe("native tool argument objects", () => {
 		vi.restoreAllMocks()
 	})
 
+	it("decodes only empty diagnostic evidence requests in complete and streamed calls", () => {
+		const name = "read_diagnostic_evidence"
+		for (const [args, valid] of [
+			["{}", true],
+			['{"taskId":"other"}', false],
+		] as const) {
+			const call = NativeToolCallParser.parseToolCall({ id: "call", name, arguments: args })
+			NativeToolCallParser.startStreamingToolCall("call", name)
+			const partial = NativeToolCallParser.processStreamingChunk("call", args)
+			const final = NativeToolCallParser.finalizeStreamingToolCall("call")
+			if (valid) {
+				for (const result of [call, partial, final]) expect(result).toMatchObject({ name, nativeArgs: {} })
+			} else {
+				expect(call).toBeNull()
+				expect(final).toBeNull()
+			}
+		}
+	})
+
 	it("validates navigation operations and one-based positions before dispatch", () => {
 		const args = { operation: "references", path: "source.ts", line: 1, column: 2 }
 		const parse = (overrides: Record<string, unknown>) =>

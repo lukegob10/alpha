@@ -185,24 +185,64 @@ describe("background command outcome context", () => {
 		completed.commit()
 	})
 
-	it.each(["physical-check", "replacement-check"])(
-		"preserves background delivery only when an inspection receipt matches execution %s",
-		async (executionId) => {
-			const { task, evidence } = fixture(undefined)
-			evidence.status = "running"
+	it("delivers a matching inspection receipt as the original background command's exit", async () => {
+		const { task, evidence } = fixture(undefined)
+		evidence.status = "running"
+		await task.recordCommandInspectionResult({
+			toolCallId: evidence.toolCallId,
+			executionId: evidence.executionId,
+			status: "succeeded",
+			exitCode: 0,
+			startedAt: 1,
+			completedAt: 2,
+		})
+		expect(task.getBackgroundCommandContext()).toContain(
+			'"execution_id":"physical-check","status":"succeeded","exit_code":0',
+		)
+	})
+
+	it.each(["running", "succeeded"] as const)(
+		"keeps a foreground inspection separate from a %s earlier command with the same call ID",
+		async (status) => {
+			const { task, evidence, capture } = fixture(status === "succeeded" ? 0 : undefined)
+			evidence.status = status
+			if (status === "running") delete evidence.completedAt
+			const earlier = await capture()
+			earlier.commit()
 			await task.recordCommandInspectionResult({
 				toolCallId: evidence.toolCallId,
-				executionId,
+				executionId: "replacement-check",
 				status: "succeeded",
 				exitCode: 0,
-				startedAt: 1,
-				completedAt: 2,
+				startedAt: 3,
+				completedAt: 4,
 			})
-			if (executionId === "physical-check") {
-				expect(task.getBackgroundCommandContext()).toContain('"status":"succeeded","exit_code":0')
+			const replacement = await capture()
+			if (status === "running") {
+				expect(task.getBackgroundCommandContext()).toContain(
+					'"execution_id":"physical-check","status":"running"',
+				)
+				expect(replacement.details).toBe("")
 			} else {
 				expect(task.getBackgroundCommandContext()).toBeUndefined()
+				expect(replacement.details).toContain(
+					"# Background Command Outcomes\n(none; previous value no longer applies)",
+				)
 			}
+			replacement.commit()
+
+			task.completeCommandExecution(evidence.toolCallId, { exitCode: 7 }, evidence.executionId)
+			const finished = await capture()
+			if (status === "running") {
+				expect(finished.details).toContain('"execution_id":"physical-check","status":"failed","exit_code":7')
+				expect(finished.details).not.toContain("replacement-check")
+			} else expect(finished.details).toBe("")
+			finished.commit()
+
+			task.completeCommandExecution(evidence.toolCallId, { exitCode: 9 }, evidence.executionId)
+			const duplicate = await capture()
+			expect(duplicate.details).toBe("")
+			duplicate.release()
 		},
 	)
 })

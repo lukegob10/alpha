@@ -207,6 +207,54 @@ describe("SkillsManager", () => {
 		const skillText = (description: string) =>
 			`---\nname: test-skill\ndescription: ${description}\n---\nInstructions`
 
+		it.each(["directory", "metadata"] as const)(
+			"preserves the last catalog after an incomplete %s read",
+			async (read) => {
+				prepareDiscovery()
+				mockDirectoryExists.mockImplementation(
+					async (dir: string) => dir === globalSkillsDir || dir === projectSkillsDir,
+				)
+				mockReadFile.mockImplementation(async (file: string) =>
+					skillText(file.startsWith(projectSkillsDir) ? "Project override" : "Global skill"),
+				)
+				await skillsManager.discoverSkills()
+				const previous = skillsManager.getSkillsMetadata()
+				const failure = Object.assign(new Error("Could not read skills"), {
+					code: read === "directory" ? "EACCES" : "EIO",
+				})
+				if (read === "directory") {
+					mockReaddir.mockImplementation(async (dir: string) => {
+						if (dir === projectSkillsDir) throw failure
+						return ["test-skill"]
+					})
+				} else {
+					mockReadFile.mockImplementation(async (file: string) => {
+						if (file.startsWith(projectSkillsDir)) throw failure
+						return skillText("Global skill")
+					})
+				}
+
+				await expect(skillsManager.refreshSkills()).rejects.toBe(failure)
+				expect(skillsManager.getSkillsMetadata()).toEqual(previous)
+				await expect(skillsManager.getSkillContent("test-skill", "code")).rejects.toThrow(
+					"skills:errors.catalog_unavailable",
+				)
+				await expect(skillsManager.getExplicitSkillContent("test-skill", "code")).rejects.toThrow(
+					"skills:errors.catalog_unavailable",
+				)
+
+				// A genuine deletion is a complete scan and makes the surviving global skill selectable again.
+				mockReaddir.mockImplementation(async (dir: string) => {
+					if (dir === projectSkillsDir) throw Object.assign(new Error("Deleted"), { code: "ENOENT" })
+					return ["test-skill"]
+				})
+				await skillsManager.refreshSkills()
+				await expect(skillsManager.getSkillContent("test-skill", "code")).resolves.toMatchObject({
+					source: "global",
+				})
+			},
+		)
+
 		it("keeps the last complete catalog available while a refresh is reading", async () => {
 			prepareDiscovery()
 			mockReadFile.mockResolvedValue(skillText("Published"))
@@ -328,34 +376,34 @@ describe("SkillsManager", () => {
 			expect(mockWriteFile).not.toHaveBeenCalled()
 		})
 
-		it("discovers the shipped debug skill without placing its investigation instructions in every prompt", async () => {
+		it.each(["debug", "mermaid-design"])("discovers %s and loads its instructions on demand", async (name) => {
 			const actualFs = await vi.importActual<typeof import("fs/promises")>("fs/promises")
-			const packaged = await actualFs.readFile(p(__dirname, "../../../assets/skills/debug/SKILL.md"), "utf8")
-			const debugPath = p(builtinSkillsDir, "debug", "SKILL.md")
-			files.set(debugPath, packaged)
+			const packaged = await actualFs.readFile(p(__dirname, "../../../assets/skills", name, "SKILL.md"), "utf8")
+			const skillPath = p(builtinSkillsDir, name, "SKILL.md")
+			files.set(skillPath, packaged)
 			await skillsManager.discoverSkills()
 
 			for (const mode of ["code", "architect"]) {
-				const skill = await skillsManager.getSkillContent("debug", mode)
-				expect(skill).toMatchObject({ name: "debug", source: "builtin", path: debugPath })
-				if (!skill) throw new Error("Packaged debug skill was not discovered")
+				const skill = await skillsManager.getSkillContent(name, mode)
+				expect(skill).toMatchObject({ name, source: "builtin", path: skillPath })
+				if (!skill) throw new Error(`Packaged ${name} skill was not discovered`)
 				expect(skill.description.length).toBeGreaterThan(0)
 				expect(skill.description.length).toBeLessThanOrEqual(1024)
 				expect(skill.instructions.length).toBeGreaterThan(0)
 				const catalog = await getSkillsSection(skillsManager, mode)
-				expect(catalog).toContain("<name>debug</name>")
+				expect(catalog).toContain(`<name>${name}</name>`)
 				expect(catalog).not.toContain(skill.instructions)
 			}
 
-			disabled = ["debug"]
-			expect(await skillsManager.getSkillContent("debug", "code")).toBeNull()
-			expect(await getSkillsSection(skillsManager, "code")).not.toContain("<name>debug</name>")
-			addSkill(projectSkillsDir, "debug")
+			disabled = [name]
+			expect(await skillsManager.getSkillContent(name, "code")).toBeNull()
+			expect(await getSkillsSection(skillsManager, "code")).not.toContain(`<name>${name}</name>`)
+			addSkill(projectSkillsDir, name)
 			await skillsManager.refreshSkills()
-			expect((await skillsManager.getSkillContent("debug", "code"))?.source).toBe("project")
-			files.delete(p(projectSkillsDir, "debug", "SKILL.md"))
+			expect((await skillsManager.getSkillContent(name, "code"))?.source).toBe("project")
+			files.delete(p(projectSkillsDir, name, "SKILL.md"))
 			await skillsManager.refreshSkills()
-			expect(await skillsManager.getSkillContent("debug", "code")).toBeNull()
+			expect(await skillsManager.getSkillContent(name, "code")).toBeNull()
 			expect((await skillsManager.getSkillContent("rich-documents", "code"))?.source).toBe("builtin")
 			expect(mockMkdir).not.toHaveBeenCalled()
 			expect(mockWriteFile).not.toHaveBeenCalled()
@@ -1383,7 +1431,7 @@ Instructions here...`
 			const skillText = (description: string) =>
 				`---\nname: test-skill\ndescription: ${description}\n---\nInstructions`
 
-			async function prepareWatchers() {
+			async function prepareWatchers(beforeInitialize?: () => void) {
 				mockDirectoryExists.mockImplementation(async (candidate: string) => candidate === globalSkillsDir)
 				mockRealpath.mockImplementation(async (candidate: string) => candidate)
 				mockReaddir.mockImplementation(async (candidate: string) =>
@@ -1392,6 +1440,7 @@ Instructions here...`
 				mockStat.mockResolvedValue({ isDirectory: () => true })
 				mockFileExists.mockResolvedValue(true)
 				mockReadFile.mockResolvedValue(skillText("Initial"))
+				beforeInitialize?.()
 				await skillsManager.initialize()
 				mockProjectInstructionDirectories.mockClear()
 			}
@@ -1458,7 +1507,10 @@ Instructions here...`
 					failure,
 				)
 				expect(skillsManager.getSkillsForMode("code")[0]?.description).toBe("Initial")
-				expect(mockProvider.postMessageToWebview).not.toHaveBeenCalled()
+				expect(mockProvider.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
+					type: "skills",
+					skillsError: "unavailable",
+				})
 
 				mockProjectInstructionDirectories.mockRejectedValueOnce(failure)
 				await expect(skillsManager.refreshSkills()).rejects.toBe(failure)
@@ -1468,7 +1520,25 @@ Instructions here...`
 				await emitChange()
 
 				expect(skillsManager.getSkillsForMode("code")[0]?.description).toBe("Recovered")
-				expect(mockProvider.postMessageToWebview).toHaveBeenCalledOnce()
+				expect(mockProvider.postMessageToWebview).toHaveBeenCalledTimes(2)
+				expect(mockProvider.postMessageToWebview).toHaveBeenLastCalledWith({
+					type: "skills",
+					skills: [expect.objectContaining({ description: "Recovered" })],
+				})
+			})
+
+			it("keeps watchers available when the first metadata read fails", async () => {
+				using reported = vi.spyOn(console, "warn").mockImplementation(() => {})
+				const failure = Object.assign(new Error("Could not read skills"), { code: "EACCES" })
+				await prepareWatchers(() => mockReadFile.mockRejectedValueOnce(failure))
+				expect(reported).toHaveBeenCalledExactlyOnceWith("Failed to refresh skill catalog:", failure)
+				await expect(skillsManager.getSkillContent("test-skill", "code")).rejects.toThrow(
+					"skills:errors.catalog_unavailable",
+				)
+				await emitChange()
+				await expect(skillsManager.getSkillContent("test-skill", "code")).resolves.toMatchObject({
+					description: "Initial",
+				})
 			})
 
 			it.each([
@@ -1522,7 +1592,10 @@ Instructions here...`
 					}
 
 					expect(mockProjectInstructionDirectories).toHaveBeenCalledTimes(2)
-					expect(publication).toHaveBeenCalledTimes(failure === "publication" ? 2 : latestFails ? 0 : 1)
+					expect(publication).toHaveBeenCalledTimes(failure === "publication" ? 2 : 1)
+					if (failure === "discovery" && latestFails) {
+						expect(publication).toHaveBeenLastCalledWith({ type: "skills", skillsError: "unavailable" })
+					}
 					expect(skillsManager.getSkillsForMode("code")[0]?.description).toBe(
 						failure === "discovery" && latestFails ? "Initial" : "Latest",
 					)
@@ -2146,6 +2219,19 @@ Instructions`)
 	})
 
 	describe("createSkill", () => {
+		it.each([{ modes: "code" }, { modes: ["code", 42] }, { modes: null }])(
+			"rejects malformed mode lists before creating a file ($modes)",
+			async ({ modes }) => {
+				mockRealpath.mockImplementation(async (candidate: string) => candidate)
+				mockFileExists.mockResolvedValue(false)
+				await expect(
+					skillsManager.createSkill("new-skill", "global", "Description", modes as unknown as string[]),
+				).rejects.toThrow("skills:errors.invalid_mode_slugs")
+				expect(mockMkdir).not.toHaveBeenCalled()
+				expect(mockWriteFile).not.toHaveBeenCalled()
+			},
+		)
+
 		it.each(["Build: lint and test", "Preserve # literal text", "First line\nmodeSlugs: [architect]"])(
 			"round-trips description as YAML data: %s",
 			async (description) => {

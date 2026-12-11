@@ -275,4 +275,20 @@ describe("HTTP indexing embeddings", () => {
 		).rejects.toThrow("cancelled")
 		expect(fetchMock).toHaveBeenCalledOnce()
 	})
+	it("cancels an active configuration probe and returns the validation error", async () => {
+		const controller = new AbortController()
+		let requestSignal: AbortSignal | null | undefined
+		fetchMock.mockImplementationOnce(async (_url, options: RequestInit) => {
+			requestSignal = options.signal
+			controller.abort(new Error("Index manager disposed"))
+			return response([[1, 0]])
+		})
+		const embedder = new HttpEmbedder("openai", "custom", { baseUrl: "https://compatible.test/v1" }, undefined, 2)
+		await expect(embedder.validateConfiguration(controller.signal)).resolves.toEqual({
+			valid: false,
+			error: "Index manager disposed",
+		})
+		expect(requestSignal?.aborted).toBe(true)
+		expect(fetchMock).toHaveBeenCalledOnce()
+	})
 })

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { WebviewMessage } from "@alpha-code/types"
 import type * as vscode from "vscode"
+import * as workspacePath from "../../../utils/path"
 
 vi.mock("../webviewMessageHandler", () => ({ webviewMessageHandler: vi.fn() }))
 
@@ -30,12 +31,13 @@ function fixture() {
 	let cwd = "/workspace"
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskSessions: { getOwnedTasks: () => [] },
-		publishedTaskTranscriptRevisions: new Map(),
 		taskStack: [],
 		subagentRunFinalizations: new Map(),
 		webviewMessageQueue: Promise.resolve(),
 		taskControlMessageQueues: new Map(),
 		immediateWebviewOperations: new Set(),
+		publishedTaskTranscriptRevisions: new Map(),
+		subagentResidencyEvictions: new Map(),
 		webviewDisposables: [],
 		webviewLaunchWaiters: new Set(),
 		getActiveTaskId,
@@ -191,13 +193,18 @@ describe("ticket picker provider dispatch", () => {
 
 	it("uses the draft project while an outgoing task is still active", async () => {
 		const { receive, getLiveTask } = fixture()
-		await receive({ type: "searchTickets", requestId: "draft", query: "ticket", workspaceScope: true })
+		const selectedRoot = vi.spyOn(workspacePath, "getWorkspacePath").mockReturnValue("/current-draft-root")
+		try {
+			await receive({ type: "searchTickets", requestId: "draft", query: "ticket", workspaceScope: true })
 
-		expect(dispatchedTicketRequests()).toEqual([
-			{ type: "searchTickets", requestId: "draft", query: "ticket", workspaceScope: true },
-		])
-		expect(ticketSearchOptions("draft")?.cwd).toBe("/workspace")
-		expect(getLiveTask).not.toHaveBeenCalled()
+			expect(dispatchedTicketRequests()).toEqual([
+				{ type: "searchTickets", requestId: "draft", query: "ticket", workspaceScope: true },
+			])
+			expect(ticketSearchOptions("draft")?.cwd).toBe("/current-draft-root")
+			expect(getLiveTask).not.toHaveBeenCalled()
+		} finally {
+			selectedRoot.mockRestore()
+		}
 	})
 
 	it("captures the draft project before workspace navigation changes it", async () => {

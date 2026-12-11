@@ -337,6 +337,47 @@ describe("custom tool policy and effect admission", () => {
 		expect(f.host.userMessageContent).toHaveLength(1)
 	})
 
+	it("rejects a non-string custom result without exposing it or assuming the effect failed", async () => {
+		const f = fixture()
+		// A plain module export can bypass the compile-time custom tool contract.
+		f.execute.mockResolvedValue([{ type: "unknown", data: "private fixture data" }] as unknown as string)
+
+		const outcome = await f.run()
+
+		expect(f.onEffectStart).toHaveBeenCalledOnce()
+		expect(f.execute).toHaveBeenCalledOnce()
+		expect(outcome.results).toEqual([
+			expect.objectContaining({
+				status: "error",
+				failure: expect.objectContaining({
+					reason: "outcome_unknown",
+					effectsStarted: "unknown",
+					outcome: "unknown",
+					recovery: { kind: "verify-outcome" },
+				}),
+			}),
+		])
+		expect(outcome.results[0].content).toContain("customToolInvalidResult")
+		expect(outcome.results[0].content).toContain("Verify the current state before retrying")
+		expect(f.host.userMessageContent).toEqual([
+			expect.objectContaining({
+				tool_use_id: "custom-effect-call",
+				is_error: true,
+				content: outcome.results[0].content,
+			}),
+		])
+		expect(outcome.results[0].content).not.toContain("private fixture data")
+	})
+
+	it("accepts an empty string from a custom tool", async () => {
+		const f = fixture()
+		f.execute.mockResolvedValue("")
+
+		const outcome = await f.run()
+
+		expect(outcome.results).toEqual([expect.objectContaining({ status: "success", content: "" })])
+	})
+
 	it("keeps a late callback success cancelled after Stop", async () => {
 		const f = fixture()
 		const controller = new AbortController()

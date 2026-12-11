@@ -8,6 +8,7 @@ import type { AlphaMessage } from "@alpha-code/types"
 import { resolveExistingTaskDirectoryPathReadOnly } from "../../utils/storage"
 import { atomicWriteJson, withFileLock } from "./atomicWrite"
 import type { ApiMessage } from "./apiMessages"
+import { hasTaskMessageEnvelopes } from "./taskMessages"
 import { invalidPersistedApiMessages } from "./validatePersistedApiMessages"
 
 export const TASK_REWIND_FILE_NAME = "task_rewind.json"
@@ -29,18 +30,7 @@ const rewindSchema = z.object({
 		.object({
 			// Preserve unknown historical UI fields and retired message variants, as the
 			// existing task-message reader does. Rewind must not migrate retained rows.
-			uiMessages: z.custom<AlphaMessage[]>(
-				(value) =>
-					Array.isArray(value) &&
-					value.every(
-						(message) =>
-							message !== null &&
-							typeof message === "object" &&
-							typeof message.ts === "number" &&
-							Number.isFinite(message.ts) &&
-							(message.type === "say" || message.type === "ask"),
-					),
-			),
+			uiMessages: z.custom<AlphaMessage[]>(hasTaskMessageEnvelopes),
 			apiHistory: z.custom<ApiMessage[]>((value) => invalidPersistedApiMessages(value) === undefined),
 		})
 		.optional(),

@@ -1,5 +1,10 @@
 import { AsyncSubagentRunManager, type AsyncSubagentLaunchOptions } from "../AsyncSubagentRunManager"
-import { BoundedDelegationManager, type InternalTaskResult } from "../BoundedDelegationManager"
+import {
+	BoundedDelegationManager,
+	HostShutdownInterruption,
+	type InternalTaskResult,
+	type InternalTaskRunner,
+} from "../BoundedDelegationManager"
 import { buildInternalTaskEnvelope, type InternalTaskPolicy } from "../InternalTaskEnvelope"
 
 const policy: InternalTaskPolicy = {
@@ -242,6 +247,35 @@ describe("AsyncSubagentRunManager", () => {
 			"cancelling",
 			"cancelled",
 		])
+	})
+
+	it("publishes shutdown cancellation only for runs whose execution was interrupted", async () => {
+		const parent = new AbortController()
+		let ready!: (signal: AbortSignal) => void
+		const accepted = new Promise<AbortSignal>((resolve) => (ready = resolve))
+		let release!: () => void
+		const cleanup = new Promise<void>((resolve) => (release = resolve))
+		const runner = vi.fn<InternalTaskRunner>(async (item, signal, acceptCompletion) => {
+			acceptCompletion()
+			ready(signal)
+			await cleanup
+			return result(item.id)
+		})
+		const manager = new AsyncSubagentRunManager(runner, { maxConcurrency: 1 })
+		manager.launch(envelope("finishing"), launchOptions, parent.signal)
+		const childSignal = await accepted
+		manager.launch(envelope("queued"), launchOptions, parent.signal)
+		parent.abort(new HostShutdownInterruption())
+		manager.launch(envelope("late"), launchOptions, parent.signal)
+		release()
+
+		await Promise.all(["finishing", "queued", "late"].map((id) => manager.waitForResult(id)))
+		expect(childSignal.aborted).toBe(false)
+		expect(runner).toHaveBeenCalledOnce()
+		const statuses = (id: string) => manager.getEvents(id).map((event) => event.snapshot.status)
+		expect(statuses("finishing")).toEqual(["pending", "running", "completed"])
+		expect(statuses("queued")).toEqual(["pending", "cancelling", "interrupted"])
+		expect(statuses("late")).toEqual(["pending", "cancelling", "interrupted"])
 	})
 
 	it("absorbs a rejected background runner and retains its terminal result", async () => {

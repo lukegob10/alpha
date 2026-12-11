@@ -5,6 +5,7 @@ import {
 	migrateApprovalMode,
 	restoreTaskMode,
 	scheduledTaskCreationResultSchema,
+	scheduledTaskEditResultSchema,
 } from "@alpha-code/types"
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
@@ -73,13 +74,16 @@ import { ReasoningSelector, ReasoningSummary } from "@/components/reasoning/Reas
 
 import { Tab, TabContent, TabHeader } from "../common/Tab"
 
+export type ScheduledTaskTarget = { taskId: string; runId?: string }
+
 type ScheduledTasksViewProps = {
 	onDone: () => void
-	targetTaskId?: string
+	target?: ScheduledTaskTarget
 }
 
 type ScheduleKind = ScheduledTaskSchedule["type"]
 type ExecutionKind = ScheduledTaskExecution["type"]
+const RECENT_RUN_LIMIT = 20
 
 const localDateTimeValue = (time: number) => {
 	const date = new Date(time)
@@ -155,7 +159,7 @@ const intervalUnitKeys = {
 	customInterval: "scheduledTasks:minutes",
 } as const
 
-const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) => {
+const ScheduledTasksView = ({ onDone, target }: ScheduledTasksViewProps) => {
 	const {
 		scheduledTasks = [],
 		scheduledTaskRuns = [],
@@ -181,11 +185,13 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 	const [acknowledgedTask, setAcknowledgedTask] = useState<ScheduledTask>()
 	const projectedTask = scheduledTasks.find((task) => task.id === selectedId)
 	const selectedTask = projectedTask ?? (acknowledgedTask?.id === selectedId ? acknowledgedTask : undefined)
+	const editBase = useRef<ScheduledTask>()
+	const editRequestId = useRef<string>()
 	const creationIntent = useRef<CreateScheduledTaskPayload>()
 	const creationPending = useRef(false)
-	const creationTimeout = useRef<ReturnType<typeof setTimeout>>()
-	const [creating, setCreating] = useState(false)
-	const [creationError, setCreationError] = useState<string>()
+	const saveTimeout = useRef<ReturnType<typeof setTimeout>>()
+	const [saving, setSaving] = useState(false)
+	const [saveError, setSaveError] = useState<string>()
 
 	const [name, setName] = useState("")
 	const [prompt, setPrompt] = useState("")
@@ -213,7 +219,9 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 	const [interval, setIntervalValue] = useState(1)
 	const [notificationPreference, setNotificationPreference] =
 		useState<ScheduledTaskNotificationPreference>("on_failure")
-	const handledTargetId = useRef<string>()
+	const handledTarget = useRef<ScheduledTaskTarget>()
+	const [reviewTarget, setReviewTarget] = useState<ScheduledTaskTarget>()
+	const reviewedRunDetails = useRef<HTMLDetailsElement>(null)
 	const hydratedDefaultTask = useRef(false)
 	const reasoningRequestSequence = useRef(0)
 	const availableProfile = listApiConfigMeta.find((profile) => profile.id === apiConfig?.id)
@@ -289,17 +297,35 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 		return () => window.removeEventListener("message", handleMessage)
 	}, [executionType, workspace, taskMode])
 
-	const runsForSelected = useMemo(
-		() => scheduledTaskRuns.filter((run) => run.taskId === selectedId).slice(0, 20),
-		[scheduledTaskRuns, selectedId],
-	)
+	const runIdToReview = reviewTarget?.taskId === selectedId ? reviewTarget?.runId : undefined
+	const runsForSelected = useMemo(() => {
+		const runs = scheduledTaskRuns.filter((run) => run.taskId === selectedId)
+		const recent = runs.slice(0, RECENT_RUN_LIMIT)
+		const olderRun = runIdToReview
+			? runs.find((run, index) => index >= RECENT_RUN_LIMIT && run.id === runIdToReview)
+			: undefined
+		return olderRun ? [...recent, olderRun] : recent
+	}, [scheduledTaskRuns, selectedId, runIdToReview])
+	const reviewedRunId = runsForSelected.find((run) => run.id === runIdToReview)?.id
+	useEffect(() => {
+		const details = reviewedRunDetails.current
+		if (!details) return
+		details.open = true
+		details.scrollIntoView?.({ block: "nearest" })
+	}, [reviewedRunId, reviewTarget])
 
-	const resetForm = useCallback(() => {
+	const resetSave = useCallback(() => {
 		creationIntent.current = undefined
 		creationPending.current = false
-		clearTimeout(creationTimeout.current)
-		setCreating(false)
-		setCreationError(undefined)
+		editRequestId.current = undefined
+		clearTimeout(saveTimeout.current)
+		setSaving(false)
+		setSaveError(undefined)
+	}, [])
+
+	const resetForm = useCallback(() => {
+		resetSave()
+		editBase.current = undefined
 		setAcknowledgedTask(undefined)
 		setName("")
 		setPrompt("")
@@ -324,10 +350,11 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 		setIntervalValue(1)
 		setNotificationPreference("on_failure")
 		setSelectedId(undefined)
-	}, [cwd, mode])
+		setReviewTarget(undefined)
+	}, [cwd, mode, resetSave])
 
 	const openNewTask = () => {
-		handledTargetId.current = targetTaskId
+		handledTarget.current = target
 		hydratedDefaultTask.current = true
 		resetForm()
 	}
@@ -340,12 +367,10 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 
 	const editTask = useCallback(
 		(task: ScheduledTask) => {
-			creationIntent.current = undefined
-			creationPending.current = false
-			clearTimeout(creationTimeout.current)
-			setCreating(false)
-			setCreationError(undefined)
+			resetSave()
+			editBase.current = task
 			setSelectedId(task.id)
+			setReviewTarget(undefined)
 			setName(task.name)
 			setPrompt(task.prompt)
 			const execution = task.execution ?? { type: "prompt" }
@@ -371,19 +396,33 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 			setIntervalValue(getInterval(task.schedule))
 			setNotificationPreference(task.notificationPreference)
 		},
-		[cwd],
+		[cwd, resetSave],
 	)
 
 	useEffect(() => {
 		const handleMessage = (event: MessageEvent<ExtensionMessage>) => {
+			if (event.data.type === "scheduledTaskEditResult") {
+				const parsed = scheduledTaskEditResultSchema.safeParse(event.data.scheduledTaskEditResult)
+				if (!parsed.success || parsed.data.requestId !== editRequestId.current) return
+				clearTimeout(saveTimeout.current)
+				editRequestId.current = undefined
+				setSaving(false)
+				if (parsed.data.status === "error") {
+					setSaveError(`scheduledTasks:editErrors.${parsed.data.error}`)
+				} else if (parsed.data.task.id === editBase.current?.id) {
+					// Keep any input typed while the save was in flight.
+					editBase.current = parsed.data.task
+				}
+				return
+			}
 			if (event.data.type !== "scheduledTaskCreationResult") return
 			const parsed = scheduledTaskCreationResultSchema.safeParse(event.data.scheduledTaskCreationResult)
 			if (!parsed.success || parsed.data.requestId !== creationIntent.current?.creationRequestId) return
-			clearTimeout(creationTimeout.current)
+			clearTimeout(saveTimeout.current)
 			creationPending.current = false
-			setCreating(false)
+			setSaving(false)
 			if (parsed.data.status === "error") {
-				setCreationError(`scheduledTasks:creationErrors.${parsed.data.error}`)
+				setSaveError(`scheduledTasks:creationErrors.${parsed.data.error}`)
 				return
 			}
 			setAcknowledgedTask(parsed.data.task)
@@ -395,28 +434,27 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 		}
 	}, [editTask])
 
-	useEffect(() => () => clearTimeout(creationTimeout.current), [])
+	useEffect(() => () => clearTimeout(saveTimeout.current), [])
 
 	useEffect(() => {
-		if (targetTaskId) {
-			if (handledTargetId.current === targetTaskId) {
-				return
-			}
-
-			const targetTask = scheduledTasks.find((task) => task.id === targetTaskId)
+		if (target) {
+			if (handledTarget.current === target) return
+			const targetTask = scheduledTasks.find((task) => task.id === target.taskId)
 			if (targetTask) {
-				editTask(targetTask)
-				handledTargetId.current = targetTaskId
+				if (selectedId !== target.taskId) editTask(targetTask)
+				setReviewTarget(target.runId ? target : undefined)
+				handledTarget.current = target
 				hydratedDefaultTask.current = true
 			}
 			return
 		}
 
+		setReviewTarget(undefined)
 		if (!hydratedDefaultTask.current && scheduledTasks[0]) {
 			editTask(scheduledTasks[0])
 			hydratedDefaultTask.current = true
 		}
-	}, [editTask, targetTaskId, scheduledTasks])
+	}, [editTask, target, scheduledTasks, selectedId])
 
 	const startAtTimestamp = fromLocalDateTimeValue(startAt)
 	const canSave =
@@ -431,11 +469,13 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 		(executionType !== "plugin" || Boolean(pluginName.trim()))
 
 	const save = () => {
-		if (!canSave || creationPending.current) {
+		if (!canSave || creationPending.current || editRequestId.current) {
 			return
 		}
 
-		const previousSchedule = selectedTask?.schedule
+		const previousTask = editBase.current
+		if (selectedTask?.id !== previousTask?.id) return
+		const previousSchedule = previousTask?.schedule
 		// The form exposes minute precision and hides the deadline/timezone. Preserve
 		// stored precision and constraints unless the corresponding input changed.
 		const schedule = buildSchedule(
@@ -462,10 +502,10 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 						type: "command",
 						command,
 						timeoutMs:
-							selectedTask?.execution?.type === "command" &&
+							previousTask?.execution?.type === "command" &&
 							timeoutMinutes ===
-								Math.max(1, Math.round((selectedTask.execution.timeoutMs ?? 600000) / 60000))
-								? selectedTask.execution.timeoutMs
+								Math.max(1, Math.round((previousTask.execution.timeoutMs ?? 600000) / 60000))
+								? previousTask.execution.timeoutMs
 								: Math.max(1, timeoutMinutes) * 60 * 1000,
 					}
 				: executionType === "skill"
@@ -487,18 +527,28 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 			...(executionType !== "command" ? { reasoningPreference } : {}),
 			autoApproval: {
 				approvalMode,
-				...(selectedTask?.autoApproval?.deniedCommands?.length
-					? { deniedCommands: selectedTask.autoApproval.deniedCommands }
+				...(previousTask?.autoApproval?.deniedCommands?.length
+					? { deniedCommands: previousTask.autoApproval.deniedCommands }
 					: {}),
 			},
 			schedule,
 			workspace,
 			notificationPreference,
 		}
-		if (selectedTask) {
+		setSaving(true)
+		setSaveError(undefined)
+		if (previousTask) {
+			const requestId = crypto.randomUUID()
+			editRequestId.current = requestId
+			saveTimeout.current = setTimeout(() => {
+				editRequestId.current = undefined
+				setSaving(false)
+				setSaveError("scheduledTasks:editTimeout")
+			}, 30_000)
 			vscode.postMessage({
 				type: "updateScheduledTask",
-				scheduledTaskId: selectedTask.id,
+				scheduledTaskId: previousTask.id,
+				scheduledTaskEditRequest: { requestId, setupRevision: previousTask.setupRevision ?? 0 },
 				scheduledTaskUpdate: payload,
 			})
 		} else {
@@ -506,12 +556,10 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 			creationIntent.current ??= { ...payload, creationRequestId: crypto.randomUUID() }
 			hydratedDefaultTask.current = true
 			creationPending.current = true
-			setCreating(true)
-			setCreationError(undefined)
-			creationTimeout.current = setTimeout(() => {
+			saveTimeout.current = setTimeout(() => {
 				creationPending.current = false
-				setCreating(false)
-				setCreationError("scheduledTasks:creationTimeout")
+				setSaving(false)
+				setSaveError("scheduledTasks:creationTimeout")
 			}, 30_000)
 			vscode.postMessage({ type: "createScheduledTask", scheduledTask: creationIntent.current })
 		}
@@ -532,7 +580,7 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 					<CalendarClock className="size-4 shrink-0 text-vscode-descriptionForeground" aria-hidden="true" />
 					<h3 className="m-0 truncate text-sm font-semibold">Scheduled Tasks</h3>
 				</div>
-				<Button variant="secondary" size="sm" onClick={openNewTask} disabled={creating}>
+				<Button variant="secondary" size="sm" onClick={openNewTask} disabled={saving}>
 					<Plus />
 					New
 				</Button>
@@ -564,7 +612,7 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 												: "border-transparent bg-transparent hover:bg-[var(--surface-raised)]",
 										)}
 										onClick={() => editTask(task)}
-										disabled={creating}>
+										disabled={saving}>
 										<div className="flex w-full items-start justify-between gap-2">
 											<span
 												className="line-clamp-2 break-words text-sm font-medium"
@@ -1079,7 +1127,10 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 									) : (
 										<div className="divide-y divide-[var(--border-subtle)]">
 											{runsForSelected.map((run) => (
-												<details key={run.id} className="group py-3 first:pt-0">
+												<details
+													key={run.id}
+													ref={run.id === reviewedRunId ? reviewedRunDetails : undefined}
+													className="group py-3 first:pt-0">
 													<summary className="flex cursor-pointer list-none items-start gap-2 rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-vscode-focusBorder [&::-webkit-details-marker]:hidden">
 														<ChevronRight
 															className="mt-0.5 size-3.5 shrink-0 text-vscode-descriptionForeground group-open:rotate-90"
@@ -1133,9 +1184,9 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 							)}
 						</div>
 						<div className="sticky bottom-0 z-10 border-t border-[var(--border-subtle)] bg-vscode-editor-background">
-							{creationError && (
+							{saveError && (
 								<div role="alert" className="px-4 pt-3">
-									{t(creationError)}
+									{t(saveError)}
 								</div>
 							)}
 							<div className="mx-auto flex max-w-3xl items-center justify-end gap-2 px-4 py-3 @min-[480px]:px-7">
@@ -1157,8 +1208,8 @@ const ScheduledTasksView = ({ onDone, targetTaskId }: ScheduledTasksViewProps) =
 									type="submit"
 									form="scheduled-task-form"
 									variant="primary"
-									disabled={!canSave || creating}
-									aria-busy={creating}>
+									disabled={!canSave || saving}
+									aria-busy={saving}>
 									{selectedTask ? "Save" : "Create"}
 								</Button>
 							</div>

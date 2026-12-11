@@ -29,6 +29,7 @@ import {
 	readLiveHostReceipt,
 	LIVE_HOST_STARTED,
 	LIVE_HOST_COMPLETION,
+	supportsDevelopmentSidecarProvider,
 	validateLiveExecutionTimeout,
 	type HostLaunchKind,
 } from "./liveHostProtocol"
@@ -421,7 +422,8 @@ export async function runExtensionTests(
 		((options.providerMode === "live-copilot" || options.installedExtensionPath) &&
 			launchKind !== "development-sidecar") ||
 		(launchKind === "development-sidecar" &&
-			(!options.profileDir || !["live-copilot", "scripted"].includes(options.providerMode)))
+			(!options.profileDir ||
+				!supportsDevelopmentSidecarProvider(options.providerMode, options.installedExtensionPath)))
 	)
 		throw new TestRunError("invalid-options", "Invalid persistent host launch mode")
 	validateLiveSetupTimeout(options.setupTimeoutMs, options.setup === true)
@@ -500,7 +502,8 @@ export async function runExtensionTests(
 	const sidecarPath = launchKind === "development-sidecar" ? await prepareLiveSidecar() : undefined
 	const developmentPaths = [
 		...(options.installedExtensionPath ? [] : [extensionDevelopmentPath]),
-		...(sidecarPath ? [sidecarPath] : options.providerMode === "vscode-lm-fixture" ? [fixturePath] : []),
+		...(sidecarPath ? [sidecarPath] : []),
+		...(fixtureId ? [fixturePath] : []),
 	]
 	const { artifactDirectory: artifactsDir } = await prepareEvidenceRun({ artifactsRoot: profile.artifactsDir, runId })
 	const scenarioResultPath = options.scenarioResultPath ?? path.join(artifactsDir, "workflow-result.json")

@@ -76,7 +76,6 @@ describe.skipIf(!["win32", "linux", "darwin"].includes(process.platform))(
 				let service: ScheduledTaskService | undefined
 				let running: Promise<void> | undefined
 				let fireDeadline: (() => void) | undefined
-				const releases = new Set<Promise<void>>()
 				try {
 					const ready = new Promise<FixturePids>((resolve, reject) => {
 						server.on("error", reject)
@@ -123,9 +122,7 @@ describe.skipIf(!["win32", "linux", "darwin"].includes(process.platform))(
 						const release = await acquireOwnerLease.apply(this, args)
 						return () => {
 							released()
-							const pending = release()
-							releases.add(pending)
-							return pending
+							return release()
 						}
 					})
 					const completeRun = ScheduledTaskStore.prototype.completeRun
@@ -178,7 +175,7 @@ describe.skipIf(!["win32", "linux", "darwin"].includes(process.platform))(
 					pids = await bounded(ready)
 					expect(isPidAlive(pids.pid)).toBe(true)
 					expect(isPidAlive(pids.parentPid)).toBe(true)
-					if (trigger === "disposal") service.dispose()
+					if (trigger === "disposal") void service.dispose()
 					else {
 						if (!fireDeadline) throw new Error("Command deadline was not installed")
 						fireDeadline()
@@ -189,18 +186,17 @@ describe.skipIf(!["win32", "linux", "darwin"].includes(process.platform))(
 					expect(completed).toHaveBeenCalledOnce()
 					expect(service.getState().runs[0].status).toBe("failed")
 					expect(service.getState().runs[0].error).toContain(trigger === "disposal" ? "aborted" : "timed out")
-					service.dispose()
-					await Promise.all(releases)
+					await service.dispose()
 					expect(released).toHaveBeenCalledOnce()
 					expect(completed.mock.invocationCallOrder[0]).toBeLessThan(released.mock.invocationCallOrder[0])
 				} finally {
-					service?.dispose()
+					const disposing = service?.dispose()
 					if (pids) {
 						await forceKill(pids.parentPid)
 						await forceKill(pids.pid)
 					}
 					await running
-					await Promise.all(releases)
+					await disposing
 					for (const socket of sockets) socket.destroy()
 					await new Promise<void>((resolve) => server.close(() => resolve()))
 					Object.assign(vscode.workspace, { workspaceFolders: folders })

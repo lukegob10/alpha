@@ -30,6 +30,30 @@ describe("apply_patch parser", () => {
 			expect(() => mapPatchPaths(malformed, (filePath) => filePath)).toThrow(ParseError)
 		})
 
+		it("preserves the error line after a move and multiple update chunks", () => {
+			const patch = [
+				"*** Begin Patch",
+				"*** Add File: first.txt",
+				"+first",
+				"*** Update File: source.txt",
+				"*** Move to: moved.txt",
+				"@@",
+				"-one",
+				"+two",
+				"*** End of File",
+				"",
+				"@@",
+				"-three",
+				"+four",
+				"*** Update File: last.txt",
+				"@@",
+				"*** End Patch",
+			].join("\r\n")
+			expect(() => mapPatchPaths(patch, (filePath) => `nested/${filePath}`)).toThrow(
+				"Line 16: Update hunk does not contain any lines",
+			)
+		})
+
 		it.each(["", "first\nsecond", "first\rsecond"])("rejects an unrepresentable mapped path %j", (mapped) => {
 			expect(() => mapPatchPaths(patch, () => mapped)).toThrow(ParseError)
 		})

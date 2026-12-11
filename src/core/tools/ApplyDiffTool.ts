@@ -167,6 +167,8 @@ export class ApplyDiffTool extends BaseTool<"apply_diff"> {
 				diagnosticsEnabled,
 				writeDelayMs,
 				{ exists: true, content: originalContent },
+				undefined,
+				callbacks.signal,
 			)
 
 			// Track file edit operation

@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk"
-import type { NativeCompactionCheckpoint } from "@alpha-code/types"
+import type { AgentMailboxEntry, NativeCompactionCheckpoint } from "@alpha-code/types"
 import type { ApiHandler, ApiNativeCompactionCapability } from "../../../api"
 import { NativeCompactionUnavailableError } from "../../../api/native-compaction"
 import type { ApiMessage } from "../../task-persistence/apiMessages"
@@ -7,6 +7,11 @@ import { DEFAULT_CONDENSING_PROMPT } from "../../../shared/condense-prompt"
 import { invalidateOpaqueProviderStateReplay } from "../../task-persistence/providerStateScope"
 import { invalidPersistedApiMessages } from "../../task-persistence/validatePersistedApiMessages"
 import { getPendingAgentMailIds } from "../../task-persistence/agentMailSampling"
+import {
+	recoverLegacyWaitAgentNotifications,
+	separateWaitAgentNotifications,
+	serializeAgentNotification,
+} from "../../task-persistence/agentNotifications"
 import { manageContext } from "../../context-management"
 import {
 	getEffectiveApiHistory,
@@ -95,6 +100,76 @@ function fixture() {
 const semantics = (messages: ApiMessage[]) => messages.map(({ role, content }) => ({ role, content }))
 
 describe("native compaction at the shared compactor", () => {
+	it.each(["current", "legacy"])(
+		"keeps a %s waited final report once on cold reload until regular inference samples it",
+		async (format) => {
+			const { options, compact } = fixture()
+			const entry: AgentMailboxEntry = {
+				eventId: "worker-final",
+				sequence: 1,
+				createdAt: 1,
+				rootTaskId: "root",
+				senderTaskId: "worker",
+				recipientTaskId: "root",
+				recipientPath: "/root",
+				kind: "result",
+				name: "agent_completed",
+				payload: { summary: "The checksum failed." },
+			}
+			const notice = serializeAgentNotification(entry)
+			const waitResult = {
+				type: "tool_result" as const,
+				tool_use_id: "wait-1",
+				content: JSON.stringify({ source: "managed_agent_mailbox", claimId: "claim-1" }),
+			}
+			const result: ApiMessage = {
+				role: "user",
+				input_origin: "agent",
+				content: [waitResult, { type: "text", text: notice }],
+			}
+			const claim = (id: string) => (id === "claim-1" ? [entry] : [])
+			const lookup = vi.fn(async () => claim)
+			const present = (text: string) => text
+			const admitted =
+				format === "legacy"
+					? [result]
+					: separateWaitAgentNotifications(
+							result,
+							(callId, id) => (callId === "wait-1" ? claim(id) : undefined),
+							present,
+						)
+			options.messages.push(
+				{ role: "assistant", content: [{ type: "tool_use", name: "wait_agent", id: "wait-1", input: {} }] },
+				...admitted,
+			)
+			const restored = await recoverLegacyWaitAgentNotifications(
+				JSON.parse(JSON.stringify(options.messages)),
+				lookup,
+				present,
+			)
+			expect(lookup).toHaveBeenCalledTimes(format === "legacy" ? 1 : 0)
+			expect(await recoverLegacyWaitAgentNotifications(restored, lookup, present)).toBe(restored)
+			expect(hasToolCallResultIntegrity(restored)).toBe(true)
+			const first = await summarizeConversation({ ...options, messages: restored })
+			expect(first.status).toBe("reduced")
+			expect(compact).not.toHaveBeenCalled()
+			const active = getEffectiveApiHistory(first.messages)
+			expect(active.flatMap((message) => message.agent_message_id ?? [])).toEqual([entry.eventId])
+			expect(active.find((message) => message.agent_message_id)?.content).toEqual([
+				{ type: "text", text: notice },
+			])
+			first.messages.push({
+				role: "assistant",
+				content: "Checked. ".repeat(1000),
+				sampled_agent_message_ids: [entry.eventId],
+			})
+			const sampled = await summarizeConversation({ ...options, messages: first.messages })
+			expect(sampled.status).toBe("reduced")
+			expect(compact).toHaveBeenCalledOnce()
+			expect([...getPendingAgentMailIds(sampled.messages)]).toEqual([])
+		},
+	)
+
 	it.each(["local", "native"] as const)(
 		"does not let legacy mail hidden by a %s summary disable native compaction",
 		async (kind) => {
@@ -231,6 +306,49 @@ describe("native compaction at the shared compactor", () => {
 		expect(hasToolCallResultIntegrity(restored)).toBe(true)
 		expect(semantics(getEffectiveApiHistory(result.messages.slice(0, -1)))).toEqual(semantics(messages))
 		expect(messages).toEqual(before)
+	})
+
+	it("replays the local fallback with its exact archived tool exchange until a newer native checkpoint", async () => {
+		const { options, handler, compact } = fixture()
+		const tail: ApiMessage[] = [
+			{ role: "user", content: "Verify the updated file.", ts: 5 },
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "verify", name: "read_file", input: { path: "config.ts" } }],
+				ts: 6,
+			},
+			{ role: "user", content: [{ type: "tool_result", tool_use_id: "verify", content: "Verified" }], ts: 7 },
+		]
+		const first = await summarizeConversation({ ...options, messages: [...options.messages, ...tail] })
+		const scope = handler.nativeCompaction!.scope
+		const nativeHistory = getEffectiveApiHistory(first.messages, scope)
+		expect(nativeHistory).toEqual([
+			expect.objectContaining({ condenseId: first.condenseId, native_compaction: expect.anything() }),
+		])
+		compact.mockRejectedValueOnce(new Error("maximum context length exceeded"))
+		const fallback = await summarizeConversation({
+			...options,
+			messages: first.messages,
+			recentTailTokenBudget: 512,
+			forceCompaction: true,
+		})
+		expect(fallback.status).toBe("reduced")
+		expect(fallback.retainedTailMessages).toBe(tail.length)
+
+		const reloaded: ApiMessage[] = JSON.parse(JSON.stringify(fallback.messages))
+		const localSummary = reloaded.find((message) => message.condenseId === fallback.condenseId)!
+		expect(localSummary.content).toEqual([{ type: "text", text: `## Conversation Summary\n${fallback.summary}` }])
+		const active = getEffectiveApiHistory(reloaded, scope)
+		expect(semantics(active)).toEqual(semantics([localSummary, ...tail]))
+		const rewound = reloaded.filter((message) => message.ts! < localSummary.ts!)
+		expect(getEffectiveApiHistory(rewound, scope)).toEqual(nativeHistory)
+
+		const followUp: ApiMessage = { role: "user", content: "Additional context. ".repeat(100) }
+		const next = await summarizeConversation({ ...options, messages: [...reloaded, followUp] })
+		expect(compact.mock.calls.at(-1)?.[1]).toEqual([...active, followUp])
+		expect(getEffectiveApiHistory(next.messages, scope)).toEqual([
+			expect.objectContaining({ condenseId: next.condenseId, native_compaction: expect.anything() }),
+		])
 	})
 
 	it("restores archived source on model, provider, or durable account/profile revocation", async () => {

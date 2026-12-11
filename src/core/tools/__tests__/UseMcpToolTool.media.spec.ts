@@ -10,6 +10,7 @@ import type { AgentResponse } from "../../agent/AgentResponse"
 import type { ToolResponse } from "../../../shared/tools"
 import { ToolRegistry, type ToolDescriptor } from "../ToolRegistry"
 import { TOOL_OUTPUT_TRUNCATION_SUFFIX } from "../BaseTool"
+import { ToolRepetitionDetector } from "../ToolRepetitionDetector"
 import i18next from "../../../i18n"
 import toolTranslations from "../../../i18n/locales/en/tools.json"
 
@@ -45,7 +46,12 @@ function fixture(
 	result: Omit<McpToolCallResponse, "structuredContent"> & {
 		structuredContent?: McpToolCallResponse["structuredContent"] | null
 	},
-	options: { supportsImages?: boolean; deferResultCommit?: boolean; maxOutputChars?: number } = {},
+	options: {
+		supportsImages?: boolean
+		deferResultCommit?: boolean
+		maxOutputChars?: number
+		readOnly?: boolean
+	} = {},
 ) {
 	const history: Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam | Anthropic.ToolResultBlockParam> = []
 	const callTool = vi.fn(
@@ -90,6 +96,9 @@ function fixture(
 	const registry = new ToolRegistry({
 		nativeTools: [],
 		mcpTools: [schema],
+		mcpToolTargets: new Map([
+			[toolName, { serverName: "media-server", toolName: "inspect", parallelRead: options.readOnly }],
+		]),
 		supportsImages: options.supportsImages ?? true,
 	})
 	const controller = new AbortController()
@@ -291,18 +300,22 @@ describe("MCP media result projection", () => {
 
 	it("preserves structured error status in model history and supplemental media in the UI", async () => {
 		const structuredContent = { code: "PARTIAL", message: "Second render is unavailable" }
-		const execution = fixture({
-			isError: true,
-			structuredContent,
-			content: [
-				{ type: "text", text: "First caption" },
-				{ type: "image", mimeType: "image/png", data: "Zmlyc3Q=" },
-				{ type: "text", text: "After first image" },
-			],
-		})
+		const execution = fixture(
+			{
+				isError: true,
+				structuredContent,
+				content: [
+					{ type: "text", text: "First caption" },
+					{ type: "image", mimeType: "image/png", data: "Zmlyc3Q=" },
+					{ type: "text", text: "After first image" },
+				],
+			},
+			{ readOnly: true },
+		)
 
 		const outcome = await execution.scheduler.run(modelResponse())
 		expect(outcome.results[0]).toMatchObject({ callId, status: "error" })
+		expect(outcome.results[0].failure).toBeUndefined()
 		const content = outcome.results[0].content
 		expect(content).toBe(JSON.stringify(structuredContent))
 		expect(receipt(execution.history)).toMatchObject({ is_error: true, content })
@@ -317,6 +330,62 @@ describe("MCP media result projection", () => {
 			expect.stringContaining(JSON.stringify(structuredContent, null, 2)),
 			["data:image/png;base64,Zmlyc3Q="],
 		)
+	})
+
+	it("blocks an identical MCP retry after a remote error that may have changed state", async () => {
+		const structuredContent = { code: "PARTIAL", message: "Receipt creation failed" }
+		const remoteError: McpToolCallResponse = { isError: true, structuredContent, content: [] }
+		const execution = fixture(remoteError)
+		const entries: string[] = []
+		execution.callTool.mockImplementation(async () => {
+			entries.push("new entry")
+			return remoteError
+		})
+		const detector = new ToolRepetitionDetector(3)
+		const recordToolCallForStopping: Task["recordToolCallForStopping"] = async (
+			toolName,
+			args,
+			status,
+			_category,
+			result,
+		) => {
+			detector.recordOutcome({ toolName, args, status, kind: "other", failure: result?.failure })
+		}
+		Object.assign(execution.task, {
+			getToolRetryBlock: detector.getRetryBlock.bind(detector),
+			recordToolCallForStopping,
+		})
+		const readName = "inspect_fixture_entries"
+		execution.registry.register({
+			name: readName,
+			aliases: [],
+			schema: { type: "function", function: { name: readName, parameters: { type: "object" } } },
+			capabilities: { concurrency: "serial", sideEffects: "none", controlFlow: false, requiresApproval: false },
+			execute: async ({ callbacks }) => callbacks.pushToolResult(JSON.stringify(entries)),
+		})
+		const [call] = modelResponse().toolCalls
+		const outcome = await execution.scheduler.run([
+			call,
+			{ ...call, id: "retry" },
+			{ ...call, id: "inspect", name: readName },
+		])
+
+		expect(execution.callTool).toHaveBeenCalledOnce()
+		expect(outcome.results).toMatchObject([
+			{
+				callId,
+				status: "error",
+				failure: { reason: "outcome_unknown", outcome: "unknown", recovery: { kind: "verify-outcome" } },
+			},
+			{ callId: "retry", status: "error", retryBlocked: true },
+			{ callId: "inspect", status: "success", content: '["new entry"]' },
+		])
+		expect(execution.history[0]).toMatchObject({
+			tool_use_id: callId,
+			is_error: true,
+			content: JSON.stringify(structuredContent),
+		})
+		expect(textOf(outcome.results[1].content)).toContain("Inspect and reconcile the existing effects")
 	})
 
 	it("bounds structured model output without changing source or display evidence", async () => {

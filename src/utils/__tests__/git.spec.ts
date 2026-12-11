@@ -59,6 +59,52 @@ describe("git utils", () => {
 				vitest.mocked(exec)(renderLegacyGitCommand(file, args), options, callback)) as any)
 	})
 
+	it.each([
+		{
+			operation: "working state",
+			read: (signal: AbortSignal) => getWorkingState(cwd, signal),
+			args: ["status", "--short"],
+			stdout: " M src/file.ts",
+		},
+		{
+			operation: "commit info",
+			read: (signal: AbortSignal) => getCommitInfo("abc123", cwd, signal),
+			args: ["show", "--format=%H%n%h%n%s%n%an%n%ad%n%b", "--no-patch", "abc123"],
+			stdout: "abc123def456\nabc123\nUpdate task\nAuthor\n2026-11-21\nDescription",
+		},
+	])(
+		"propagates cancellation of $operation and skips follow-up commands after late success",
+		async ({ read, args, stdout }) => {
+			const controller = new AbortController()
+			const { signal } = controller
+			const reason = new Error("Git mention cancelled")
+			vitest.mocked(execFile).mockImplementation(((
+				_file,
+				commandArgs: string[],
+				_options,
+				callback: CallbackProcessFunction,
+			) => {
+				if (commandArgs[0] === args[0]) {
+					controller.abort(reason)
+					callback(null, { stdout, stderr: "" })
+				} else {
+					callback(null, { stdout: commandArgs[0] === "--version" ? "git version 2.48" : ".git", stderr: "" })
+				}
+				return {} as ReturnType<typeof execFile>
+			}) as typeof execFile)
+
+			await expect(read(signal)).rejects.toBe(reason)
+			expect(
+				vitest.mocked(execFile).mock.calls.map(([file, commandArgs, options]) => [file, commandArgs, options]),
+			).toEqual([
+				["git", ["--version"], { signal }],
+				["git", ["rev-parse", "--git-dir"], { cwd, signal }],
+				["git", args, { cwd, signal }],
+			])
+			expect(exec).not.toHaveBeenCalled()
+		},
+	)
+
 	describe("checkGitInstalled", () => {
 		it("should return true when git --version succeeds", async () => {
 			vitest.mocked(exec).mockImplementation((command: string, options: any, callback: any) => {

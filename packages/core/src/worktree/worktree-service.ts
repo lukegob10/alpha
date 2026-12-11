@@ -206,7 +206,12 @@ export class WorktreeService {
 			// Run all git commands in parallel for better performance
 			const [worktrees, localResult, remoteResult, currentBranch] = await Promise.all([
 				includeWorktreeBranches ? [] : this.listWorktrees(cwd),
-				execAsync('git branch --format="%(refname:short)"', options),
+				// Keep Git's configured branch order and omit its synthetic detached-HEAD display row.
+				execFileAsync(
+					"git",
+					["branch", "--format=%(if:equals=refs/heads)%(refname:rstrip=-2)%(then)%(refname:short)%(end)"],
+					options,
+				),
 				execFileAsync(
 					"git",
 					["branch", "-r", "--format=%(if)%(symref)%(then)%(else)%(refname:short)%(end)"],

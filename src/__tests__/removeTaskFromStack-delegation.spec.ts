@@ -92,8 +92,9 @@ describe("AlphaProvider.removeTaskFromStack() delegation awareness", () => {
 
 		await AlphaProvider.prototype.removeTaskFromStack.call(provider as unknown as AlphaProvider)
 
-		expect(provider.currentView).toEqual({ type: "newTaskDraft" })
-		expect(peer.currentView).toEqual({ type: "newTaskDraft" })
+		expect(provider.currentView).toEqual({ type: "newTaskDraft", draftId: expect.any(String) })
+		expect(peer.currentView).toEqual({ type: "newTaskDraft", draftId: expect.any(String) })
+		expect(peer.currentView).not.toEqual(provider.currentView)
 		expect(provider.resetNewTaskDraftMode).toHaveBeenCalledTimes(1)
 		expect(peer.resetNewTaskDraftMode).toHaveBeenCalledTimes(1)
 		expect(ownerSessions.getTask("shared-task")).toBeUndefined()

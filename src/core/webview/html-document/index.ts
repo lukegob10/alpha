@@ -1,5 +1,5 @@
 import * as vscode from "vscode"
-import { HTML_DOCUMENT_VIEW_TYPE, htmlDocumentTargetSchema, parseHtmlDocumentLink } from "@alpha-code/types"
+import { HTML_DOCUMENT_VIEW_TYPE, htmlDocumentRestoreTargetSchema, parseHtmlDocumentLink } from "@alpha-code/types"
 import { t } from "../../../i18n"
 import type { HtmlDocumentViewer } from "./viewer"
 import type { HtmlDocumentTarget } from "@alpha-code/types"
@@ -69,15 +69,24 @@ export function registerHtmlDocumentViewer(context: vscode.ExtensionContext): vo
 	context.subscriptions.push(
 		vscode.window.registerWebviewPanelSerializer(HTML_DOCUMENT_VIEW_TYPE, {
 			async deserializeWebviewPanel(panel, state: unknown) {
-				const parsed = htmlDocumentTargetSchema.safeParse(
-					state && typeof state === "object" && "target" in state ? state.target : undefined,
-				)
+				let closed = false
+				const closeSubscription = panel.onDidDispose(() => {
+					closed = true
+				})
 				try {
+					const parsed = htmlDocumentRestoreTargetSchema.safeParse(
+						state && typeof state === "object" && "target" in state ? state.target : undefined,
+					)
 					if (!parsed.success) throw new Error("state")
-					await (await viewer()).open(parsed.data, panel)
+					const { workspaceRootUri, ...target } = parsed.data
+					const instance = await viewer()
+					if (!closed) await instance.open(target, panel, { expectedWorkspaceRootUri: workspaceRootUri })
 				} catch {
+					if (closed) return
 					panel.dispose()
 					await vscode.window.showErrorMessage(t("htmlDocument:reopenError"))
+				} finally {
+					closeSubscription.dispose()
 				}
 			},
 		}),

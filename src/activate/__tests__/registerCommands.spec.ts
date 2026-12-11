@@ -211,6 +211,7 @@ describe("registerCommands", () => {
 		async (command, messages) => {
 			const sidebar = {
 				postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+				waitForWebviewLaunch: vi.fn().mockResolvedValue(true),
 				focusInput: vi.fn().mockResolvedValue(undefined),
 				startBlankTask: vi.fn(),
 				refreshWorkspace: vi.fn(),
@@ -268,15 +269,52 @@ describe("registerCommands", () => {
 		expect(editor[method]).not.toHaveBeenCalled()
 	})
 
+	it("dispatches Accept Input with the focused editor's captured input target", async () => {
+		const target = {
+			kind: "task",
+			taskId: "editor-task",
+			instanceId: "editor-runtime",
+			turnId: "editor-turn",
+			askMessageTs: 12,
+		} as const
+		const editor = {
+			captureNativeChatInputTarget: vi.fn(() => target),
+			postMessageToWebview: vi.fn(),
+		} as unknown as AlphaProvider
+		const sidebar = { postMessageToWebview: vi.fn() } as unknown as AlphaProvider
+		vi.mocked(AlphaProvider.getVisibleInstance).mockReturnValue(editor)
+		registerCommands({
+			context: { subscriptions: [] } as unknown as vscode.ExtensionContext,
+			outputChannel: mockOutputChannel,
+			provider: sidebar,
+		})
+		const callback = vi
+			.mocked(vscode.commands.registerCommand)
+			.mock.calls.find(([id]) => id === "alpha.acceptInput")![1]
+		await callback()
+		expect(editor.captureNativeChatInputTarget).toHaveBeenCalledTimes(1)
+		expect(editor.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
+			type: "acceptInput",
+			nativeChatInputTarget: target,
+		})
+		expect(sidebar.postMessageToWebview).not.toHaveBeenCalled()
+	})
+
 	it.each(["editor", "sidebar"])(
-		"captures the %s task identity when requesting a steering submission",
+		"captures the %s task and turn identity when requesting a steering submission",
 		async (surface) => {
 			const editor = {
-				getActiveTaskId: vi.fn(() => "editor-task"),
+				getActiveTask: vi.fn(() => ({
+					taskId: "editor-task",
+					captureMessageTurn: () => ({ runId: "editor-run", turnId: "editor-turn" }),
+				})),
 				postMessageToWebview: vi.fn(),
 			} as unknown as AlphaProvider
 			const sidebar = {
-				getActiveTaskId: vi.fn(() => "sidebar-task"),
+				getActiveTask: vi.fn(() => ({
+					taskId: "sidebar-task",
+					captureMessageTurn: () => ({ runId: "sidebar-run", turnId: "sidebar-turn" }),
+				})),
 				postMessageToWebview: vi.fn(),
 			} as unknown as AlphaProvider
 			vi.mocked(AlphaProvider.getVisibleInstance).mockReturnValue(editor)
@@ -294,10 +332,29 @@ describe("registerCommands", () => {
 			expect(target.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
 				type: "steerNextQueuedMessage",
 				taskId: `${surface}-task`,
+				expectedTurnId: `${surface}-turn`,
 			})
 			expect(other.postMessageToWebview).not.toHaveBeenCalled()
 		},
 	)
+
+	it("does not dispatch native Steer before the task has a turn identity", async () => {
+		const sidebar = {
+			getActiveTask: () => ({ taskId: "sidebar-task", captureMessageTurn: () => undefined }),
+			getAgentLifecycleSnapshot: vi.fn(),
+			postMessageToWebview: vi.fn(),
+		} as unknown as AlphaProvider
+		registerCommands({
+			context: { subscriptions: [] } as unknown as vscode.ExtensionContext,
+			outputChannel: mockOutputChannel,
+			provider: sidebar,
+		})
+		const callback = vi
+			.mocked(vscode.commands.registerCommand)
+			.mock.calls.find(([id]) => id === "alpha.sendAndSteer")![1]
+		await callback("sidebar")
+		expect(sidebar.postMessageToWebview).not.toHaveBeenCalled()
+	})
 
 	it("reveals Alpha when starting a new chat without a visible view", async () => {
 		const sidebar = {

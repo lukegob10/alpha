@@ -13,6 +13,7 @@ const mockMcpState = vi.hoisted(() => {
 		config: '{"command":"node","args":["server.js"]}',
 		status: "connected",
 		source: "project",
+		projectPath: "/workspace/first",
 		tools: [{ name: "lookup", enabledForPrompt: true, alwaysAllow: false }],
 		resources: [],
 		resourceTemplates: [],
@@ -70,6 +71,7 @@ describe("MCP settings without Marketplace", () => {
 		mockMcpState.alwaysAllowMcp = false
 		mockMcpState.mcpServers.length = 1
 		mockMcpState.mcpServers[0].status = "connected"
+		mockMcpState.mcpServers[0].projectPath = "/workspace/first"
 		delete mockMcpState.mcpServers[0].error
 	})
 
@@ -98,6 +100,28 @@ describe("MCP settings without Marketplace", () => {
 		expect(onMcpEnabledChange).toHaveBeenCalledTimes(1)
 		expect(onMcpEnabledChange).toHaveBeenCalledWith(false)
 		expect(vscode.postMessage).not.toHaveBeenCalled()
+	})
+
+	it("addresses controls to the displayed project and dismisses a stale delete dialog", () => {
+		const element = <McpView mcpEnabled onMcpEnabledChange={vi.fn()} />
+		const { rerender } = render(element)
+		const target = { serverName: "Existing MCP", source: "project", projectPath: "/workspace/first" }
+		fireEvent.click(screen.getByRole("button", { name: "mcp:serverActions.restart" }))
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "restartMcpServer", ...target })
+		fireEvent.click(screen.getByRole("button", { name: "mcp:serverActions.showDetails" }))
+		fireEvent.click(screen.getByRole("switch", { name: "mcp:tool.enable" }))
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({
+			type: "toggleToolEnabledForPrompt",
+			...target,
+			toolName: "lookup",
+			isEnabled: false,
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: "mcp:serverActions.delete" }))
+		expect(screen.getByRole("dialog", { name: "mcp:deleteDialog.title" })).toBeInTheDocument()
+		mockMcpState.mcpServers[0].projectPath = "/workspace/sibling"
+		rerender(<McpView mcpEnabled onMcpEnabledChange={vi.fn()} />)
+		expect(screen.queryByRole("dialog", { name: "mcp:deleteDialog.title" })).not.toBeInTheDocument()
 	})
 
 	it("keeps management and enablement explanations behind contextual help", () => {

@@ -149,6 +149,74 @@ describe("VS Code shell execution ownership", () => {
 		expect(reserved.taskId).toBe("next")
 	})
 
+	it("delivers late background output once after the shell exits with an empty reader", async () => {
+		const shell = await reserve("late-output")
+		const reading = barrier()
+		const drain = barrier()
+		const owned = execution(async function* () {
+			reading.release()
+			await drain.promise
+			yield "\x1b]633;C\x07late output\n"
+		})
+		shell.executeCommand.mockImplementation(() => {
+			shell.start(owned)
+			return owned
+		})
+		const command = shell.terminal.runCommand("same command", callbacks())
+		await reading.promise
+		command.continue()
+		shell.end(owned)
+		expect(shell.terminal.getProcessesWithOutput()).toEqual([])
+		drain.release()
+		await command.waitForOutputFinalization?.()
+
+		expect(shell.terminal.getProcessesWithOutput()).toEqual([command])
+		const receipt = command.captureUnretrievedOutput()
+		expect(receipt.output).toBe("late output\n")
+		receipt.commit()
+		expect(shell.terminal.getProcessesWithOutput()).toEqual([])
+	})
+
+	it("reports a throwing exit observer once and finalizes the reader after its last chunk", async () => {
+		const shell = await reserve("observer-failure")
+		const reading = barrier()
+		const drain = barrier()
+		const owned = execution(async function* () {
+			reading.release()
+			await drain.promise
+			yield "\x1b]633;C\x07last output\n"
+		})
+		shell.executeCommand.mockImplementation(() => {
+			shell.start(owned)
+			return owned
+		})
+		const failure = new Error("exit observer failed")
+		const observed = callbacks()
+		observed.onShellExecutionComplete.mockImplementation(() => {
+			throw failure
+		})
+		const onOutput = vi.fn()
+		const onOutputClosed = vi.fn()
+		const command = shell.terminal.runCommand("same command", { ...observed, onOutput, onOutputClosed })
+		const result = Promise.resolve(command).catch((error: unknown) => error)
+		const onError = vi.fn()
+		command.on("error", onError)
+		await reading.promise
+		try {
+			shell.end(owned)
+			expect(shell.terminal.process).toBeUndefined()
+		} finally {
+			drain.release()
+		}
+		expect(await result).toBe(failure)
+		await command.waitForOutputFinalization?.()
+		expect(onError).toHaveBeenCalledExactlyOnceWith(failure)
+		expect(observed.onCompleted).not.toHaveBeenCalled()
+		expect(onOutput).toHaveBeenCalledOnce()
+		expect(onOutputClosed).toHaveBeenCalledOnce()
+		expect(command.listenerCount("shell_execution_complete")).toBe(0)
+	})
+
 	it("keeps an accepted command's terminal reserved when the start stream never arrives", async () => {
 		const shell = await reserve("missing-stream")
 		const owned = execution(async function* () {})

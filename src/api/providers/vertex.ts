@@ -1,6 +1,6 @@
 import {
 	type ModelInfo,
-	type VertexModelId,
+	getVertexCatalogId,
 	vertexDefaultModelId,
 	vertexModels,
 	validateOptionalOutputTokenLimit,
@@ -20,14 +20,16 @@ export class VertexHandler extends GeminiTransportHandler implements SingleCompl
 	}
 
 	override getModel() {
-		const modelId = this.options.apiModelId
-		let id: string = modelId && modelId in vertexModels ? (modelId as VertexModelId) : vertexDefaultModelId
-		let info: ModelInfo = vertexModels[id as VertexModelId]
+		const modelId = this.options.apiModelId?.trim()
+		const normalizedId = modelId?.toLowerCase()
+		const catalogId = getVertexCatalogId(normalizedId)
+		let id: string = catalogId ?? vertexDefaultModelId
+		let info: ModelInfo = vertexModels[catalogId ?? vertexDefaultModelId]
 
 		// Keep newly-released Gemini model IDs usable before the static model catalog is updated.
 		// Falling back to the default Claude ID would route a Gemini request through the Gemini handler
 		// with a Claude model name, which Vertex rejects as an invalid request.
-		if (modelId?.startsWith("gemini-") && !(modelId in vertexModels)) {
+		if (!catalogId && modelId && normalizedId?.startsWith("gemini")) {
 			id = modelId
 			// Keep the catalog row's conservative transport/context metadata, but
 			// never clone its sampling or reasoning contract onto an unknown model. A newly

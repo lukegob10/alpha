@@ -94,4 +94,28 @@ describe("conversation rewind write-ahead receipt", () => {
 			expect(await fs.readFile(receiptPath(), "utf8")).toBe(contents)
 		}
 	})
+
+	it.each([{ text: 42 }, { partial: "false" }])(
+		"rejects pending UI rows the reopened task cannot read: %j",
+		async (fields) => {
+			const record = await store().begin(uiMessages, apiHistory)
+			const contents = JSON.stringify({
+				...record,
+				pending: { uiMessages: [uiMessages[0], { ...uiMessages[0], ...fields }], apiHistory },
+			})
+			await fs.writeFile(receiptPath(), contents)
+			await expect(store().read()).rejects.toThrow()
+			expect(await fs.readFile(receiptPath(), "utf8")).toBe(contents)
+		},
+	)
+
+	it("retains unknown historical UI variants and fields in pending receipts", async () => {
+		const record = await store().begin(uiMessages, apiHistory)
+		const historical = { ts: 2, type: "say", say: "retired-message", extra: ["keep"] }
+		await fs.writeFile(
+			receiptPath(),
+			JSON.stringify({ ...record, pending: { uiMessages: [historical], apiHistory } }),
+		)
+		expect((await store().read())?.pending?.uiMessages).toEqual([historical])
+	})
 })

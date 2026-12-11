@@ -17,6 +17,14 @@ describe("message turn attribution", () => {
 		expect(alphaMessageSchema.parse(JSON.parse(JSON.stringify(legacy)))).toEqual(legacy)
 	})
 
+	test("retains assistant text identity and phase without exposing opaque provider state in the transcript", () => {
+		const message = { type: "say", say: "text", ts: 2, text: "Result" }
+		const identity = { id: "item", phase: "partial_answer", outputIndex: 0 }
+		expect(
+			alphaMessageSchema.parse({ ...message, assistantMessage: { ...identity, providerItem: "private" } }),
+		).toEqual({ ...message, assistantMessage: identity })
+	})
+
 	test("round trips canonical membership, input roles, and terminal boundaries", () => {
 		const identity = { runId: "run-1", turnId: "turn-1" }
 		const messages = [

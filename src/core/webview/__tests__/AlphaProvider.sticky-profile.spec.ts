@@ -8,6 +8,7 @@ import { ContextProxy } from "../../config/ContextProxy"
 import { Task } from "../../task/Task"
 import type { HistoryItem, WebviewMessage } from "@alpha-code/types"
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
+import { t } from "../../../i18n"
 
 vi.mock("vscode", () => ({
 	ExtensionContext: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock("vscode", () => ({
 		onDidChangeConfiguration: vi.fn().mockImplementation(() => ({
 			dispose: vi.fn(),
 		})),
+		onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		onDidSaveTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
 		onDidChangeTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
 		onDidOpenTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
@@ -461,29 +463,35 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 			vi.spyOn(provider.taskHistoryStore, "renameProviderProfile").mockImplementation(patchHistory)
 		})
 
+		const mockSettingsImport = () => {
+			const filePath = "/test/import-settings.json"
+			const selection = [{ fsPath: filePath } as vscode.Uri]
+			vi.mocked(vscode.window.showOpenDialog).mockResolvedValue(selection)
+			const readFile = vi.mocked(fs.readFile)
+			const fallbackRead = readFile.getMockImplementation()!
+			readFile.mockImplementation(async (file, options) =>
+				file === filePath
+					? JSON.stringify({
+							providerProfiles: {
+								currentApiConfigName: "saved",
+								apiConfigs: {
+									saved: {
+										id: "saved-id",
+										apiProvider: "openai",
+										openAiModelId: "imported-model",
+									},
+								},
+							},
+						})
+					: fallbackRead(file, options),
+			)
+			return { selection, restore: () => readFile.mockImplementation(fallbackRead) }
+		}
+
 		it.each(["activate", "save"] as const)(
 			"finishes settings import projections before a queued profile %s",
 			async (mutation) => {
-				const filePath = "/test/import-settings.json"
-				vi.mocked(vscode.window.showOpenDialog).mockResolvedValue([{ fsPath: filePath } as vscode.Uri])
-				const readFile = vi.mocked(fs.readFile)
-				const fallbackRead = readFile.getMockImplementation()!
-				readFile.mockImplementation(async (file, options) =>
-					file === filePath
-						? JSON.stringify({
-								providerProfiles: {
-									currentApiConfigName: "saved",
-									apiConfigs: {
-										saved: {
-											id: "saved-id",
-											apiProvider: "openai",
-											openAiModelId: "imported-model",
-										},
-									},
-								},
-							})
-						: fallbackRead(file, options),
-				)
+				const { restore } = mockSettingsImport()
 				let release!: () => void
 				let enter!: () => void
 				const held = new Promise<void>((resolve) => (release = resolve))
@@ -520,7 +528,7 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 					release()
 				}
 				await Promise.all([importing, changing])
-				readFile.mockImplementation(fallbackRead)
+				restore()
 				expect(activationsWhileHeld).toBe(0)
 				expect(savesWhileHeld).toBe(0)
 				expect(provider.contextProxy.getValue("currentApiConfigName")).toBe(
@@ -539,6 +547,79 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 				}
 			},
 		)
+
+		it.each(["picker", "notification"] as const)(
+			"allows another profile activation while the import %s is open",
+			async (stage) => {
+				const { selection, restore } = mockSettingsImport()
+				let release!: () => void
+				let enter!: () => void
+				const held = new Promise<void>((resolve) => (release = resolve))
+				const started = new Promise<void>((resolve) => (enter = resolve))
+				if (stage === "picker") {
+					vi.mocked(vscode.window.showOpenDialog).mockImplementationOnce(async () => {
+						enter()
+						await held
+						return selection
+					})
+				} else {
+					vi.mocked(vscode.window.showInformationMessage).mockImplementationOnce(async () => {
+						enter()
+						await held
+						return undefined
+					})
+				}
+				let importFinished = false
+				const importing = provider.importSettings().then(() => {
+					importFinished = true
+				})
+				await Promise.race([
+					started,
+					importing.then(() => {
+						throw new Error(`Settings import did not reach its ${stage}`)
+					}),
+				])
+				const activate = vi.spyOn(provider.providerSettingsManager, "activateProfile")
+				const changing = provider.activateProviderProfile({ id: "other-id" })
+				let callsWhileOpen: number
+				let finishedWhileOpen: boolean
+				try {
+					await new Promise<void>((resolve) => setImmediate(resolve))
+					callsWhileOpen = activate.mock.calls.length
+					finishedWhileOpen = importFinished
+				} finally {
+					release()
+				}
+				await Promise.all([importing, changing])
+				restore()
+				expect(callsWhileOpen).toBe(1)
+				expect(finishedWhileOpen).toBe(stage === "notification")
+				expect(provider.contextProxy.getValue("currentApiConfigName")).toBe(
+					stage === "picker" ? "saved" : "other",
+				)
+			},
+		)
+
+		it("reports a view refresh problem separately from a committed settings import", async () => {
+			const { restore } = mockSettingsImport()
+			const log = vi.spyOn(provider, "log")
+			vi.mocked(provider.postStateToWebview).mockRejectedValueOnce(new Error("private projection failure"))
+			try {
+				await expect(provider.importSettings()).resolves.toBeUndefined()
+			} finally {
+				restore()
+			}
+			await expect(provider.providerSettingsManager.getProfile({ id: "saved-id" })).resolves.toMatchObject({
+				openAiModelId: "imported-model",
+			})
+			expect(provider.contextProxy.getValue("openAiModelId")).toBe("imported-model")
+			expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+				`${t("common:info.settings_imported")} ${t("common:info.settings_import_view_refresh_failed")}`,
+			)
+			expect(vscode.window.showErrorMessage).not.toHaveBeenCalled()
+			expect(log).toHaveBeenCalledWith("[SettingsImport] state_publication_failed")
+			expect(JSON.stringify(log.mock.calls)).not.toContain("private projection failure")
+		})
 
 		it("renames foreground, background and saved task identity without changing handlers, settings, secrets or child routes", async () => {
 			const foreground = taskFixture("foreground")
@@ -668,6 +749,43 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 			}
 		})
 
+		it("applies a queued Settings save to the task and mode that received it", async () => {
+			const original = Object.assign(taskFixture("original"), { taskMode: "architect" })
+			const successor = Object.assign(taskFixture("successor"), { taskMode: "code" })
+			await provider.addTaskToStack(original as unknown as Task)
+			await provider.taskHistoryStore.upsert(history(original.taskId))
+			let release!: () => void
+			Object.assign(provider, { webviewMessageQueue: new Promise<void>((resolve) => (release = resolve)) })
+			let receive!: (message: WebviewMessage) => Promise<void>
+			Reflect.get(provider, "setWebviewMessageListener").call(provider, {
+				onDidReceiveMessage(listener: typeof receive) {
+					receive = listener
+					return { dispose: vi.fn() }
+				},
+			})
+			const configuration = { ...savedSettings, openAiModelId: "queued-profile" }
+			const save = receive({
+				type: "upsertApiConfiguration",
+				requestId: "queued-save",
+				apiConfigurationId: "other-id",
+				apiConfiguration: configuration,
+			})
+			try {
+				await provider.addTaskToStack(successor as unknown as Task)
+			} finally {
+				release()
+			}
+			await save
+
+			expect(await provider.providerSettingsManager.getProfile({ id: "other-id" })).toMatchObject(configuration)
+			expect(await provider.providerSettingsManager.getModeConfigId("architect")).toBe("other-id")
+			expect(await provider.providerSettingsManager.getModeConfigId("code")).toBe("saved-id")
+			expect(original.updateApiConfiguration).toHaveBeenCalledExactlyOnceWith(configuration)
+			expect(provider.taskHistoryStore.get(original.taskId)?.apiConfigName).toBe("other")
+			expect(successor.updateApiConfiguration).not.toHaveBeenCalled()
+			expect(successor.setTaskApiConfigName).not.toHaveBeenCalled()
+		})
+
 		it("saves a stale sibling draft by stable ID after the rename's held projection without recreating the old name", async () => {
 			const peer = await createSibling()
 			try {
@@ -720,7 +838,7 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 					id: "saved-id",
 					name: "renamed",
 				})
-				expect(saveConfig).toHaveBeenCalledExactlyOnceWith({ id: "saved-id" }, draft)
+				expect(saveConfig).toHaveBeenCalledExactlyOnceWith({ id: "saved-id" }, draft, { activate: true })
 				expect(acknowledgement).toHaveBeenCalledExactlyOnceWith({
 					type: "apiConfigurationSaved",
 					apiConfigurationSaveResult: {
@@ -733,7 +851,8 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 				expect(peer.contextProxy.getValue("currentApiConfigName")).toBe("renamed")
 				expect(task.taskApiConfigName).toBe("renamed")
 				expect(peer.taskHistoryStore.get(task.taskId)?.apiConfigName).toBe("renamed")
-				expect(task.updateApiConfiguration).toHaveBeenCalledExactlyOnceWith(draft)
+				const { id: _draftId, ...configuration } = draft
+				expect(task.updateApiConfiguration).toHaveBeenCalledExactlyOnceWith(configuration)
 				expect(await peer.providerSettingsManager.getModeConfigId("code")).toBe("saved-id")
 			} finally {
 				await peer.dispose()
@@ -1545,9 +1664,15 @@ describe("AlphaProvider - Sticky Provider Profile", () => {
 
 			await provider.createTaskWithHistoryItem(historyItem)
 
-			expect(activateProviderProfileSpy).toHaveBeenCalledWith(
-				{ name: "mode-profile" },
-				{ persistTaskHistory: false, notifyWebview: false },
+			expect(activateProviderProfileSpy).not.toHaveBeenCalled()
+			expect(vi.mocked(Task)).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					taskApiConfigName: "mode-profile",
+					apiConfiguration: expect.objectContaining({
+						apiProvider: "vertex",
+						vertexJsonCredentials: "mode-key",
+					}),
+				}),
 			)
 		})
 

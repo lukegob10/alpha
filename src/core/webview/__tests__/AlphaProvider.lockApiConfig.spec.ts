@@ -3,6 +3,7 @@
 import * as vscode from "vscode"
 import { AlphaProvider } from "../AlphaProvider"
 import { ContextProxy } from "../../config/ContextProxy"
+import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
 
 vi.mock("vscode", () => ({
 	ExtensionContext: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock("vscode", () => ({
 		onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
 	},
 	workspace: {
+		onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		getConfiguration: vi.fn().mockReturnValue({
 			get: vi.fn().mockReturnValue([]),
 			update: vi.fn(),
@@ -249,6 +251,9 @@ describe("AlphaProvider - Lock API Config Across Modes", () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks()
+		vi.spyOn(AgentControlStore, "forGlobalStorage").mockImplementation(
+			() => new AgentControlStore(new InMemoryAgentControlPersistence()),
+		)
 
 		const globalState: Record<string, unknown> = {
 			mode: "code",

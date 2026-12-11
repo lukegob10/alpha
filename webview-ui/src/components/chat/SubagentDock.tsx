@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useState } from "react"
+import { memo, useId, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Bot, ChevronDown, ChevronUp, ShieldAlert } from "lucide-react"
 
@@ -140,6 +140,7 @@ export const SubagentDock = memo(function SubagentDock({
 	const { t } = useTranslation("chat")
 	const [dockState, setDockState] = useState<"unopened" | "open" | "closed">("unopened")
 	const expanded = dockState === "open"
+	const toggleRef = useRef<HTMLButtonElement>(null)
 	const rowsId = useId()
 	const countId = useId()
 	const runningId = useId()
@@ -286,31 +287,27 @@ export const SubagentDock = memo(function SubagentDock({
 
 	return (
 		<section
-			className="subagent-dock mx-auto mb-2 box-border min-w-0 self-center rounded-xl border border-[var(--border-subtle)] bg-[var(--chat-surface)] p-1 text-[length:var(--chat-ui-font-size,13px)]"
+			className="subagent-dock relative mx-auto mb-2 box-border min-w-0 self-center rounded-xl border border-[var(--border-subtle)] bg-[var(--chat-surface)] p-1 text-[length:var(--chat-ui-font-size,13px)]"
 			style={{ width: 272, maxWidth: "100%" }}
 			aria-label={t("subagentDock.title")}
-			hidden={!isVisible}>
-			<div
-				id={rowsId}
-				hidden={!expanded}
-				className="max-h-[min(240px,32vh)] min-w-0 space-y-0.5 overflow-x-hidden overflow-y-auto pb-1">
-				{dockState !== "unopened" && (
-					<SubagentDockBody
-						key={parentTaskId}
-						groups={displayGroups}
-						parentTaskId={parentTaskId}
-						projection={projection}
-						liveTasksById={liveTasksById}
-						onShowTask={onShowTask}
-						projectedNodesByTaskId={projectedNodesByTaskId}
-						groupedTaskIds={groupedTaskIds}
-						inputTaskIds={inputTaskIds}
-						approvalTaskIds={approvalTaskIds}
-						isVisible={isVisible && expanded}
-					/>
-				)}
-			</div>
+			hidden={!isVisible}
+			onKeyDown={(event) => {
+				if (
+					!expanded ||
+					event.key !== "Escape" ||
+					event.defaultPrevented ||
+					!(event.target instanceof Node) ||
+					!event.currentTarget.contains(event.target)
+				) {
+					return
+				}
+				event.preventDefault()
+				event.stopPropagation()
+				setDockState("closed")
+				toggleRef.current?.focus({ preventScroll: true })
+			}}>
 			<button
+				ref={toggleRef}
 				type="button"
 				className="flex min-h-7 w-full items-center gap-2 rounded-lg border-0 bg-transparent px-1.5 py-1 text-left text-inherit hover:bg-[var(--alpha-accent-soft)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-vscode-focusBorder"
 				aria-label={t(expanded ? "subagentDock.collapse" : "subagentDock.expand")}
@@ -347,6 +344,26 @@ export const SubagentDock = memo(function SubagentDock({
 					<ChevronUp className="size-3 shrink-0" aria-hidden="true" />
 				)}
 			</button>
+			<div
+				id={rowsId}
+				hidden={!expanded}
+				className="surface-overlay absolute inset-x-0 bottom-full z-10 mb-1 max-h-[min(240px,32vh)] min-w-0 space-y-0.5 overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl p-1">
+				{dockState !== "unopened" && (
+					<SubagentDockBody
+						key={parentTaskId}
+						groups={displayGroups}
+						parentTaskId={parentTaskId}
+						projection={projection}
+						liveTasksById={liveTasksById}
+						onShowTask={onShowTask}
+						projectedNodesByTaskId={projectedNodesByTaskId}
+						groupedTaskIds={groupedTaskIds}
+						inputTaskIds={inputTaskIds}
+						approvalTaskIds={approvalTaskIds}
+						isVisible={isVisible && expanded}
+					/>
+				)}
+			</div>
 		</section>
 	)
 })

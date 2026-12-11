@@ -3,6 +3,7 @@ import * as path from "path"
 
 import * as vscode from "vscode"
 import { isBinaryFile } from "isbinaryfile"
+import { t } from "../../i18n"
 
 import {
 	mentionRegexGlobal,
@@ -38,6 +39,10 @@ export async function openMention(cwd: string, mention?: string): Promise<void> 
 	}
 
 	const ticketLocator = getTicketMentionLocator(mention)
+	if (!cwd && (ticketLocator || mention.startsWith("/"))) {
+		void vscode.window.showErrorMessage(t("common:errors.no_workspace"))
+		return
+	}
 	if (ticketLocator) {
 		const store = await TicketStore.forWorkspace(cwd)
 		const ticket = await store.read(ticketLocator)
@@ -47,9 +52,9 @@ export async function openMention(cwd: string, mention?: string): Promise<void> 
 		const relPath = unescapeSpaces(mention.slice(1))
 		const absPath = path.resolve(cwd, relPath)
 		if (mention.endsWith("/")) {
-			vscode.commands.executeCommand("revealInExplorer", vscode.Uri.file(absPath))
+			await vscode.commands.executeCommand("revealInExplorer", vscode.Uri.file(absPath))
 		} else {
-			openFile(absPath)
+			await openFile(absPath, { literalPath: true })
 		}
 	} else if (mention === "problems") {
 		vscode.commands.executeCommand("workbench.actions.view.problems")
@@ -313,23 +318,26 @@ export async function parseMentions(
 			}
 		} else if (mention === "git-changes") {
 			try {
-				const workingState = await getWorkingState(cwd)
+				const workingState = await getWorkingState(cwd, signal)
 				parsedText += `\n\n<git_working_state>\n${workingState}\n</git_working_state>`
 			} catch (error) {
+				signal?.throwIfAborted()
 				parsedText += `\n\n<git_working_state>\nError fetching working state: ${error.message}\n</git_working_state>`
 			}
 		} else if (/^[a-f0-9]{7,40}$/.test(mention)) {
 			try {
-				const commitInfo = await getCommitInfo(mention, cwd)
+				const commitInfo = await getCommitInfo(mention, cwd, signal)
 				parsedText += `\n\n<git_commit hash="${mention}">\n${commitInfo}\n</git_commit>`
 			} catch (error) {
+				signal?.throwIfAborted()
 				parsedText += `\n\n<git_commit hash="${mention}">\nError fetching commit info: ${error.message}\n</git_commit>`
 			}
 		} else if (mention === "terminal") {
 			try {
-				const terminalOutput = await getLatestTerminalOutput()
+				const terminalOutput = await getLatestTerminalOutput(signal)
 				parsedText += `\n\n<terminal_output>\n${terminalOutput}\n</terminal_output>`
 			} catch (error) {
+				signal?.throwIfAborted()
 				parsedText += `\n\n<terminal_output>\nError fetching terminal output: ${error.message}\n</terminal_output>`
 			}
 		}
@@ -529,50 +537,61 @@ async function getWorkspaceProblems(cwd: string, maxDiagnosticMessages: number =
  * Gets the contents of the active terminal
  * @returns The terminal contents as a string
  */
-export async function getLatestTerminalOutput(): Promise<string> {
-	if (!vscode.window.activeTerminal) {
-		return ""
-	}
+export async function getLatestTerminalOutput(signal?: AbortSignal): Promise<string> {
+	signal?.throwIfAborted()
+	const terminal = vscode.window.activeTerminal
+	if (!terminal) return ""
 
-	const originalClipboard = await vscode.env.clipboard.readText()
+	const clipboard = vscode.env.clipboard
+	const originalClipboard = await clipboard.readText()
+	signal?.throwIfAborted()
+	if (vscode.window.activeTerminal !== terminal) return ""
 	let copiedClipboard: string | undefined
 
+	await vscode.commands.executeCommand("workbench.action.terminal.selectAll")
 	try {
-		// Select terminal content
-		await vscode.commands.executeCommand("workbench.action.terminal.selectAll")
-
-		try {
-			await vscode.commands.executeCommand("workbench.action.terminal.copySelection")
-		} finally {
-			await vscode.commands.executeCommand("workbench.action.terminal.clearSelection")
-		}
-
-		copiedClipboard = await vscode.env.clipboard.readText()
-		if (copiedClipboard === originalClipboard) {
-			return ""
-		}
-
-		let terminalContents = copiedClipboard.trim()
-		// Clean up command separation
-		const lines = terminalContents.split("\n")
-		const lastLine = lines.pop()?.trim()
-
-		if (lastLine) {
-			let i = lines.length - 1
-
-			while (i >= 0 && !lines[i].trim().startsWith(lastLine)) {
-				i--
-			}
-
-			terminalContents = lines.slice(Math.max(i, 0)).join("\n")
-		}
-
-		return terminalContents
+		signal?.throwIfAborted()
+		if (vscode.window.activeTerminal !== terminal) return ""
+		await vscode.commands.executeCommand("workbench.action.terminal.copySelection")
+		signal?.throwIfAborted()
+		const contents = await clipboard.readText()
+		signal?.throwIfAborted()
+		copiedClipboard = contents
 	} finally {
-		if (copiedClipboard !== originalClipboard) {
-			await vscode.env.clipboard.writeText(originalClipboard)
+		try {
+			if (vscode.window.activeTerminal === terminal) {
+				await vscode.commands.executeCommand("workbench.action.terminal.clearSelection")
+			}
+		} finally {
+			// Copy only warrants restoration while the clipboard still holds what we captured.
+			if (
+				copiedClipboard !== undefined &&
+				copiedClipboard !== originalClipboard &&
+				(await clipboard.readText()) === copiedClipboard
+			) {
+				await clipboard.writeText(originalClipboard)
+			}
 		}
 	}
+
+	signal?.throwIfAborted()
+	if (copiedClipboard === originalClipboard) return ""
+	let terminalContents = copiedClipboard.trim()
+	// Clean up command separation
+	const lines = terminalContents.split("\n")
+	const lastLine = lines.pop()?.trim()
+
+	if (lastLine) {
+		let i = lines.length - 1
+
+		while (i >= 0 && !lines[i].trim().startsWith(lastLine)) {
+			i--
+		}
+
+		terminalContents = lines.slice(Math.max(i, 0)).join("\n")
+	}
+
+	return terminalContents
 }
 
 // Export processUserContentMentions from its own file

@@ -103,13 +103,14 @@ export function validateWorkerClaims(
 	assert.equal(values.length, 2)
 	const claims = values.map((value, index) => {
 		const item = record(value)
-		const role = index === 0 ? "a" : "b"
+		const role: Role = index === 0 ? "a" : "b"
 		assert.deepEqual(validateWorkerIdentity(item, manifest, role), roots[index])
 		assert.deepEqual(validateWorkerResult(item.result, roots[0]!), result)
 		assert.equal(item.claimId, `${manifest.nonce}-worker-${role}`)
-		assert.ok(["claimed", "empty", "ownership_denied"].includes(String(item.outcome)))
-		assert.deepEqual(item.eventIds, item.outcome === "claimed" ? [result.eventId] : [])
-		return { role: role as Role, claimId: String(item.claimId), outcome: String(item.outcome) }
+		const { outcome } = item
+		assert.ok(outcome === "claimed" || outcome === "empty" || outcome === "ownership_denied")
+		assert.deepEqual(item.eventIds, outcome === "claimed" ? [result.eventId] : [])
+		return { role, claimId: item.claimId, outcome }
 	})
 	assert.equal(claims.filter((item) => item.outcome === "claimed").length, 1)
 	return claims

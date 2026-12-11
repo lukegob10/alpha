@@ -22,8 +22,10 @@ export const WINDOW_SHADE_SETTINGS = {
 export const SCROLL_SNAP_TOLERANCE = 20
 
 const CHAT_TRANSCRIPT_SCROLLER_SELECTOR = '[data-chat-transcript-scroller="true"]'
-const MAX_HIGHLIGHT_CHARACTERS = 100_000
-const MAX_HIGHLIGHT_LINES = 1_000
+// Shiki tokenization and React conversion run synchronously on the webview thread.
+const MAX_HIGHLIGHT_CHARACTERS = 4_000
+const MAX_HIGHLIGHT_LINES = 100
+const MAX_HIGHLIGHT_ESTIMATED_TOKENS = 350
 
 type SyntaxTheme = "github-light" | "github-dark"
 
@@ -224,7 +226,9 @@ const CodeBlock = memo(
 			syntaxTheme !== undefined &&
 			!partial &&
 			sourceText.length <= MAX_HIGHLIGHT_CHARACTERS &&
-			sourceText.split("\n", MAX_HIGHLIGHT_LINES + 1).length <= MAX_HIGHLIGHT_LINES
+			sourceText.split("\n", MAX_HIGHLIGHT_LINES + 1).length <= MAX_HIGHLIGHT_LINES &&
+			// Count word runs and punctuation so short, dense blocks can also bypass tokenization.
+			(sourceText.match(/[\p{L}\p{N}_$]+|[^\s]/gu)?.length ?? 0) <= MAX_HIGHLIGHT_ESTIMATED_TOKENS
 		const fallback = (
 			<pre style={{ padding: 0, margin: 0 }}>
 				<code className={`hljs language-${currentLanguage || "txt"}`}>{sourceText}</code>
@@ -238,8 +242,6 @@ const CodeBlock = memo(
 				? highlightedCode.node
 				: fallback
 
-		// Streaming and oversized fences stay complete plain text; tokenizing them
-		// can create hundreds of thousands of syntax nodes on the renderer thread.
 		useEffect(() => {
 			if (!shouldHighlight || !syntaxTheme) return
 			let cancelled = false

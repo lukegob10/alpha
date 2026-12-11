@@ -25,7 +25,7 @@ async function startWorker(
 	const fixture = await createManagedPublicLifecycleHarness()
 	fixtures.push(fixture)
 	fixture.settings.approvalMode = approvalMode
-	fixture.root.setTaskApprovalMode(approvalMode)
+	await expect(fixture.root.setTaskApprovalMode(approvalMode, { waitForPersistence: true })).resolves.toBe(true)
 	await fs.mkdir(path.join(fixture.root.cwd, "docs"))
 	for (const [relativePath, content] of Object.entries(options.initialFiles ?? {})) {
 		const absolutePath = path.join(fixture.root.cwd, relativePath)
@@ -238,7 +238,7 @@ describe("interrupted Worker recovery integration", () => {
 		"retains partial effects captured under %s without widening to later Full Access",
 		async (approvalMode) => {
 			const fixture = await startWorker(approvalMode)
-			fixture.root.setTaskApprovalMode("bypass")
+			await expect(fixture.root.setTaskApprovalMode("bypass", { waitForPersistence: true })).resolves.toBe(true)
 			expect(fixture.runs.interrupt(fixture.child.taskId)).toBe(true)
 
 			const result = await fixture.finish()
@@ -259,7 +259,7 @@ describe("interrupted Worker recovery integration", () => {
 		"retains interrupted Full Access work when the parent task narrows to %s",
 		async (approvalMode) => {
 			const fixture = await startWorker("bypass")
-			fixture.root.setTaskApprovalMode(approvalMode)
+			await expect(fixture.root.setTaskApprovalMode(approvalMode, { waitForPersistence: true })).resolves.toBe(true)
 			expect(fixture.runs.interrupt(fixture.child.taskId)).toBe(true)
 
 			const result = await fixture.finish()
@@ -313,11 +313,11 @@ describe("interrupted Worker recovery integration", () => {
 
 	it("does not infer joined writes from an unloaded interrupted child's durable status", async () => {
 		const fixture = await startWorker("bypass")
-		fixture.root.setTaskApprovalMode("auto")
+		await expect(fixture.root.setTaskApprovalMode("auto", { waitForPersistence: true })).resolves.toBe(true)
 		expect(fixture.runs.interrupt(fixture.child.taskId)).toBe(true)
 		await fixture.finish()
 		await fixture.provider.removeTaskFromStack({ taskId: fixture.child.taskId })
-		fixture.root.setTaskApprovalMode("bypass")
+		await expect(fixture.root.setTaskApprovalMode("bypass", { waitForPersistence: true })).resolves.toBe(true)
 
 		await fixture.provider.autoApplyPendingSubagentChangeSets(fixture.root.taskId)
 
@@ -524,7 +524,7 @@ describe("Worker apply authority at the native Git effect", () => {
 			if (route === "manual") {
 				fixture.root.setTaskApprovalMode("ask")
 				await fixture.finish()
-				fixture.root.setTaskApprovalMode("bypass")
+				await expect(fixture.root.setTaskApprovalMode("bypass", { waitForPersistence: true })).resolves.toBe(true)
 			}
 			// Keep native Git and its captured-patch proof real; revoke only after the
 			// owned scratch-index apply has finished and before the parent effect starts.

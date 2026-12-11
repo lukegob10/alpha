@@ -1,6 +1,13 @@
 import type { Socket } from "node:net"
 
-import { IpcMessageType, IpcOrigin, TaskCommandName, type ExecutionIdentity } from "@alpha-code/types"
+import {
+	AlphaCodeEventName,
+	IpcMessageType,
+	IpcOrigin,
+	TaskCommandName,
+	type ExecutionIdentity,
+	type IpcMessage,
+} from "@alpha-code/types"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 type BackendHandler = (...args: unknown[]) => void
@@ -131,7 +138,7 @@ describe("IpcServer disposal", () => {
 			}
 		},
 	)
-	it("sends the observed installation receipt only after capture completes", async () => {
+	it("skips empty broadcasts and delivers events during connection identity capture", async () => {
 		const identity: ExecutionIdentity = {
 			schemaVersion: 1,
 			hostVersion: "1.125.0",
@@ -147,20 +154,39 @@ describe("IpcServer disposal", () => {
 		})
 		const server = new IpcServer("test.sock", vi.fn(), () => captured)
 		const socket = createSocket()
+		const event: IpcMessage = {
+			type: IpcMessageType.TaskEvent,
+			origin: IpcOrigin.Server,
+			data: { eventName: AlphaCodeEventName.TaskStarted, payload: ["task"] },
+		}
 		server.listen()
-		mocks.emitBackend("connect", socket)
-		expect(mocks.backendServer.emit).not.toHaveBeenCalled()
-		resolve(identity)
-		await captured
-		expect(mocks.backendServer.emit).toHaveBeenCalledWith(
-			socket,
-			"message",
-			expect.objectContaining({
-				type: IpcMessageType.Ack,
-				data: expect.objectContaining({ executionIdentity: identity, pid: process.pid }),
-			}),
-		)
-		server.dispose()
+		try {
+			server.broadcast(event)
+			expect(mocks.backendServer.broadcast).not.toHaveBeenCalled()
+
+			mocks.emitBackend("connect", socket)
+			expect(mocks.backendServer.emit).not.toHaveBeenCalled()
+			server.broadcast(event)
+			expect(mocks.backendServer.broadcast).toHaveBeenCalledExactlyOnceWith("message", event)
+
+			resolve(identity)
+			await captured
+			expect(mocks.backendServer.emit).toHaveBeenCalledWith(
+				socket,
+				"message",
+				expect.objectContaining({
+					type: IpcMessageType.Ack,
+					data: expect.objectContaining({ executionIdentity: identity, pid: process.pid }),
+				}),
+			)
+
+			mocks.emitBackend("socket.disconnected", socket)
+			server.broadcast(event)
+			expect(mocks.backendServer.broadcast).toHaveBeenCalledOnce()
+		} finally {
+			resolve(identity)
+			server.dispose()
+		}
 	})
 
 	it.each(["disconnect", "dispose"])("discards a delayed identity after %s", async (ending) => {

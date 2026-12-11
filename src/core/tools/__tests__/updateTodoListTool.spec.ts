@@ -45,6 +45,31 @@ describe("TODO approval isolation", () => {
 		expect(callbacks.handleError).not.toHaveBeenCalled()
 	})
 
+	it("accepts an edit to just one of two identical plan steps", async () => {
+		const { task, callbacks } = harness()
+		let editAccepted = false
+		callbacks.askApproval.mockImplementation(async (_kind, message) => {
+			const { approvalId, todos } = JSON.parse(message!) as { approvalId: string; todos: TodoItem[] }
+			editAccepted = setPendingTodoList(task, {
+				approvalId,
+				todos: [todos[0], { ...todos[1], content: "Run integration tests" }],
+			})
+			return true
+		})
+		await updateTodoListTool.execute(
+			{
+				plan: [
+					{ step: "Run tests", status: "pending" },
+					{ step: "Run tests", status: "pending" },
+				],
+			},
+			task,
+			callbacks,
+		)
+		expect(editAccepted).toBe(true)
+		expect(task.todoList?.map(({ content }) => content)).toEqual(["Run tests", "Run integration tests"])
+	})
+
 	it.each(["denied", "cancelled", "task-aborted", "error"] as const)(
 		"discards pending edits after %s",
 		async (outcome) => {

@@ -16,7 +16,7 @@ import type {
 	AlphaTerminalProcess,
 	ExitCodeDetails,
 } from "../../../integrations/terminal/types"
-import type { Task } from "../../task/Task"
+import { Task } from "../../task/Task"
 import type { ToolCallbacks } from "../BaseTool"
 
 const fsMocks = vitest.hoisted(() => ({ access: vitest.fn(), realpath: vitest.fn() }))
@@ -522,6 +522,7 @@ describe("executeCommand", () => {
 			vitest.useFakeTimers()
 			mockTask.taskKind = "subagent"
 			mockTask.subagentRole = "worker"
+			mockTerminal.running = true
 			const emitter = new EventEmitter()
 			let resolveProcess!: () => void
 			const promise = new Promise<void>((resolve) => (resolveProcess = resolve))
@@ -812,12 +813,14 @@ describe("executeCommand", () => {
 			catch: promise.catch.bind(promise),
 			finally: promise.finally.bind(promise),
 		}) as any
-		backgroundProcess.continue = vitest.fn()
+		backgroundProcess.continue = vitest.fn(resolveProcess)
 		mockTask.ask = vitest.fn().mockResolvedValue({ response: "messageResponse" })
+		mockTerminal.taskId = mockTask.taskId
+		mockTerminal.running = true
+		mockTerminal.process = backgroundProcess
 		mockTerminal.runCommand.mockImplementation((_command: string, callbacks: AlphaTerminalCallbacks) => {
-			setTimeout(async () => {
-				await callbacks.onLine("untracked output", backgroundProcess)
-				resolveProcess()
+			setTimeout(() => {
+				callbacks.onLine("untracked output", backgroundProcess)
 			}, 0)
 			return backgroundProcess
 		})
@@ -1143,19 +1146,28 @@ describe("executeCommand", () => {
 				executionId: "other-execution",
 				isSettled: true,
 			}) as AlphaTerminalProcess
+			vitest
+				.mocked(TerminalRegistry.getTerminals)
+				.mockImplementation((busy, taskId) => (busy && taskId === mockTask.taskId ? [mockTerminal] : []))
 			const otherSessionId = commandSessionRegistry.register(otherTask, otherProcess)
-			const evidence = { toolCallId: "feedback-result-call", executionId: "", status: "running" }
+			// Admission replaces the provisional approval identity with the physical process identity.
+			Object.assign(mockTask, {
+				cwd: process.cwd(),
+				commandExecutionEvidence: new Map(),
+				beginCommandExecution: Task.prototype.beginCommandExecution,
+				admitCommandExecution: Task.prototype.admitCommandExecution,
+				getCommandExecutionEvidence: Task.prototype.getCommandExecutionEvidence,
+				failCommandExecution: Task.prototype.failCommandExecution,
+				markCommandExecutionBackgrounded: Task.prototype.markCommandExecutionBackgrounded,
+				prepareCommandEvidenceSlot: Task.prototype["prepareCommandEvidenceSlot"],
+				enqueueCommandEvidence: Task.prototype["enqueueCommandEvidence"],
+				recordCommandCompletionChange: Task.prototype["recordCommandCompletionChange"],
+				publishParentVerificationEvidence: vitest.fn(),
+			})
 			mockTask.ask = vitest
 				.fn()
 				.mockResolvedValue({ response: "messageResponse", text: "Continue", images: [image] })
-			mockTask.beginCommandExecution = vitest.fn((_toolCallId: string, executionId: string) => {
-				evidence.executionId = executionId
-			})
-			mockTask.failCommandExecution.mockImplementation(() => {
-				evidence.status = "failed"
-			})
 			mockTask.recordToolError = vitest.fn()
-			mockTask.getCommandExecutionEvidence = () => [evidence]
 			mockProvider.getValue.mockImplementation((key: string) =>
 				key === "terminalShellIntegrationDisabled" ? false : undefined,
 			)
@@ -1167,6 +1179,7 @@ describe("executeCommand", () => {
 				process: backgroundProcess,
 			})
 			mockTerminal.runCommand.mockImplementation((_command: string, callbacks: AlphaTerminalCallbacks) => {
+				callbacks.onProcessCreated?.(backgroundProcess as never)
 				void callbacks.onLine("READY\n", backgroundProcess as never)
 				return backgroundProcess
 			})
@@ -1183,6 +1196,13 @@ describe("executeCommand", () => {
 				const execution = executeCommandTool.execute({ command: "node server.cjs" }, mockTask, callbacks)
 				await vitest.advanceTimersByTimeAsync(100)
 				await execution
+				expect(mockTask.getCommandExecutionEvidence()).toMatchObject([
+					{
+						toolCallId: "feedback-result-call",
+						executionId: (backgroundProcess as unknown as AlphaTerminalProcess).executionId,
+						status: published ? "running" : "failed",
+					},
+				])
 				expect(callbacks.pushToolResult).toHaveBeenCalledTimes(published ? 1 : 0)
 				expect(callbacks.handleError).toHaveBeenCalledTimes(published ? 0 : 1)
 				if (!published)

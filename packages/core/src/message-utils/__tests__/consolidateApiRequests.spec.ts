@@ -65,6 +65,18 @@ describe("consolidateApiRequests", () => {
 		)
 	})
 
+	it("restores the original undefined field after the returned request is mutated", () => {
+		const start = createApiReqStarted(1)
+		start.images = undefined
+		const messages = [start, createApiReqFinished(2, { cost: 0.5 })]
+		const exposed = consolidateApiRequests(messages)[0]!
+		delete exposed.images
+		exposed.isAnswered = undefined
+		const [projected] = consolidateApiRequests(messages)
+		expect(projected).toHaveProperty("images", undefined)
+		expect(projected).not.toHaveProperty("isAnswered")
+	})
+
 	it("should consolidate a matching pair of api_req_started and api_req_finished messages", () => {
 		const messages: AlphaMessage[] = [
 			createApiReqStarted(1000, { request: "GET /api/data" }),

@@ -6,6 +6,7 @@ vi.mock("../webviewMessageHandler", () => ({ webviewMessageHandler: vi.fn() }))
 
 import { AlphaProvider } from "../AlphaProvider"
 import { webviewMessageHandler } from "../webviewMessageHandler"
+import * as workspacePath from "../../../utils/path"
 
 function deferred() {
 	let resolve!: () => void
@@ -30,7 +31,6 @@ function fixture() {
 	let attached = true
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskSessions: { getOwnedTasks: () => [] },
-		publishedTaskTranscriptRevisions: new Map(),
 		taskStack: [],
 		subagentRunFinalizations: new Map(),
 		webviewMessageQueue: Promise.resolve(),
@@ -38,6 +38,7 @@ function fixture() {
 		immediateWebviewOperations: new Set(),
 		webviewDisposables: [],
 		webviewLaunchWaiters: new Set(),
+		publishedTaskTranscriptRevisions: new Map(),
 		getActiveTaskId,
 		getCurrentTask: () => {
 			const taskId = getActiveTaskId()
@@ -161,6 +162,46 @@ describe("OpenAI model discovery dispatch", () => {
 	const signalFor = (requestId: string) =>
 		vi.mocked(webviewMessageHandler).mock.calls.find(([, message]) => message.requestId === requestId)?.[2]
 			?.openAiModelDiscoverySignal
+	const cancel = (requestId: string): WebviewMessage => ({ type: "cancelOpenAiModelDiscovery", requestId })
+
+	it("cancels the admitted lookup on cleanup and ignores a repeated cancellation after its successor starts", async () => {
+		const blocked = deferred()
+		vi.mocked(webviewMessageHandler).mockImplementation(async (_provider, message) => {
+			if (message.requestId === "first") await blocked.promise
+		})
+		const { receive } = fixture()
+		const first = receive(discovery("first"))
+		try {
+			expect(signalFor("first")?.aborted).toBe(false)
+			await receive(cancel("first"))
+			expect(signalFor("first")?.aborted).toBe(true)
+		} finally {
+			blocked.resolve()
+			await first
+		}
+		const successor = receive(discovery("successor"))
+		await receive(cancel("first"))
+		expect(signalFor("successor")?.aborted).toBe(false)
+		await successor
+	})
+
+	it("drops a cancelled pending lookup while the superseded lookup is still settling", async () => {
+		const blocked = deferred()
+		vi.mocked(webviewMessageHandler).mockImplementation(async (_provider, message) => {
+			if (message.requestId === "first") await blocked.promise
+		})
+		const { receive } = fixture()
+		const first = receive(discovery("first"))
+		const pending = receive(discovery("pending"))
+		try {
+			await receive(cancel("pending"))
+			expect(signalFor("first")?.aborted).toBe(true)
+		} finally {
+			blocked.resolve()
+			await Promise.all([first, pending])
+		}
+		expect(signalFor("pending")).toBeUndefined()
+	})
 
 	it("keeps the latest lookup off the settings write queue", async () => {
 		const blocked = deferred()
@@ -209,13 +250,18 @@ describe("OpenAI model discovery dispatch", () => {
 describe("file picker provider dispatch", () => {
 	it("uses the draft workspace while an outgoing task is still active", async () => {
 		const { receive, getLiveTask } = fixture()
-		await receive({ type: "searchFiles", requestId: "draft", query: "file", workspaceScope: true })
+		const getWorkspacePath = vi.spyOn(workspacePath, "getWorkspacePath").mockReturnValue("/current-draft-root")
+		try {
+			await receive({ type: "searchFiles", requestId: "draft", query: "file", workspaceScope: true })
 
-		expect(dispatchedFileRequests()).toEqual([
-			{ type: "searchFiles", requestId: "draft", query: "file", workspaceScope: true },
-		])
-		expect(fileSearchOptions("draft")?.cwd).toBe("/workspace")
-		expect(getLiveTask).not.toHaveBeenCalled()
+			expect(dispatchedFileRequests()).toEqual([
+				{ type: "searchFiles", requestId: "draft", query: "file", workspaceScope: true },
+			])
+			expect(fileSearchOptions("draft")?.cwd).toBe("/current-draft-root")
+			expect(getLiveTask).not.toHaveBeenCalled()
+		} finally {
+			getWorkspacePath.mockRestore()
+		}
 	})
 
 	it("coalesces twenty queries behind one joined reader while unrelated commands remain available", async () => {

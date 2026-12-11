@@ -49,6 +49,29 @@ const completed: ApiStreamChunk = {
 }
 
 describe("isolated summary requests", () => {
+	it.each([
+		["read_file", '{"path":"notes.txt"}'],
+		["apply_patch", "*** Begin Patch\n*** Add File: notes.txt\n+approved\n*** End Patch"],
+	])("preserves saved top-level %s arguments in a tool-free summary request", async (name, args) => {
+		const { options, handler } = fixture([{ type: "text", text: "Completed work." }, completed])
+		const messages: ApiMessage[] = JSON.parse(
+			JSON.stringify([
+				...options.messages,
+				{ role: "assistant", content: [{ type: "tool_call", id: "saved", name, arguments: args }] },
+				{ role: "user", content: [{ type: "tool_result", tool_use_id: "saved", content: "Done" }] },
+			]),
+		)
+		expect(invalidPersistedApiMessages(messages)).toBeUndefined()
+
+		const result = await summarizeConversation({ ...options, messages })
+
+		expect(result.status).toBe("reduced")
+		expect(vi.mocked(handler.createMessage).mock.calls[0][1]).toContainEqual({
+			role: "assistant",
+			content: [{ type: "text", text: `[Tool Use: ${name}]\nTool call ID: "saved"\n${args}` }],
+		})
+	})
+
 	it("uses the exact Codex default from 2889d8e1, including its final newline", () => {
 		expect(createHash("sha256").update(DEFAULT_CONDENSING_PROMPT, "utf8").digest("hex")).toBe(
 			"ab0c334d4faca17e3afbb9b16967c1b2fdcc7242a9a0880af57949fa236d6d07",

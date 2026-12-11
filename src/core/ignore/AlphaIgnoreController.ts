@@ -1,4 +1,5 @@
 import path from "path"
+import { isUtf8 } from "node:buffer"
 import fs from "fs/promises"
 import ignore, { Ignore } from "ignore"
 import * as vscode from "vscode"
@@ -35,7 +36,12 @@ export class AlphaIgnoreController {
 	 * Must be called after construction and before using the controller
 	 */
 	async initialize(): Promise<void> {
-		let load = this.reload()
+		await this.reload()
+		await this.waitForPolicy()
+	}
+
+	async waitForPolicy(): Promise<void> {
+		let load = this.latestLoad
 		for (;;) {
 			await load
 			if (load === this.latestLoad) break
@@ -82,7 +88,9 @@ export class AlphaIgnoreController {
 				throw error
 			})
 			if (ignoreFile) {
-				const content = await fs.readFile(ignorePath, "utf8")
+				const bytes = await fs.readFile(ignorePath)
+				if (!isUtf8(bytes)) throw new Error(".alphaignore must contain valid UTF-8")
+				const content = bytes.toString("utf8")
 				const nextIgnoreInstance = ignore().add(content).add(".alphaignore")
 				if (generation !== this.loadGeneration) return
 
@@ -172,7 +180,7 @@ export class AlphaIgnoreController {
 		for (const parts of commandSources.flatMap((source) => tokenizeShellCommands(source))) {
 			if (parts.length === 0 || !fileReadingCommands.includes(parts[0].toLowerCase())) continue
 
-			// Check each argument that could be a file path.
+			// This check precedes shell dispatch. A command name alone cannot establish cmdlet parameter semantics.
 			for (const argument of parts.slice(1)) {
 				const inlinePathParameter = argument.match(/^-(?:LiteralPath|Path):(.+)$/i)
 				if (argument.startsWith("-") && !inlinePathParameter) continue

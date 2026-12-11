@@ -3,7 +3,7 @@ import * as path from "path"
 
 vi.mock("fs/promises", async () => {
 	const mod = await import("../../__mocks__/fs/promises")
-	return (mod as any).default ?? mod
+	return { ...((mod as any).default ?? mod), stat: vi.fn() }
 })
 
 describe("getStorageBasePath - customStoragePath", () => {
@@ -77,6 +77,23 @@ describe("getStorageBasePath - customStoragePath", () => {
 		expect(result).toBe(defaultPath)
 		expect((fsPromises as any).mkdir).not.toHaveBeenCalled()
 		expect((fsPromises as any).access).not.toHaveBeenCalled()
+	})
+
+	it("does not resolve a relative custom storage path against the extension host's working directory", async () => {
+		const configuration = vscode.workspace.getConfiguration()
+		vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+			...configuration,
+			get: vi.fn().mockReturnValue(path.join("relative", "storage")),
+		})
+		const fs = await import("fs/promises")
+		const { getStorageBasePath, getStorageBasePathReadOnly } = await import("../storage")
+
+		expect(getStorageBasePathReadOnly(defaultPath)).toBe(defaultPath)
+		await expect(getStorageBasePath(defaultPath, { readOnly: true })).resolves.toBe(defaultPath)
+		await expect(getStorageBasePath(defaultPath)).resolves.toBe(defaultPath)
+		expect(fs.stat).not.toHaveBeenCalled()
+		expect(fs.mkdir).not.toHaveBeenCalled()
+		expect(fs.access).not.toHaveBeenCalled()
 	})
 
 	it("falls back to default when mkdir fails and does not attempt access", async () => {

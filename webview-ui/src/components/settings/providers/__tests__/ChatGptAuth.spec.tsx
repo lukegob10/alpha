@@ -104,14 +104,43 @@ describe("ChatGPT account controls", () => {
 		expect(screen.getByRole("button", { name: "settings:providers.chatGpt.signIn" })).toBeEnabled()
 	})
 
-	it("shows the active account and allows sign-out without model discovery", () => {
+	it("signs out the displayed account and waits for the matching terminal result", () => {
 		render(<ChatGptAuth />)
-		publish({ connected: true, connecting: false, email: "person@example.com", availableModelIds: [] })
+		publish({
+			connected: true,
+			connecting: false,
+			accountId: "displayed-account",
+			email: "person@example.com",
+			availableModelIds: [],
+		})
 
 		expect(screen.getByRole("status")).toHaveTextContent("person@example.com")
-		fireEvent.click(screen.getByRole("button", { name: "settings:providers.chatGpt.signOut" }))
-		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "chatGptSignOut" })
-		expect(screen.getByRole("button", { name: "settings:providers.chatGpt.signOut" })).toBeDisabled()
+		const signOut = screen.getByRole("button", { name: "settings:providers.chatGpt.signOut" })
+		fireEvent.click(signOut)
+		const request = vi.mocked(vscode.postMessage).mock.calls.at(-1)?.[0]
+		expect(request).toEqual({
+			type: "chatGptSignOut",
+			accountId: "displayed-account",
+			requestId: expect.any(String),
+		})
+		expect(signOut).toBeDisabled()
+
+		publish({ connected: true, connecting: false, accountId: "new-selection", email: "new@example.com" })
+		expect(screen.getByRole("status")).toHaveTextContent("new@example.com")
+		const result = (requestId: string, text: string) =>
+			act(() =>
+				window.dispatchEvent(
+					new MessageEvent<ExtensionMessage>("message", {
+						data: { type: "chatGptSignOutResult", requestId, text },
+					}),
+				),
+			)
+		result("other-request", "Ignore this failure")
+		expect(signOut).toBeDisabled()
+		expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+		result(request!.requestId!, "The active account changed")
+		expect(signOut).toBeEnabled()
+		expect(screen.getByRole("alert")).toHaveTextContent("The active account changed")
 	})
 
 	it("distinguishes saved accounts and switches using account IDs", () => {

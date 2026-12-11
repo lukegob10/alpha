@@ -1145,6 +1145,38 @@ describe("SettingsView - Unsaved Changes Detection", () => {
 			)
 		})
 
+		it.each(["before", "after"] as const)(
+			"retains the committed profile when its opening refresh arrives %s the Save acknowledgement",
+			async (order) => {
+				const version = `sha256:${"a".repeat(64)}`
+				const committedVersion = `sha256:${"b".repeat(64)}`
+				const snapshot: ProviderProfileSnapshot = {
+					id: "profile-a",
+					name: "default",
+					version,
+					configuration: { apiProvider: "openai", openAiModelId: "opening-model" },
+				}
+				const test = setupDirtyProfile(false, undefined, snapshot.id, version, snapshot, true, false)
+				const refresh = () => test.refresh({ settingsProviderProfile: { ...snapshot } })
+				const request = test.save()
+				if (order === "before") refresh()
+				await test.respondSave({
+					...request,
+					status: "success",
+					name: snapshot.name,
+					version: committedVersion,
+				})
+				if (order === "after") refresh()
+
+				expect(screen.getByTestId("cached-model")).toHaveTextContent("buffered-model")
+				act(() => test.editModel("next-model"))
+				test.save()
+				expect(mockPostMessage).toHaveBeenLastCalledWith(
+					expect.objectContaining({ apiConfigurationExpectedVersion: committedVersion }),
+				)
+			},
+		)
+
 		it("keeps the draft through a conflict refresh and discards into the fresh paired saved snapshot", async () => {
 			const version = `sha256:${"a".repeat(64)}`
 			const nextVersion = `sha256:${"b".repeat(64)}`
@@ -2643,6 +2675,10 @@ describe("SettingsView - Unsaved Changes Detection", () => {
 		["delete-profile", "deleteApiConfiguration"],
 		["create-profile", "upsertApiConfiguration"],
 	])("guards %s while settings contain unsaved edits", async (buttonTestId, messageType) => {
+		vi.mocked(useExtensionState).mockReturnValue({
+			...defaultExtensionState,
+			listApiConfigMeta: [{ name: "default", id: "selected-profile" }],
+		} as unknown as ReturnType<typeof useExtensionState>)
 		vi.mocked(ApiOptions).mockImplementation(({ setApiConfigurationField }) => (
 			<div data-testid="api-options">
 				<button
@@ -2665,6 +2701,14 @@ describe("SettingsView - Unsaved Changes Detection", () => {
 
 		expect(mockPostMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: messageType }))
 		expect(screen.getByText("settings:unsavedChangesDialog.title")).toBeInTheDocument()
+		if (messageType === "deleteApiConfiguration") {
+			fireEvent.click(screen.getByText("settings:unsavedChangesDialog.discardButton"))
+			expect(mockPostMessage).toHaveBeenCalledWith({
+				type: "deleteApiConfiguration",
+				text: "default",
+				apiConfigurationDeleteId: "selected-profile",
+			})
+		}
 	})
 
 	it("requests create-only profile admission when adding a profile", () => {

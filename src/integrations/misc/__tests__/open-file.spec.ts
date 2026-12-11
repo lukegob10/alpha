@@ -1,4 +1,5 @@
 import * as vscode from "vscode"
+import * as path from "node:path"
 
 import { openFile } from "../open-file"
 
@@ -128,6 +129,23 @@ describe("openFile", () => {
 			expect(vscode.Uri.file).toHaveBeenCalledWith(expect.stringContaining(expectedPathSegment))
 			expect(vscode.workspace.openTextDocument).toHaveBeenCalled()
 			expect(vscode.window.showErrorMessage).not.toHaveBeenCalled()
+		})
+
+		it("decodes only the link when navigating from an explicit workspace", async () => {
+			const cwd = path.resolve("worktree%20one")
+			vi.mocked(vscode.workspace.fs.stat).mockResolvedValue({
+				type: vscode.FileType.File,
+				ctime: 0,
+				mtime: 0,
+				size: 0,
+			})
+
+			await openFile("./a%20b.txt", { cwd })
+			const literal = path.join(cwd, "a%20b.txt")
+			await openFile(literal, { literalPath: true })
+
+			expect(vscode.workspace.openTextDocument).toHaveBeenNthCalledWith(1, { fsPath: path.join(cwd, "a b.txt") })
+			expect(vscode.workspace.openTextDocument).toHaveBeenNthCalledWith(2, { fsPath: literal })
 		})
 
 		it("should handle paths with special characters that need encoding", async () => {

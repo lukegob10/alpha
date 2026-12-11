@@ -247,7 +247,7 @@ describe("getApiMetrics", () => {
 			expect(result.contextTokens).toBe(200) // 0 + 200 (from the tokensOut message)
 		})
 
-		it("should handle non-number values in api_req_started message", () => {
+		it("keeps context and aggregate usage numeric when saved counters are invalid", () => {
 			const messages: AlphaMessage[] = [
 				// Use string values that can be parsed as JSON but aren't valid numbers for the metrics
 				createApiReqStartedMessage(
@@ -264,8 +264,7 @@ describe("getApiMetrics", () => {
 			expect(result.totalCacheReads).toBeUndefined()
 			expect(result.totalCost).toBe(0)
 
-			// The implementation concatenates all token values including cache tokens
-			expect(result.contextTokens).toBe("not-a-numbernot-a-number") // tokensIn + tokensOut (OpenAI default)
+			expect(result.contextTokens).toBe(0)
 		})
 	})
 

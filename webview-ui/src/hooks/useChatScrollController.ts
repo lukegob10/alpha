@@ -477,12 +477,10 @@ export function useChatScrollController({
 
 			if (scrollModeRef.current === "BROWSING") {
 				if (current.scrollTop !== previous.scrollTop && !layoutChanged) openingPositionRef.current = undefined
-				// A nearby scrollIntoView position can still be a deliberate reading anchor.
-				// Reattach only at the real bottom, allowing fractional scrollTop rounding;
-				// a simultaneous row resize cannot veto reaching that boundary.
+				// A shrinking row can clamp scrollTop to the bottom without the reader moving down.
 				const hasNewer = event.currentTarget.hasAttribute("data-chat-has-newer")
 				if (!openingPositionRef.current) {
-					if (!hasNewer && remaining <= CHAT_BOTTOM_EPSILON_PX) {
+					if (!hasNewer && current.scrollTop > previous.scrollTop && remaining <= CHAT_BOTTOM_EPSILON_PX) {
 						enterFollowMode()
 						return
 					}

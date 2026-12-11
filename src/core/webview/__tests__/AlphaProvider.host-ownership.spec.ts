@@ -18,6 +18,8 @@ import { TaskHistoryStore, saveTaskMessages } from "../../task-persistence"
 import { AgentMessageInbox } from "../../task-persistence/AgentMessageInbox"
 import { API } from "../../../extension/api"
 import { openAlphaInNewTab } from "../../../activate/registerCommands"
+import { McpServerManager } from "../../../services/mcp/McpServerManager"
+import { GlobalFileNames } from "../../../shared/globalFileNames"
 
 vi.mock("../../task/Task", () => ({ Task: vi.fn() }))
 vi.mock("../../../activate/registerCommands", () => ({ openAlphaInNewTab: vi.fn(), setPanel: vi.fn() }))
@@ -597,12 +599,17 @@ describe("sidebar selection across host reload", () => {
 		const next = sidebar(state)
 		const waiting = barrier()
 		const release = barrier()
-		const lookup = vi.fn(async () => {
+		const lookup = vi.spyOn(next, "getTaskWithId").mockImplementation(async () => {
 			waiting.resolve()
 			await release.promise
-			return { historyItem: history, taskDirPath: "/saved-task" }
+			return {
+				historyItem: history,
+				taskDirPath: "",
+				apiConversationHistoryFilePath: "",
+				uiMessagesFilePath: "",
+				apiConversationHistory: [],
+			}
 		})
-		Object.assign(next.taskHistoryStore, { readExistingTask: lookup })
 		const restore = vi.spyOn(next, "createTaskWithHistoryItem")
 		const attachment = attach(next)
 		await waiting.promise
@@ -645,6 +652,21 @@ describe("sidebar readiness for keyboard commands", () => {
 
 		await expect(lookup).resolves.toBe(sidebar)
 		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("keeps a pending sidebar lookup bound to its captured provider", async () => {
+		const sidebar = makeProvider(storage())
+		const lookup = AlphaProvider.getInstance()
+		await vi.advanceTimersByTimeAsync(200)
+
+		const editor = makeProvider(storage())
+		Object.assign(editor, { renderContext: "editor", view: { visible: true } })
+		await editor.setWebviewFocused(true)
+		expect(AlphaProvider.getVisibleInstance()).toBe(editor)
+
+		Object.assign(sidebar, { view: { visible: true } })
+		sidebar.isViewLaunched = true
+		await expect(lookup).resolves.toBe(sidebar)
 	})
 
 	it("waits for a launched but hidden sidebar to become visible", async () => {
@@ -843,6 +865,32 @@ describe("AlphaProvider host ownership", () => {
 		expect(sidebar.isTaskOnScreen("first")).toBe(true)
 	})
 
+	it("preserves an independent task when two closes finish out of order", async () => {
+		const owner = makeProvider(storage())
+		const first = makeTask("first")
+		const second = makeTask("second")
+		const remaining = makeTask("remaining")
+		for (const task of [first, second, remaining]) await owner.addTaskToStack(task)
+		const entered = barrier()
+		const release = barrier()
+		vi.mocked(first.abortTask).mockImplementationOnce(async () => {
+			entered.resolve()
+			await release.promise
+		})
+
+		const closingFirst = owner.removeTaskFromStack({ taskId: first.taskId })
+		try {
+			await entered.promise
+			await owner.removeTaskFromStack({ taskId: second.taskId })
+		} finally {
+			release.resolve()
+			await closingFirst
+		}
+
+		expect(owner.getLiveTaskIds()).toEqual([remaining.taskId])
+		expect(owner.getCurrentTaskStack()).toEqual([remaining.taskId])
+	})
+
 	it("compacts a borrowed task and acknowledges the requesting view without changing ownership", async () => {
 		const host = storage()
 		const owner = makeProvider(host)
@@ -900,16 +948,79 @@ describe("AlphaProvider host ownership", () => {
 		expect(owner.getTaskOwner(task.taskId)).toBe(owner)
 	})
 
-	it("retains an ordinary task after failed disposal and coalesces a cleanup retry", async () => {
+	it("releases editor resources on failed task cleanup and coalesces a task cleanup retry", async () => {
 		const owner = makeProvider(storage())
 		const task = makeTask("cleanup")
+		const panel = { dispose: vi.fn() }
+		const modelSubscription = { dispose: vi.fn() }
+		const workspaceTracker = { dispose: vi.fn() }
+		const skillsManager = { dispose: vi.fn().mockResolvedValue(undefined) }
+		const customModesManager = { dispose: vi.fn() }
+		const unregisterMcp = vi.spyOn(McpServerManager, "unregisterProvider").mockResolvedValue(undefined)
+		const history = Reflect.get(owner, "taskHistoryStore") as TaskHistoryStore
+		Object.assign(owner, {
+			renderContext: "editor",
+			view: panel,
+			disposables: [modelSubscription],
+			_workspaceTracker: workspaceTracker,
+			skillsManager,
+			customModesManager,
+		})
 		await owner.addTaskToStack(task)
 		vi.mocked(task.abortTask).mockRejectedValueOnce(new Error("termination failed"))
+
 		await expect(owner.dispose()).rejects.toThrow("termination failed")
+
+		expect(panel.dispose).toHaveBeenCalledOnce()
+		expect(modelSubscription.dispose).toHaveBeenCalledOnce()
+		expect(workspaceTracker.dispose).toHaveBeenCalledOnce()
+		expect(skillsManager.dispose).toHaveBeenCalledOnce()
+		expect(customModesManager.dispose).toHaveBeenCalledOnce()
+		expect(unregisterMcp).toHaveBeenCalledExactlyOnceWith(owner, undefined)
+		expect(history.dispose).not.toHaveBeenCalled()
+		expect(instances.has(owner)).toBe(true)
 		expect(owner.getLiveTask(task.taskId)).toBe(task)
 		expect(owner.getTaskOwner(task.taskId)).toBe(owner)
+
 		await Promise.all([owner.dispose(), owner.dispose()])
+
 		expect(task.abortTask).toHaveBeenCalledTimes(2)
+		expect(owner.getLiveTask(task.taskId)).toBeUndefined()
+		expect(instances.has(owner)).toBe(false)
+		expect(history.dispose).toHaveBeenCalledOnce()
+		expect(panel.dispose).toHaveBeenCalledOnce()
+		expect(modelSubscription.dispose).toHaveBeenCalledOnce()
+		expect(workspaceTracker.dispose).toHaveBeenCalledOnce()
+		expect(skillsManager.dispose).toHaveBeenCalledOnce()
+		expect(customModesManager.dispose).toHaveBeenCalledOnce()
+		expect(unregisterMcp).toHaveBeenCalledOnce()
+	})
+
+	it("reports task and provider cleanup failures while releasing independent resources", async () => {
+		const owner = makeProvider(storage())
+		const task = makeTask("cleanup-failures")
+		const taskFailure = new Error("termination failed")
+		const trackerFailure = new Error("workspace tracker cleanup failed")
+		const workspaceTracker = {
+			dispose: vi.fn().mockImplementationOnce(() => {
+				throw trackerFailure
+			}),
+		}
+		const skillsManager = { dispose: vi.fn().mockResolvedValue(undefined) }
+		const unregisterMcp = vi.spyOn(McpServerManager, "unregisterProvider").mockResolvedValue(undefined)
+		Object.assign(owner, { _workspaceTracker: workspaceTracker, skillsManager })
+		await owner.addTaskToStack(task)
+		vi.mocked(task.abortTask).mockRejectedValueOnce(taskFailure)
+
+		await expect(owner.dispose()).rejects.toMatchObject({ errors: [taskFailure, trackerFailure] })
+		expect(unregisterMcp).toHaveBeenCalledOnce()
+		expect(skillsManager.dispose).toHaveBeenCalledOnce()
+
+		await owner.dispose()
+
+		expect(workspaceTracker.dispose).toHaveBeenCalledTimes(2)
+		expect(skillsManager.dispose).toHaveBeenCalledOnce()
+		expect(unregisterMcp).toHaveBeenCalledOnce()
 		expect(owner.getLiveTask(task.taskId)).toBeUndefined()
 	})
 
@@ -925,6 +1036,8 @@ describe("AlphaProvider host ownership", () => {
 		})
 		for (const provider of [first, second])
 			Object.assign(provider, {
+				globalStateWriteThroughQueue: Promise.resolve(),
+				legacyTaskHistoryMigrationComplete: true,
 				recoverManagedWorkerArtifacts: recovery,
 				reconcileInterruptedSubagentState: vi.fn(async () => undefined),
 				reconcileIndependentTaskCompletions: vi.fn(async () => undefined),
@@ -1038,6 +1151,90 @@ describe("AlphaProvider host ownership", () => {
 		})
 
 		await provider.createTaskWithHistoryItem(history, { preserveExisting: true, startTask: false })
+	})
+
+	it("replaces the original runtime after an independent close moves its stack position", async () => {
+		const owner = makeProvider(storage())
+		const first = makeTask("first")
+		const previous = makeTask(history.id)
+		const remaining = makeTask("remaining")
+		for (const task of [first, previous, remaining]) await owner.addTaskToStack(task)
+		const entered = barrier()
+		const release = barrier()
+		vi.mocked(previous.abortTask).mockImplementationOnce(async () => {
+			entered.resolve()
+			await release.promise
+		})
+		const replacement = makeTask(history.id)
+		vi.mocked(Task).mockImplementationOnce(function (options) {
+			options.onCreated?.(replacement)
+			return replacement
+		})
+
+		const restoring = owner.createTaskWithHistoryItem(history, { preserveExisting: true, startTask: false })
+		try {
+			await entered.promise
+			await owner.removeTaskFromStack({ taskId: first.taskId })
+		} finally {
+			release.resolve()
+			await restoring
+		}
+
+		expect(owner.getLiveTask(previous.taskId)).toBe(replacement)
+		expect(owner.getLiveTask(remaining.taskId)).toBe(remaining)
+		expect(owner.getCurrentTaskStack()).toEqual([replacement.taskId, remaining.taskId])
+	})
+
+	it("keeps a retained child selected when a background follow-up replaces its runtime", async () => {
+		const host = storage()
+		const sidebar = makeProvider(host)
+		const editor = makeProvider(host)
+		Object.assign(editor, { renderContext: "editor" })
+		const parent = makeTask("parent")
+		const childLink = { taskKind: "subagent", parentTaskId: parent.taskId } as const
+		const childHistory: HistoryItem = { ...history, ...childLink, apiConfigName: "default" }
+		const previous = Object.assign(makeTask(childHistory.id), childLink)
+		const replacement = Object.assign(makeTask(childHistory.id), childLink)
+		await editor.addTaskToStack(parent)
+		await sidebar.addTaskToStack(previous, { focus: false })
+		expect(sidebar.getCurrentTask()).toBeUndefined()
+
+		const entered = barrier()
+		const release = barrier()
+		vi.spyOn(sidebar.providerSettingsManager, "listConfig").mockImplementationOnce(async () => {
+			entered.resolve()
+			await release.promise
+			return [{ id: "default-profile", name: "default", apiProvider: "openai" }]
+		})
+		vi.mocked(Task).mockImplementationOnce(function (options) {
+			options.onCreated?.(replacement)
+			return replacement
+		})
+		const restoring = sidebar.createTaskWithHistoryItem(
+			{ ...childHistory, parentTask: parent, rootTask: parent },
+			{ background: true, preserveExisting: true, startTask: false },
+		)
+		try {
+			await entered.promise
+			await sidebar.focusTask(previous.taskId)
+			expect(sidebar.getCurrentTask()).toBe(previous)
+		} finally {
+			release.resolve()
+			await restoring
+		}
+
+		expect(sidebar.getCurrentTask()).toBe(replacement)
+		expect(editor.getCurrentTask()).toBe(parent)
+		expect(editor.getLiveTask(previous.taskId)).toBe(replacement)
+		await sidebar.postTaskSessionStateToWebview({ includeManagedAgentTree: false })
+		expect(sidebar.postMessageToWebview).toHaveBeenLastCalledWith({
+			type: "state",
+			state: expect.objectContaining({
+				currentView: { type: "task", taskId: replacement.taskId },
+				currentTaskId: replacement.taskId,
+				activeTaskId: replacement.taskId,
+			}),
+		})
 	})
 
 	it("routes explicit cancellation to the canonical owner without borrowing its focus", async () => {
@@ -1395,6 +1592,43 @@ describe("AlphaProvider host ownership", () => {
 		expect(published.get(task.taskId)).toBe(sessions(view).getTranscriptRevision(task.taskId))
 	})
 
+	it("delivers a buffered foreground row after unrelated background output without resending history", async () => {
+		const view = makeProvider(storage())
+		const other = makeTask("background")
+		const task = makeTask("foreground")
+		await view.addTaskToStack(other)
+		await view.addTaskToStack(task)
+		view.isViewLaunched = true
+		const row = { ts: 1001, type: "say" as const, say: "text" as const, partial: true, text: "A" }
+		const next = { ...row, text: "A little more" }
+		for (let ts = 1; ts <= 1000; ts++) {
+			task.alphaMessages.push({ ts, type: "say", say: "text", text: "x".repeat(1000) })
+		}
+		task.alphaMessages.push(row)
+		const transport = vi.mocked(view.postMessageToWebview).mockClear()
+		const release = barrier()
+		transport.mockImplementationOnce(() => release.promise)
+		const first = view.postTaskMessageToWebview("messageCreated", task.taskId, row)
+		try {
+			task.alphaMessages[1000] = next
+			await view.postTaskMessageToWebview("messageUpdated", task.taskId, next)
+			await view.postTaskMessageToWebview("messageCreated", other.taskId, {
+				ts: 4,
+				type: "say",
+				say: "command_output",
+				text: "done",
+			})
+		} finally {
+			release.resolve()
+			await first
+		}
+		const afterBackground = transport.mock.calls.slice(2).map(([message]) => message)
+		expect(Buffer.byteLength(JSON.stringify(afterBackground))).toBeLessThan(4096)
+		expect(afterBackground).toEqual([
+			expect.objectContaining({ type: "messageUpdated", taskId: task.taskId, alphaMessage: next }),
+		])
+	})
+
 	it("consumes an exceptional transport rejection for a passive row", async () => {
 		const provider = makeProvider(storage())
 		const task = makeTask("target")
@@ -1487,10 +1721,7 @@ describe("AlphaProvider host ownership", () => {
 		await borrowed.focusTask(task.taskId)
 		await unrelated.addTaskToStack(makeTask("different-task"))
 		for (const provider of [owner, borrowed, unrelated]) vi.mocked(provider.postMessageToWebview).mockClear()
-		const previousRevision = sessions(owner).getTranscriptRevision(task.taskId)!
 		await owner.postTaskQueueToWebview(task.taskId, [], { includeTranscript: true })
-		const receiptRevision = sessions(owner).getTranscriptRevision(task.taskId)!
-		expect(receiptRevision).toBeGreaterThan(previousRevision)
 		for (const provider of [owner, borrowed]) {
 			expect(provider.postMessageToWebview).toHaveBeenCalledExactlyOnceWith({
 				type: "state",
@@ -1500,8 +1731,9 @@ describe("AlphaProvider host ownership", () => {
 					messageQueueSeq: expect.any(Number),
 					alphaMessages: task.alphaMessages,
 					alphaMessagesSeq: expect.any(Number),
-					alphaMessagesRevision: receiptRevision,
+					alphaMessagesRevision: 3,
 					taskStateSeq: expect.any(Number),
+					taskNavigationGeneration: provider.getTaskNavigationGeneration(),
 				},
 			})
 		}
@@ -1698,6 +1930,78 @@ describe("AlphaProvider task admission", () => {
 		})
 		return task
 	}
+
+	it.each(["live", "saved"] as const)(
+		"rejects a replay of an explicit %s root ID before changing settings or approving a prior completion",
+		async (location) => {
+			const host = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-root-replay-"))
+			const owner = makeProvider(host)
+			const taskId = "original-root"
+			const completion = Object.assign(makeTask("previous-root"), {
+				taskAsk: { ask: "completion_result" },
+				approveAsk: vi.fn(() => sessions(owner).markLifecycle("previous-root", TaskLifecycleState.Completed)),
+			})
+			const setValues = vi.spyOn(owner, "setValues").mockResolvedValue(undefined)
+			const savedBytes = Buffer.from('[{"ts":1,"type":"say","say":"text","text":"Original input"}]')
+			const savedPath = path.join(host, "tasks", taskId, GlobalFileNames.uiMessages)
+			try {
+				await owner.addTaskToStack(completion)
+				if (location === "live") {
+					const originalOwner = makeProvider(host)
+					await originalOwner.addTaskToStack(makeTask(taskId))
+				} else {
+					await fs.mkdir(path.dirname(savedPath), { recursive: true })
+					await fs.writeFile(savedPath, savedBytes)
+				}
+				prepareTask(taskId)
+
+				await expect(
+					owner.createTask("Replayed input", undefined, undefined, { taskId }, { mode: "code" }),
+				).rejects.toThrow(`Task ${taskId} already exists`)
+				expect(Task).not.toHaveBeenCalled()
+				expect(setValues).not.toHaveBeenCalled()
+				expect(completion.approveAsk).not.toHaveBeenCalled()
+				expect(owner.getActiveTaskId()).toBe(completion.taskId)
+				if (location === "saved") {
+					expect(owner.getLiveTask(taskId)).toBeUndefined()
+					expect(await fs.readFile(savedPath)).toEqual(savedBytes)
+				} else {
+					expect(sessions(owner).getLiveTaskIds()).toEqual([completion.taskId, taskId])
+				}
+			} finally {
+				await fs.rm(host, { recursive: true, force: true })
+			}
+		},
+	)
+
+	it("serializes the same fresh root ID across views before either can retry configuration effects", async () => {
+		const host = storage()
+		const first = makeProvider(host)
+		const second = makeProvider(host)
+		const configuring = barrier()
+		const configured = barrier()
+		const task = prepareTask("contested-root")
+		vi.spyOn(first, "setValues").mockImplementation(async () => {
+			configuring.resolve()
+			await configured.promise
+		})
+		const secondSetValues = vi.spyOn(second, "setValues").mockResolvedValue(undefined)
+		const submit = (provider: AlphaProvider) =>
+			provider.createTask("Same root input", undefined, undefined, { taskId: task.taskId }, { mode: "code" })
+		const original = submit(first)
+		try {
+			await Promise.race([configuring.promise, original])
+			const replay = expect(submit(second)).rejects.toThrow(`Task ${task.taskId} already exists`)
+			configured.resolve()
+			await Promise.all([original, replay])
+			expect(task.start).toHaveBeenCalledOnce()
+			expect(secondSetValues).not.toHaveBeenCalled()
+			expect(second.getLiveTask(task.taskId)).toBe(task)
+		} finally {
+			configured.resolve()
+			await original
+		}
+	})
 
 	it("joins direct task admission before disposing resources and rejects after configuration resumes", async () => {
 		const owner = makeProvider(storage())

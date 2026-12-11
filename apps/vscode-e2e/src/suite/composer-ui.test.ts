@@ -60,13 +60,20 @@ suite("Rendered composer", function () {
 		const editor = await vscode.commands.executeCommand<{
 			viewLaunched: boolean
 			postStateToWebview(): Promise<void>
-			providerSettingsManager: { getAvailableProfile(name: string): Promise<ProviderSettings | undefined> }
+			providerSettingsManager: {
+				getProfileSnapshot(
+					params: { id?: string; name?: string },
+					options?: { requireAvailable?: boolean },
+				): Promise<unknown>
+			}
 		}>("alpha.openInNewTab")
 		assert.ok(editor)
 		await waitFor(() => editor.viewLaunched, { timeout: 15_000 })
 		await editor.postStateToWebview()
-		const originalLookup = editor.providerSettingsManager.getAvailableProfile
-		editor.providerSettingsManager.getAvailableProfile = async () => {
+		const originalLookup = editor.providerSettingsManager.getProfileSnapshot
+		editor.providerSettingsManager.getProfileSnapshot = async (params, options) => {
+			// Task admission reads the selected profile by ID. Leave passive settings reads untouched.
+			if (!options?.requireAvailable) return originalLookup.call(editor.providerSettingsManager, params, options)
 			await fs.writeFile(path.join(directory, "ui-first-prompt-blocked.json"), JSON.stringify({ nonce }), {
 				flag: "wx",
 			})
@@ -107,7 +114,7 @@ suite("Rendered composer", function () {
 				{ timeout: 90_000 },
 			)
 		} finally {
-			editor.providerSettingsManager.getAvailableProfile = originalLookup
+			editor.providerSettingsManager.getProfileSnapshot = originalLookup
 		}
 	})
 })

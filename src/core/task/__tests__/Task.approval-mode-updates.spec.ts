@@ -6,6 +6,7 @@ import { MessageQueueService } from "../../message-queue/MessageQueueService"
 import { Task } from "../Task"
 
 const edit = JSON.stringify({ tool: "appliedDiff", path: "src/example.ts" })
+const mcpUse = JSON.stringify({ type: "use_mcp_tool", serverName: "fixture", toolName: "write" })
 
 function deferred<T>() {
 	let resolve!: (value: T) => void
@@ -66,6 +67,30 @@ describe("explicit task approval-mode updates", () => {
 	beforeEach(() => vi.useFakeTimers())
 	afterEach(() => vi.useRealTimers())
 
+	it("keeps a pending edit unanswered until its explicit permission increase commits", async () => {
+		const { task, policy } = fixture()
+		const save = deferred<boolean>()
+		vi.mocked(task["saveAlphaMessages"]).mockImplementationOnce(() => save.promise)
+		const ask = request(task, "tool", edit)
+		try {
+			await vi.advanceTimersByTimeAsync(0)
+			const selecting = task.setTaskApprovalMode("bypass", { waitForPersistence: true })
+			await vi.advanceTimersByTimeAsync(100)
+			expect(task.getActiveAskTimestamp()).toBeDefined()
+			expect(ask.result()).toBeUndefined()
+			save.resolve(false)
+			await expect(selecting).resolves.toBe(false)
+			expect(task.getTaskApprovalMode()).toBe("ask")
+			await expect(task.setTaskApprovalMode("bypass", { waitForPersistence: true })).resolves.toBe(true)
+			await vi.advanceTimersByTimeAsync(100)
+			expect(ask.result()?.response).toBe("yesButtonClicked")
+			expect(policy.approval.mode).toBe("ask")
+		} finally {
+			save.resolve(false)
+			await finish(task, ask.pending)
+		}
+	})
+
 	it.each(["auto", "bypass"] as const)(
 		"applies %s to an already pending edit without changing its step snapshot",
 		async (mode) => {
@@ -86,10 +111,45 @@ describe("explicit task approval-mode updates", () => {
 	)
 
 	it.each([
+		["ask", "tool", edit, true],
+		["auto", "command", "echo approval-update", true],
+		["auto", "use_mcp_server", mcpUse, false],
+	] as const)(
+		"applies Full Access from %s to a pending %s and later calls in the same step",
+		async (initialMode, type, text, protectedWrite) => {
+			const { task, policy } = fixture(initialMode)
+			const first = request(task, type, text, undefined, undefined, protectedWrite)
+			await vi.advanceTimersByTimeAsync(0)
+			try {
+				expect(task.getActiveAskTimestamp()).toBeDefined()
+				expect(first.result()).toBeUndefined()
+				expect(task.setTaskApprovalMode("bypass")).toBe(true)
+				await vi.advanceTimersByTimeAsync(0)
+				expect(first.result()).toMatchObject({ response: "yesButtonClicked" })
+			} finally {
+				await finish(task, first.pending)
+			}
+
+			const second = request(task, type, text, undefined, undefined, protectedWrite)
+			try {
+				await vi.advanceTimersByTimeAsync(0)
+				expect(second.result()).toMatchObject({ response: "yesButtonClicked" })
+				expect(task.getActiveAskTimestamp()).toBeUndefined()
+				expect(policy.approval).toMatchObject({
+					mode: initialMode,
+					reviewPolicy: { protectedWriteAllowed: false, mcp: { enabled: false } },
+				})
+			} finally {
+				await finish(task, second.pending)
+			}
+		},
+	)
+
+	it.each([
 		["tool", JSON.stringify({ tool: "appliedDiff", isOutsideWorkspace: true }), false],
 		["tool", edit, true],
 		["command", "blocked-command", false],
-		["use_mcp_server", JSON.stringify({ type: "use_mcp_tool", serverName: "fixture", toolName: "write" }), false],
+		["use_mcp_server", mcpUse, false],
 	] as const)("retains the pending %s protection after switching to Auto: %s", async (type, text, protectedWrite) => {
 		const { task, state } = fixture()
 		state.deniedCommands = ["blocked-command"]

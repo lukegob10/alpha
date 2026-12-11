@@ -398,8 +398,8 @@ export async function createManagedPublicLifecycleHarness(
 		}
 		if (options.includeResidency) await Reflect.get(provider, "subagentResidencyPrune")
 	}
-	const spawnChild = async (label: string): Promise<PublicChild> => {
-		const prepared = await provider.prepareSubagentGroup(root, [
+	const spawnChild = async (label: string, parent = root): Promise<PublicChild> => {
+		const prepared = await provider.prepareSubagentGroup(parent, [
 			{
 				task_name: label.replaceAll("-", "_"),
 				objective: `Review ${label} without changing files.`,
@@ -411,9 +411,9 @@ export async function createManagedPublicLifecycleHarness(
 		const taskId = prepared.envelopes[0].id
 		const turn = queueTurn(taskId, `Verified report for ${label}.`)
 		const handle = await provider.launchPreparedSubagentGroup(
-			root,
+			parent,
 			prepared,
-			root.getTaskLifetimeCancellationSignal(),
+			parent.getTaskLifetimeCancellationSignal(),
 		)
 		const entry = finalizations().get(taskId)
 		if (!entry) throw new Error("Public launch did not expose its owned finalization")

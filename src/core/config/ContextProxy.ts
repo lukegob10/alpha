@@ -37,6 +37,9 @@ const globalSettingsExportSchema = globalSettingsSchema.omit({
 	listApiConfigMeta: true,
 	currentApiConfigName: true,
 })
+const globalSettingsExportKeys = globalSettingsExportSchema
+	.keyof()
+	.options.filter((key) => !RETIRED_SUBAGENT_SETTING_KEYS.includes(key))
 
 export class ContextProxy {
 	private static readonly credentialLocks = new WeakMap<vscode.ExtensionContext["secrets"], Promise<void>>()
@@ -49,6 +52,7 @@ export class ContextProxy {
 	private globalStateGeneration = 0
 	private secretCache: SecretState
 	private readonly secretReads = new Map<SecretStateKey, symbol>()
+	private readonly secretWrites = new Map<SecretStateKey, { pending: Promise<void>; committed: string | undefined }>()
 	private openAiHeadersRevision = 0
 	private _isInitialized = false
 
@@ -292,6 +296,12 @@ export class ContextProxy {
 		return value !== undefined ? value : defaultValue
 	}
 
+	public getCommittedGlobalState<K extends GlobalStateKey>(key: K): GlobalState[K] {
+		return this.committedGlobalState.has(key)
+			? (this.committedGlobalState.get(key) as GlobalState[K])
+			: this.getGlobalState(key)
+	}
+
 	updateGlobalState<K extends GlobalStateKey>(key: K, value: GlobalState[K], rollbackOnFailure = false) {
 		if (key === "language") {
 			value = languagesSchema.parse(value) as GlobalState[K]
@@ -360,10 +370,8 @@ export class ContextProxy {
 	}
 
 	storeSecret(key: SecretStateKey, value?: string) {
-		// Update cache.
-		this.secretCache[key] = value
-
 		if (key === "vertexJsonCredentials") {
+			this.secretCache[key] = value
 			return this.withCredentialLock(async () => {
 				this.secretCache[key] = value
 				if (value === undefined) {
@@ -377,11 +385,33 @@ export class ContextProxy {
 			})
 		}
 
+		const writes = this.secretWrites.get(key) ?? {
+			pending: Promise.resolve(),
+			committed: this.secretCache[key],
+		}
+		this.secretCache[key] = value
 		this.secretReads.delete(key)
-		// Write directly to context.
-		return value === undefined
-			? this.originalContext.secrets.delete(key)
-			: this.originalContext.secrets.store(key, value)
+		const persist = () =>
+			value === undefined
+				? this.originalContext.secrets.delete(key)
+				: this.originalContext.secrets.store(key, value)
+		const tracked = writes.pending
+			.then(persist, persist)
+			.then(
+				() => {
+					writes.committed = value
+				},
+				(error: unknown) => {
+					if (writes.pending === tracked) this.secretCache[key] = writes.committed
+					throw error
+				},
+			)
+			.finally(() => {
+				if (writes.pending === tracked) this.secretWrites.delete(key)
+			})
+		writes.pending = tracked
+		this.secretWrites.set(key, writes)
+		return tracked
 	}
 
 	/**
@@ -399,11 +429,13 @@ export class ContextProxy {
 				const load = async () => {
 					// Vertex migration already serializes reads and writes under the credential lock.
 					const read = key === "vertexJsonCredentials" ? undefined : Symbol()
+					const writePending = this.secretWrites.has(key)
 					if (read) this.secretReads.set(key, read)
 					let loaded = false
 					try {
 						const value = await this.originalContext.secrets.get(key)
-						if (this.secretReads.get(key) === read) this.secretCache[key] = value
+						// A read started during a write may return the previous durable value.
+						if (!writePending && this.secretReads.get(key) === read) this.secretCache[key] = value
 						loaded = true
 					} catch (error) {
 						logger.error(
@@ -506,48 +538,21 @@ export class ContextProxy {
 	 */
 
 	public getProviderSettings(): ProviderSettings {
-		const values = this.getValues()
+		// A provider snapshot can reach a webview update that deliberately omits task history.
+		// Project the same provider-only surface on valid, unsupported and malformed reads.
+		const values: ProviderSettings = Object.fromEntries(
+			PROVIDER_SETTINGS_KEYS.map((key) => [key, this.getValue(key)]),
+		)
 
 		// Keep unsupported apiProvider values intact. The provider layer owns the
 		// explicit unsupported-provider error and needs the original identifier.
-		const preservedValues = this.sanitizeProviderValues(values)
-		const providerValue = preservedValues.apiProvider
+		const providerValue = values.apiProvider
 		const usePersistedSchema =
 			typeof providerValue === "string" && (!isProviderName(providerValue) || isRetiredProvider(providerValue))
 		const schema = usePersistedSchema ? persistedProviderSettingsSchema : providerSettingsSchema
 
-		try {
-			return schema.parse(preservedValues) as ProviderSettings
-		} catch {
-			return { ...preservedValues } as ProviderSettings
-		}
-	}
-
-	/**
-	 * Removes retired CLI-only fields while preserving unknown apiProvider values.
-	 */
-	private sanitizeProviderValues(values: AlphaCodeSettings): AlphaCodeSettings {
-		// Remove legacy Claude Code CLI wrapper keys that may still exist in global state.
-		// These keys were used by a removed local CLI runner and are no longer part of ProviderSettings.
-		const legacyKeys = ["claudeCodePath", "claudeCodeMaxOutputTokens"] as const
-
-		let sanitizedValues = values
-		for (const key of legacyKeys) {
-			if (key in sanitizedValues) {
-				const copy = { ...sanitizedValues } as Record<string, unknown>
-				delete copy[key as string]
-				sanitizedValues = copy as AlphaCodeSettings
-			}
-		}
-
-		if (
-			typeof values.apiProvider === "string" &&
-			!isProviderName(values.apiProvider) &&
-			!isRetiredProvider(values.apiProvider)
-		) {
-			logger.warn(`[ContextProxy] Preserving unsupported provider "${values.apiProvider}" in settings cache`)
-		}
-		return sanitizedValues
+		const result = schema.safeParse(values)
+		return result.success ? (result.data as ProviderSettings) : values
 	}
 
 	public async setProviderSettings(
@@ -627,17 +632,14 @@ export class ContextProxy {
 	 * Import / Export
 	 */
 
-	public async export(): Promise<GlobalSettings | undefined> {
-		try {
-			const globalSettings = globalSettingsExportSchema.parse(this.getValues())
-
-			// Exports should only contain global settings, so this skips project custom modes (those exist in the .alphamode folder)
-			globalSettings.customModes = globalSettings.customModes?.filter((mode) => mode.source === "global")
-
-			return Object.fromEntries(Object.entries(globalSettings).filter(([_, value]) => value !== undefined))
-		} catch {
-			return undefined
-		}
+	public async export(): Promise<GlobalSettings> {
+		// A backup must observe storage failures that the runtime settings cache can tolerate.
+		const storedSettings = Object.fromEntries(
+			globalSettingsExportKeys.map((key) => [key, this.originalContext.globalState.get(key)]),
+		)
+		const globalSettings = globalSettingsExportSchema.parse(storedSettings)
+		globalSettings.customModes = globalSettings.customModes?.filter((mode) => mode.source === "global")
+		return Object.fromEntries(Object.entries(globalSettings).filter(([, value]) => value !== undefined))
 	}
 
 	/**
@@ -652,7 +654,6 @@ export class ContextProxy {
 		this.committedGlobalState.clear()
 		// Clear in-memory caches
 		this.stateCache = {}
-		this.secretCache = {}
 		this.secretReads.clear()
 
 		await Promise.all([
@@ -660,11 +661,7 @@ export class ContextProxy {
 				this.originalContext.globalState.update(key, undefined),
 			),
 			this.storeOpenAiHeaders(undefined),
-			...SECRET_STATE_KEYS.map((key) =>
-				key === "vertexJsonCredentials"
-					? this.storeSecret(key, undefined)
-					: this.originalContext.secrets.delete(key),
-			),
+			...SECRET_STATE_KEYS.map((key) => this.storeSecret(key, undefined)),
 		])
 
 		await this.initialize()

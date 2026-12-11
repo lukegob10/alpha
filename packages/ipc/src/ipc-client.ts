@@ -101,11 +101,17 @@ export class IpcClient extends EventEmitter<IpcClientEvents> {
 		this._log(...args)
 	}
 
+	/** Commands require an acknowledgement for the current transport connection. */
 	public sendCommand(command: TaskCommand) {
+		const clientId = this._clientId
+		if (!this._isConnected || clientId === undefined) {
+			throw new Error("IPC client is not ready to send commands")
+		}
+
 		const message: IpcMessage = {
 			type: IpcMessageType.TaskCommand,
 			origin: IpcOrigin.Client,
-			clientId: this._clientId!,
+			clientId,
 			data: command,
 		}
 

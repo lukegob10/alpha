@@ -5,12 +5,9 @@ import * as os from "os"
 import * as fs from "fs/promises"
 import {
 	getConfigDirectoriesForCwd,
-	getGlobalConfigDirectory,
 	getProjectConfigDirectory,
-	getProjectConfigPathForRead,
 	getProjectMcpConfigPath,
 } from "../../services/config-paths/index.js"
-import pWaitFor from "p-wait-for"
 import * as vscode from "vscode"
 
 import {
@@ -24,14 +21,19 @@ import {
 	type ChatCommandResult,
 	type GitCommit,
 	TaskLifecycleState,
+	alphaAskResponseSchema,
 	taskApprovalModeUpdateSchema,
 	approvalModeSchema,
 	checkoutDiffPayloadSchema,
 	checkoutRestorePayloadSchema,
 	openDiffPayloadSchema,
+	openAiModelDiscoveryConnectionSchema,
+	mcpServerManagementTargetSchema,
 	scheduledTaskSkillsRequestSchema,
 	scheduledTaskCreationRequestIdSchema,
+	scheduledTaskEditRequestSchema,
 	type ScheduledTaskCreationResult,
+	type ScheduledTaskEditResult,
 	type ScheduledTask,
 	taskReasoningUpdateSchema,
 	sendAndSteerMessageSchema,
@@ -39,9 +41,11 @@ import {
 	webviewFocusChangedMessageSchema,
 	providerProfileRenameRequestSchema,
 	providerProfileSaveRequestSchema,
+	providerProfileSaveIdSchema,
 	providerProfileCreateRequestSchema,
 	type ProviderProfileRenameResult,
 	type ProviderProfileSaveResult,
+	type ProviderSettings,
 	type ProviderSettingsEntry,
 	taskRenameRequestSchema,
 	type TaskRenameResult,
@@ -54,16 +58,24 @@ import { saveTaskMessages } from "../task-persistence"
 import { TaskRenameError } from "../task-persistence/TaskHistoryStore"
 import { ChatForkEmptyError } from "../task-persistence/ThreadHistory"
 
-import type { AlphaProvider } from "./AlphaProvider"
+import type { AlphaProvider, ProviderProfileActionTarget } from "./AlphaProvider"
 import { handleSettingsUpdate } from "./settingsSaveHandler"
 import {
 	ProviderProfileRenameError,
 	ProviderProfileSaveError,
 	ProviderProfileUnavailableError,
+	type ProviderProfileCreateTarget,
+	type ProviderProfileSaveTarget,
 } from "../config/ProviderSettingsManager"
 import { getProviderProfileUnavailableMessage } from "./providerProfileErrors"
 import type { Task } from "../task/Task"
-import { handleCheckpointRestoreOperation, restartTaskFromMessage } from "./checkpointRestoreHandler"
+import {
+	captureCheckpointRestoreTarget,
+	handleCheckpointRestoreOperation,
+	handleDirectCheckpointRestore,
+	restartTaskFromMessage,
+	type CheckpointRestoreTarget,
+} from "./checkpointRestoreHandler"
 import { awaitTaskCancellationBoundary } from "./TaskCancellationBoundary"
 import { handleChatGptAuthMessage } from "./chatGptAuthMessageHandler"
 import { generateErrorDiagnostics } from "./diagnosticsHandler"
@@ -80,7 +92,6 @@ import { t } from "../../i18n"
 import { Package } from "../../shared/package"
 
 import { CodeIndexManager } from "../../services/code-index/manager"
-import { checkExistKey } from "../../shared/checkExistApiConfig"
 import { openFile } from "../../integrations/misc/open-file"
 import { openDiff } from "../../integrations/editor/openDiff"
 import { openHtmlDocumentLink } from "./html-document"
@@ -95,8 +106,10 @@ import { getOpenAiModels } from "../../api/providers/openai"
 import { getVsCodeLmModels } from "../../api/providers/vscode-lm"
 import { openMention } from "../mentions"
 import { searchTicketMentions } from "../../services/tickets/TicketChat"
+import { ScheduledTaskEditConflictError } from "../../services/scheduled-tasks/ScheduledTaskService"
 import { ticketTargetSchema, ticketSearchRequestSchema } from "@alpha-code/types"
-import { resolveImageMentions, textHasImageMention } from "../mentions/resolveImageMentions"
+import { prepareUserMessageImages } from "../mentions/prepareUserMessageImages"
+import { textHasImageMention } from "../mentions/resolveImageMentions"
 import { AlphaIgnoreController } from "../ignore/AlphaIgnoreController"
 import { getWorkspacePath } from "../../utils/path"
 import { Mode, defaultModeSlug } from "../../shared/modes"
@@ -183,6 +196,18 @@ export const webviewMessageHandler = async (
 		commitSearch?: { signal: AbortSignal; cwd?: string; task?: Task }
 		openAiModelDiscoverySignal?: AbortSignal
 		isCurrentWebview?: () => boolean
+		newTaskTarget?: { cwd: string; isCurrent: () => boolean }
+		apiDraftSend?: boolean
+		checkpointRestore?: { target: CheckpointRestoreTarget | undefined }
+		providerProfileAction?: { target: ProviderProfileActionTarget; legacyProfileId?: string }
+		memorySettingsTask?: Task | null
+		approvalTarget?: { task: Task | undefined }
+		workspaceNavigation?: { cwd: string }
+		codeIndexTarget?: {
+			manager?: CodeIndexManager
+			isAvailable: () => boolean
+			isSelected: () => boolean
+		}
 	},
 ) => {
 	// Utility functions provided for concise get/update of global state via contextProxy API.
@@ -192,6 +217,26 @@ export const webviewMessageHandler = async (
 
 	const getCurrentCwd = () => {
 		return provider.getCurrentTask()?.cwd || provider.cwd
+	}
+	const codeIndexTarget = options?.codeIndexTarget
+	const getCodeIndexManager = () => (codeIndexTarget?.isAvailable() ? codeIndexTarget.manager : undefined)
+	const postCodeIndexStatus = async (manager: CodeIndexManager) => {
+		if (codeIndexTarget?.isSelected()) {
+			await provider.postMessageToWebview({ type: "indexingStatusUpdate", values: manager.getCurrentStatus() })
+		}
+	}
+
+	const getMcpManagementTarget = (serverName = message.serverName) => {
+		const target = mcpServerManagementTargetSchema.safeParse({
+			serverName,
+			source: message.source,
+			projectPath: message.projectPath,
+		})
+		if (!target.success) return undefined
+		return {
+			...target.data,
+			projectPath: target.data.source === "project" ? target.data.projectPath : undefined,
+		}
 	}
 
 	const getCurrentMode = async (): Promise<string> => {
@@ -239,26 +284,32 @@ export const webviewMessageHandler = async (
 		return getSkillCommands(skillsManager.getSkillsForMode(mode))
 	}
 
-	/**
-	 * Resolves image file mentions in incoming messages.
-	 * Matches read_file behavior: respects size limits and model capabilities.
-	 */
-	const resolveIncomingImages = async (payload: { text?: string; images?: string[]; taskId?: string }) => {
-		const text = payload.text ?? ""
-		const images = payload.images
-		if (!images?.length && !textHasImageMention(text)) {
-			return { text, images: [] }
+	const resolveIncomingImages = async ({
+		text: inputText,
+		images,
+		task,
+		draftCwd,
+	}: {
+		text?: string
+		images?: string[]
+		task?: Task
+		draftCwd?: string
+	}) => {
+		const text = inputText ?? ""
+		if (!images?.length && !textHasImageMention(text)) return { text, images: [] }
+		const resolved = await prepareUserMessageImages(
+			{
+				text,
+				images,
+				task,
+				draftCwd,
+				signal: task?.getTaskLifetimeCancellationSignal?.(),
+			},
+			() => provider.getState(),
+		)
+		if (options?.isCurrentWebview?.() === false || (task?.taskId && provider.getLiveTask(task.taskId) !== task)) {
+			throw new Error("The message recipient changed during image preparation")
 		}
-		const currentTask = payload.taskId ? provider.getLiveTask(payload.taskId) : provider.getCurrentTask()
-		const state = await provider.getState()
-		const resolved = await resolveImageMentions({
-			text,
-			images,
-			cwd: currentTask?.cwd ?? getCurrentCwd(),
-			alphaIgnoreController: currentTask?.alphaIgnoreController,
-			maxImageFileSize: state.maxImageFileSize,
-			maxTotalImageSize: state.maxTotalImageSize,
-		})
 		return resolved
 	}
 
@@ -268,7 +319,7 @@ export const webviewMessageHandler = async (
 		errorCode?: ChatCommandErrorCode,
 		deliveryState?: ChatCommandResult["deliveryState"],
 	) => {
-		if (!message.requestId) return
+		if (!message.requestId || options?.isCurrentWebview?.() === false) return
 		await provider.postMessageToWebview({
 			type: "chatCommandResult",
 			taskId: message.taskId,
@@ -487,17 +538,12 @@ export const webviewMessageHandler = async (
 	 * Handles confirmed message editing from webview dialog
 	 */
 	const handleEditMessageConfirm = async (
+		currentAlpha: Task,
 		messageTs: number,
 		editedContent: string,
 		restoreCheckpoint?: boolean,
 		images?: string[],
 	): Promise<void> => {
-		const currentAlpha = getTaskForMessage(provider, message, { allowActiveFallback: true })
-		if (!currentAlpha) {
-			console.error("[handleEditMessageConfirm] No current task available")
-			return
-		}
-
 		// Use findMessageIndices to find messages based on timestamp
 		const { messageIndex, apiConversationHistoryIndex } = findMessageIndices(messageTs, currentAlpha)
 
@@ -616,13 +662,14 @@ export const webviewMessageHandler = async (
 			const webviewLaunchStartedAt = performance.now()
 			const isCurrentWebview = options?.isCurrentWebview ?? (() => true)
 			provider.clearPublishedTaskTranscriptRevisions(isCurrentWebview)
-			// Load custom modes first
-			const customModes = await provider.customModesManager.getCustomModes()
-			if (!isCurrentWebview()) break
-			await updateGlobalState("customModes", customModes)
+			try {
+				await provider.prepareProviderProfilesForWebview(isCurrentWebview)
+			} catch {
+				provider.log("[webviewDidLaunch] Failed to prepare saved provider profiles")
+			}
 			if (!isCurrentWebview()) break
 
-			await provider.postStateToWebview({ deferTaskHistory: true })
+			await provider.postStateToWebview({ deferTaskHistory: true, isCurrentWebview })
 			if (!isCurrentWebview()) break
 			if (process.env.ALPHA_TASK_OBSERVABILITY === "1") {
 				provider.log(
@@ -652,60 +699,6 @@ export const webviewMessageHandler = async (
 			}
 			if (!isCurrentWebview()) break
 
-			void provider.providerSettingsManager
-				.listConfig()
-				.then(async (listApiConfig) => {
-					if (!listApiConfig) {
-						return
-					}
-
-					if (listApiConfig.length === 1) {
-						// Check if first time init then sync with the current configuration when
-						// the persisted profile has no model metadata yet.
-						if (!listApiConfig[0].modelId) {
-							const { apiConfiguration } = await provider.getState()
-
-							// Only save if the current configuration has meaningful settings
-							// (e.g., API keys). This prevents saving a default "anthropic"
-							// fallback when no real config exists, which can happen during
-							// initialization before provider settings are applied.
-							if (checkExistKey(apiConfiguration)) {
-								await provider.providerSettingsManager.saveConfig(
-									listApiConfig[0].name ?? "default",
-									apiConfiguration,
-								)
-
-								listApiConfig[0].apiProvider = apiConfiguration.apiProvider
-							}
-						}
-					}
-
-					const currentConfigName = getGlobalState("currentApiConfigName")
-
-					if (currentConfigName) {
-						if (!(await provider.providerSettingsManager.hasConfig(currentConfigName))) {
-							// Current config name not valid, get first config in list.
-							const name = listApiConfig[0]?.name
-							await updateGlobalState("currentApiConfigName", name)
-
-							if (name) {
-								await provider.activateProviderProfile({ name })
-								return
-							}
-						}
-					}
-
-					await Promise.all([
-						await updateGlobalState("listApiConfigMeta", listApiConfig),
-						await provider.postMessageToWebview({ type: "listApiConfig", listApiConfig }),
-					])
-				})
-				.catch((error) =>
-					provider.log(
-						`Error list api configuration: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
-					),
-				)
-
 			if (isCurrentWebview()) {
 				provider.isViewLaunched = true
 				void provider.broadcastTaskHistoryUpdate().catch((error) => {
@@ -725,7 +718,15 @@ export const webviewMessageHandler = async (
 				break
 			}
 			const navigationGeneration = provider.getTaskNavigationGeneration()
-			const stillCurrent = () => provider.getTaskNavigationGeneration() === navigationGeneration
+			const draftCwd = options?.newTaskTarget?.cwd ?? getWorkspacePath()
+			const stillCurrent = () =>
+				options?.isCurrentWebview?.() !== false &&
+				(options?.newTaskTarget?.isCurrent() ?? provider.getTaskNavigationGeneration() === navigationGeneration)
+			if (!stillCurrent()) {
+				if (options?.apiDraftSend) throw new Error("The chat draft is no longer selected")
+				await postChatCommandResult("newTask", "rejected", "task_unavailable")
+				break
+			}
 			// Initializing new instance of Alpha will make sure that any
 			// agentically running promises in old instance don't affect our new
 			// task. This essentially creates a fresh slate for the new task.
@@ -735,7 +736,12 @@ export const webviewMessageHandler = async (
 				values: { force: true },
 			})
 			try {
-				const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
+				const resolved = await resolveIncomingImages({ text: message.text, images: message.images, draftCwd })
+				if (!stillCurrent()) {
+					if (options?.apiDraftSend) throw new Error("The chat draft is no longer selected")
+					await postChatCommandResult("newTask", "rejected", "task_unavailable")
+					break
+				}
 				await provider.createTask(
 					resolved.text,
 					resolved.images,
@@ -743,6 +749,8 @@ export const webviewMessageHandler = async (
 					{
 						taskId: message.taskId,
 						preserveExisting: true,
+						workspacePath: draftCwd || path.join(os.homedir(), "Desktop"),
+						isAdmissionCurrent: stillCurrent,
 						...(message.taskApprovalMode === undefined
 							? {}
 							: { taskApprovalMode: message.taskApprovalMode }),
@@ -751,6 +759,8 @@ export const webviewMessageHandler = async (
 				)
 				await postChatCommandResult("newTask", "accepted")
 			} catch (error) {
+				if (options?.apiDraftSend) throw error
+				if (options?.isCurrentWebview?.() === false) break
 				await postChatCommandResult("newTask", "rejected", "unknown")
 				// Failure recovery belongs to this submission, never a later navigation.
 				if (!message.requestId && stillCurrent()) {
@@ -797,7 +807,7 @@ export const webviewMessageHandler = async (
 					const isRetainedInputPending = () =>
 						!!requestId &&
 						!task.apiConversationHistory?.some((entry) => entry.queued_message_ids?.includes(requestId)) &&
-						!!queue?.messages.some((entry) => entry.id === requestId)
+						!!queue?.getMessage(requestId)
 					let deliveryState: ChatCommandResult["deliveryState"]
 					if (queue && isRetainedInputPending()) {
 						// Admission remains accepted when preparation releases its selected
@@ -826,7 +836,7 @@ export const webviewMessageHandler = async (
 					const resolved = await resolveIncomingImages({
 						text: message.text,
 						images: message.images,
-						taskId: message.taskId,
+						task,
 					})
 					if (message.requestId) {
 						// History restoration owns the FIFO while its transcript and resume ask
@@ -881,9 +891,15 @@ export const webviewMessageHandler = async (
 					await postChatCommandResult("askResponse", "rejected", "stale_ask")
 					break
 				}
+				const response = alphaAskResponseSchema.safeParse(message.askResponse)
+				if (!response.success) {
+					await postChatCommandResult("askResponse", "rejected", "unknown")
+					break
+				}
+				const askResponse = response.data
 				if (
 					message.requestId &&
-					message.askResponse === "messageResponse" &&
+					askResponse === "messageResponse" &&
 					(await task.hasAcceptedQueuedUserMessage?.(message.requestId))
 				) {
 					await postChatCommandResult("askResponse", "accepted")
@@ -896,13 +912,13 @@ export const webviewMessageHandler = async (
 					resolved = await resolveIncomingImages({
 						text: message.text,
 						images: message.images,
-						taskId: message.taskId,
+						task,
 					})
 				} catch {
 					await postChatCommandResult("askResponse", "rejected", "image_resolution_failed")
 					break
 				}
-				if (message.askResponse === "messageResponse" && message.asyncUserInputMessageTs !== undefined) {
+				if (askResponse === "messageResponse" && message.asyncUserInputMessageTs !== undefined) {
 					// Async cards are independent input. A newly published ask must never claim their reply.
 					let queued = false
 					try {
@@ -935,17 +951,13 @@ export const webviewMessageHandler = async (
 					expectedAskTs !== activeAskTs() ||
 					(expectedAskTs === undefined &&
 						typeof task.getActiveAskTimestamp === "function" &&
-						!(
-							message.requestId &&
-							message.askResponse === "messageResponse" &&
-							message.askMessageTs === undefined
-						))
+						!(message.requestId && askResponse === "messageResponse" && message.askMessageTs === undefined))
 				) {
 					provider.log("[webviewMessageHandler] Ignoring a response to a replaced ask")
 					await postChatCommandResult("askResponse", "rejected", "stale_ask")
 					break
 				}
-				if (message.requestId && message.askResponse === "messageResponse") {
+				if (message.requestId && askResponse === "messageResponse") {
 					try {
 						await task.submitUserMessage(
 							resolved.text ?? "",
@@ -966,7 +978,7 @@ export const webviewMessageHandler = async (
 					break
 				}
 				const accepted = task.handleWebviewAskResponse(
-					message.askResponse!,
+					askResponse,
 					resolved.text,
 					resolved.images,
 					undefined,
@@ -974,10 +986,7 @@ export const webviewMessageHandler = async (
 				)
 				if (accepted === false) {
 					provider.log("[webviewMessageHandler] Ignoring an already-answered ask response")
-					if (
-						message.askResponse === "messageResponse" &&
-						(resolved.text?.trim() || resolved.images?.length)
-					) {
+					if (askResponse === "messageResponse" && (resolved.text?.trim() || resolved.images?.length)) {
 						const queued = await provider.queueMessageForTaskDurably(
 							task.taskId,
 							resolved.text ?? "",
@@ -995,7 +1004,7 @@ export const webviewMessageHandler = async (
 					}
 					break
 				}
-				if (message.askResponse === "messageResponse") {
+				if (askResponse === "messageResponse") {
 					await acknowledgeAsyncUserInput(provider, task, message.asyncUserInputMessageTs)
 				}
 				await postChatCommandResult("askResponse", "accepted")
@@ -1017,7 +1026,17 @@ export const webviewMessageHandler = async (
 			break
 
 		case "memoryReset":
-			await provider.resetMemories()
+			try {
+				await provider.resetMemories()
+			} catch (error) {
+				provider.log(`[Memory] Reset failed: ${error instanceof Error ? error.message : String(error)}`)
+				if (options?.isCurrentWebview?.() !== false) {
+					void Promise.resolve(vscode.window.showErrorMessage(t("common:memory.resetFailed"))).catch(() =>
+						provider.log("[Memory] Could not show the reset error"),
+					)
+				}
+				break
+			}
 			await provider.postStateToWebview()
 			break
 
@@ -1026,13 +1045,26 @@ export const webviewMessageHandler = async (
 			break
 
 		case "updateSettings":
-			await handleSettingsUpdate(provider, message)
+			await handleSettingsUpdate(provider, message, options?.memorySettingsTask)
 			break
 
 		case "terminalOperation":
-			if (message.terminalOperation) {
+			if (message.terminalOperationExecutionId !== undefined) {
+				if (
+					message.terminalOperation === "abort" &&
+					typeof message.taskId === "string" &&
+					message.taskId &&
+					typeof message.terminalOperationExecutionId === "string" &&
+					message.terminalOperationExecutionId
+				) {
+					await provider
+						.getLiveTask(message.taskId)
+						?.stopCommandExecution(message.terminalOperationExecutionId)
+				}
+			} else if (message.terminalOperation) {
 				await getRequiredTaskForMessage(provider, message, "terminalOperation")?.handleTerminalOperation(
 					message.terminalOperation,
+					message.askMessageTs,
 				)
 			}
 			break
@@ -1253,19 +1285,23 @@ export const webviewMessageHandler = async (
 			await provider.resetState()
 			break
 		case "requestOpenAiModels": {
-			const { baseUrl, apiKey, openAiHeaders } = message.values ?? {}
 			const signal = options?.openAiModelDiscoverySignal
-			if (
-				typeof baseUrl !== "string" ||
-				!baseUrl ||
-				!apiKey ||
-				signal?.aborted ||
-				options?.isCurrentWebview?.() === false
-			)
-				break
-			const openAiModels = await getOpenAiModels(baseUrl, apiKey, openAiHeaders, signal)
-			if (signal?.aborted || options?.isCurrentWebview?.() === false) break
-			await provider.postMessageToWebview({ type: "openAiModels", openAiModels, requestId: message.requestId })
+			if (!message.requestId || signal?.aborted || options?.isCurrentWebview?.() === false) break
+			const connection = openAiModelDiscoveryConnectionSchema.safeParse(message.values)
+			const result = connection.success
+				? await getOpenAiModels(
+						connection.data.baseUrl,
+						connection.data.apiKey,
+						connection.data.openAiHeaders,
+						signal,
+					)
+				: ({ status: "error" } as const)
+			if (!result || signal?.aborted || options?.isCurrentWebview?.() === false) break
+			await provider.postMessageToWebview({
+				type: "openAiModels",
+				openAiModelDiscovery: result,
+				requestId: message.requestId,
+			})
 			break
 		}
 		case "requestVsCodeLmModels":
@@ -1274,7 +1310,8 @@ export const webviewMessageHandler = async (
 			provider.postMessageToWebview({ type: "vsCodeLmModels", vsCodeLmModels })
 			break
 		case "openImage":
-			openImage(message.text!, { values: message.values })
+			if (typeof message.text !== "string" || !message.text.trim() || message.text.includes("\0")) break
+			await openImage(message.text, { values: message.values, cwd: options?.workspaceNavigation?.cwd })
 			break
 		case "saveImage":
 			if (message.dataUri) {
@@ -1316,12 +1353,14 @@ export const webviewMessageHandler = async (
 				break
 			const line: unknown = message.values?.line
 			if (line !== undefined && (typeof line !== "number" || !Number.isSafeInteger(line) || line < 1)) break
-			let filePath = message.text
-			if (!path.isAbsolute(filePath)) {
-				filePath = path.join(getCurrentCwd(), filePath)
+			const absolute = path.isAbsolute(message.text)
+			const cwd = options?.workspaceNavigation?.cwd
+			if (!absolute && !cwd) {
+				void vscode.window.showErrorMessage(t("common:errors.no_workspace"))
+				break
 			}
 			// Navigation is read-only; never forward legacy creation/content options from a webview.
-			await openFile(filePath, line === undefined ? undefined : { line })
+			await openFile(message.text, absolute ? (line === undefined ? undefined : { line }) : { cwd, line })
 			break
 		}
 		case "openDiff": {
@@ -1345,11 +1384,22 @@ export const webviewMessageHandler = async (
 			// without exposing a separate, unbounded filesystem read capability.
 			break
 		case "openMention":
-			await openMention(getCurrentCwd(), message.text)
+			if (typeof message.text !== "string" || !message.text.trim() || message.text.includes("\0")) break
+			await openMention(options?.workspaceNavigation?.cwd ?? "", message.text)
 			break
 		case "openTicket": {
 			const target = ticketTargetSchema.safeParse(message.ticketTarget)
-			if (target.success) await vscode.commands.executeCommand("alpha.openTickets", target.data)
+			if (target.success) {
+				try {
+					await vscode.commands.executeCommand("alpha.openTickets", target.data)
+				} catch (error) {
+					if (error instanceof vscode.CancellationError) break
+					provider.log(
+						`[Tickets] Could not open ticket: ${error instanceof Error ? error.message : String(error)}`,
+					)
+					void vscode.window.showErrorMessage(t("common:ticketNavigation.undelivered"))
+				}
+			}
 			break
 		}
 		case "openTickets":
@@ -1375,7 +1425,10 @@ export const webviewMessageHandler = async (
 			}
 			const result = search
 				? await searchTicketMentions(search.cwd, message, search.signal)
-				: await searchTicketMentions(task?.cwd ?? provider.cwd, message)
+				: await searchTicketMentions(
+						task?.cwd ?? (message.workspaceScope === true ? getWorkspacePath() : provider.cwd),
+						message,
+					)
 			search?.signal.throwIfAborted()
 			if (result) await provider.postMessageToWebview({ type: "ticketSearchResults", ticketSearch: result })
 			break
@@ -1396,48 +1449,10 @@ export const webviewMessageHandler = async (
 		case "checkpointRestore": {
 			const result = checkoutRestorePayloadSchema.safeParse(message.payload)
 			if (!result.success) break
-			const { taskId } = message
-			if (!taskId) {
-				provider.log("[webviewMessageHandler] Ignoring checkpointRestore: missing taskId")
-				break
-			}
-
-			await provider.cancelTask(taskId, "checkpoint_restore")
-			const task = getRequiredTaskForMessage(provider, message, "checkpointRestore")
-			if (!task) break
-			const isCurrentTask = () => provider.getLiveTask(taskId) === task
-
-			try {
-				await pWaitFor(() => task.isInitialized || !isCurrentTask(), { timeout: 3_000 })
-			} catch {
-				void vscode.window.showErrorMessage(t("common:errors.checkpoint_timeout"))
-				break
-			}
-			if (!isCurrentTask()) break
-
-			try {
-				const restored = await provider.runWorkspaceMutation(task, "checkpoint_restore", async () => {
-					if (!isCurrentTask()) return false
-					return task.checkpointRestore(result.data)
-				})
-				if (!restored || !isCurrentTask()) break
-
-				// Checkpoint restore stops its runtime. Reopen the updated transcript through its owner.
-				const owner = provider.getTaskOwner(taskId) ?? provider
-				const { historyItem } = await owner.getTaskWithId(taskId, { includeApiConversationHistory: false })
-				if (!isCurrentTask()) break
-				await owner.createTaskWithHistoryItem(
-					{ ...historyItem, rootTask: task.rootTask, parentTask: task.parentTask },
-					{
-						preserveExisting: true,
-						requireExplicitResume: true,
-						background: owner.getCurrentTask()?.taskId !== taskId,
-						isRestoreCurrent: isCurrentTask,
-					},
-				)
-			} catch {
-				void vscode.window.showErrorMessage(t("common:errors.checkpoint_failed"))
-			}
+			const target = options?.checkpointRestore
+				? options.checkpointRestore.target
+				: captureCheckpointRestoreTarget(provider, message.taskId)
+			if (target) await handleDirectCheckpointRestore(provider, target, result.data, options?.isCurrentWebview)
 			break
 		}
 		case "closeTask":
@@ -1657,14 +1672,13 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "deleteMcpServer": {
-			if (!message.serverName) {
-				break
-			}
+			const target = getMcpManagementTarget()
+			if (!target) break
 
 			try {
-				provider.log(`Attempting to delete MCP server: ${message.serverName}`)
-				await provider.getMcpHub()?.deleteServer(message.serverName, message.source as "global" | "project")
-				provider.log(`Successfully deleted MCP server: ${message.serverName}`)
+				provider.log(`Attempting to delete MCP server: ${target.serverName}`)
+				await provider.getMcpHub()?.deleteServer(target.serverName, target.source, target.projectPath)
+				provider.log(`Successfully deleted MCP server: ${target.serverName}`)
 
 				// Refresh the webview state
 				await provider.postStateToWebview()
@@ -1676,8 +1690,10 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "restartMcpServer": {
+			const target = getMcpManagementTarget(message.serverName ?? message.text)
+			if (!target) break
 			try {
-				await provider.getMcpHub()?.restartConnection(message.text!, message.source as "global" | "project")
+				await provider.getMcpHub()?.restartConnection(target.serverName, target.source, target.projectPath)
 			} catch (error) {
 				provider.log(
 					`Failed to retry connection for ${message.text}: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
@@ -1686,14 +1702,17 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "toggleToolAlwaysAllow": {
+			const target = getMcpManagementTarget()
+			if (!target || typeof message.toolName !== "string" || typeof message.alwaysAllow !== "boolean") break
 			try {
 				await provider
 					.getMcpHub()
 					?.toggleToolAlwaysAllow(
-						message.serverName!,
-						message.source as "global" | "project",
-						message.toolName!,
-						Boolean(message.alwaysAllow),
+						target.serverName,
+						target.source,
+						message.toolName,
+						message.alwaysAllow,
+						target.projectPath,
 					)
 			} catch (error) {
 				provider.log(
@@ -1703,14 +1722,17 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "toggleToolEnabledForPrompt": {
+			const target = getMcpManagementTarget()
+			if (!target || typeof message.toolName !== "string" || typeof message.isEnabled !== "boolean") break
 			try {
 				await provider
 					.getMcpHub()
 					?.toggleToolEnabledForPrompt(
-						message.serverName!,
-						message.source as "global" | "project",
-						message.toolName!,
-						Boolean(message.isEnabled),
+						target.serverName,
+						target.source,
+						message.toolName,
+						message.isEnabled,
+						target.projectPath,
 					)
 			} catch (error) {
 				provider.log(
@@ -1720,14 +1742,12 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "toggleMcpServer": {
+			const target = getMcpManagementTarget()
+			if (!target || typeof message.disabled !== "boolean") break
 			try {
 				await provider
 					.getMcpHub()
-					?.toggleServerDisabled(
-						message.serverName!,
-						message.disabled!,
-						message.source as "global" | "project",
-					)
+					?.toggleServerDisabled(target.serverName, message.disabled, target.source, target.projectPath)
 			} catch (error) {
 				provider.log(
 					`Failed to toggle MCP server ${message.serverName}: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
@@ -2059,6 +2079,14 @@ export const webviewMessageHandler = async (
 			}
 			break
 		case "upsertApiConfiguration": {
+			const action = options?.providerProfileAction
+			const saveProfile = (
+				target: ProviderProfileCreateTarget | ProviderProfileSaveTarget,
+				settings: ProviderSettings,
+			) =>
+				action
+					? provider.upsertProviderProfile(target, settings, true, action.target)
+					: provider.upsertProviderProfile(target, settings)
 			if ("apiConfigurationCreateOnly" in message) {
 				const name = typeof message.text === "string" ? message.text.trim() : ""
 				if (
@@ -2073,10 +2101,7 @@ export const webviewMessageHandler = async (
 					break
 				}
 				try {
-					await provider.upsertProviderProfile(
-						{ name, createOnly: true, caseInsensitive: true },
-						message.apiConfiguration,
-					)
+					await saveProfile({ name, createOnly: true, caseInsensitive: true }, message.apiConfiguration)
 				} catch (error) {
 					const code = error instanceof ProviderProfileSaveError ? error.code : "saveFailed"
 					const key =
@@ -2098,7 +2123,16 @@ export const webviewMessageHandler = async (
 				!("apiConfigurationReturnVersion" in message)
 			) {
 				if (message.text && message.apiConfiguration) {
-					await provider.upsertProviderProfile(message.text, message.apiConfiguration)
+					if (action) {
+						const target = action.legacyProfileId
+							? { id: action.legacyProfileId, expectedName: message.text }
+							: { name: message.text, createOnly: true as const }
+						try {
+							await saveProfile(target, message.apiConfiguration)
+						} catch {
+							void vscode.window.showErrorMessage(t("common:errors.create_api_config"))
+						}
+					} else await provider.upsertProviderProfile(message.text, message.apiConfiguration)
 				}
 				break
 			}
@@ -2130,7 +2164,11 @@ export const webviewMessageHandler = async (
 					creationResult = { requestId, status: "error", error: "invalid" }
 				} else {
 					try {
-						const saved = await provider.createProviderProfile(creation.data.name, message.apiConfiguration)
+						const saved = await provider.createProviderProfile(
+							creation.data.name,
+							message.apiConfiguration,
+							...(action ? [action.target] : []),
+						)
 						creationResult = {
 							requestId,
 							status: "success",
@@ -2178,7 +2216,7 @@ export const webviewMessageHandler = async (
 				result = { requestId, status: "error", error: "invalid" }
 			} else {
 				try {
-					const saved = await provider.upsertProviderProfile(
+					const saved = await saveProfile(
 						{
 							id: parsed.data.id,
 							...(parsed.data.expectedVersion === undefined
@@ -2404,12 +2442,16 @@ export const webviewMessageHandler = async (
 				break
 			}
 
-			const result = provider.updateTaskApprovalMode(parsed.data)
+			const { taskId, requestId: validRequestId } = parsed.data
+			const result =
+				options?.approvalTarget && (!options.approvalTarget.task || options.approvalTarget.task !== provider.getLiveTask(taskId))
+					? { requestId: validRequestId, taskId, status: "targetUnavailable" as const }
+					: await provider.updateTaskApprovalMode(parsed.data)
 			await provider.postMessageToWebview({
 				type: "taskApprovalModeUpdated",
 				taskApprovalModeUpdateResult: result,
 			})
-			if (result.status === "applied") await provider.postStateToWebview()
+			if (result.status !== "targetUnavailable") await provider.postStateToWebview()
 			break
 		}
 		case "getReasoningCapabilities": {
@@ -2432,13 +2474,23 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "deleteApiConfiguration":
-			if (message.text) {
+			if (typeof message.text === "string" && message.text) {
 				// Capture authoritative identity before confirmation yields. A reused
 				// display name cannot grant deletion authority over its successor.
+				const action = options?.providerProfileAction
+				const requestedId =
+					message.apiConfigurationDeleteId !== undefined
+						? message.apiConfigurationDeleteId
+						: action?.legacyProfileId
+				const id = providerProfileSaveIdSchema.safeParse(requestedId)
+				if ((action || requestedId !== undefined) && !id.success) {
+					void vscode.window.showErrorMessage(t("common:errors.delete_api_config"))
+					break
+				}
 				let profile: ProviderSettingsEntry | undefined
 				try {
 					profile = (await provider.providerSettingsManager.listConfig()).find(
-						({ name }) => name === message.text,
+						({ name, id: entryId }) => name === message.text && (!id.success || id.data === entryId),
 					)
 				} catch {
 					provider.log("[ProviderProfileDelete] identity_read_failed")
@@ -2460,7 +2512,7 @@ export const webviewMessageHandler = async (
 				}
 
 				try {
-					await provider.deleteProviderProfile(profile)
+					await provider.deleteProviderProfile(profile, ...(action ? [action.target] : []))
 				} catch {
 					provider.log("[ProviderProfileDelete] delete_failed")
 					void vscode.window.showErrorMessage(t("common:errors.delete_api_config"))
@@ -2482,13 +2534,15 @@ export const webviewMessageHandler = async (
 			break
 		case "editMessageConfirm":
 			if (message.messageTs && (message.text?.trim() || message.images?.length)) {
-				if (!getTaskForMessage(provider, message, { allowActiveFallback: true })) break
+				const task = getTaskForMessage(provider, message, { allowActiveFallback: true })
+				if (!task) break
 				const resolved = await resolveIncomingImages({
 					text: message.text,
 					images: message.images,
-					taskId: message.taskId,
+					task,
 				})
 				await handleEditMessageConfirm(
+					task,
 					message.messageTs,
 					resolved.text,
 					message.restoreCheckpoint,
@@ -2509,16 +2563,13 @@ export const webviewMessageHandler = async (
 			}
 			break
 
-		case "updateMcpTimeout":
-			if (message.serverName && typeof message.timeout === "number") {
+		case "updateMcpTimeout": {
+			const target = getMcpManagementTarget()
+			if (target && typeof message.timeout === "number") {
 				try {
 					await provider
 						.getMcpHub()
-						?.updateServerTimeout(
-							message.serverName,
-							message.timeout,
-							message.source as "global" | "project",
-						)
+						?.updateServerTimeout(target.serverName, message.timeout, target.source, target.projectPath)
 				} catch (error) {
 					provider.log(
 						`Failed to update timeout for ${message.serverName}: ${JSON.stringify(error, Object.getOwnPropertyNames(error), 2)}`,
@@ -2527,6 +2578,7 @@ export const webviewMessageHandler = async (
 				}
 			}
 			break
+		}
 		case "updateCustomMode":
 			if (message.modeConfig) {
 				try {
@@ -2544,63 +2596,20 @@ export const webviewMessageHandler = async (
 			break
 		case "deleteCustomMode":
 			if (message.slug) {
-				// Get the mode details to determine source and rules folder path
-				const customModes = await provider.customModesManager.getCustomModes()
-				const modeToDelete = customModes.find((mode) => mode.slug === message.slug)
-
-				if (!modeToDelete) {
-					break
-				}
-
-				// Determine the scope based on source (project or global)
-				const scope = modeToDelete.source || "global"
-
-				// Determine the rules folder path
-				let rulesFolderPath: string
-				if (scope === "project") {
-					const workspacePath = getWorkspacePath()
-					if (workspacePath) {
-						rulesFolderPath = await getProjectConfigPathForRead(workspacePath, `rules-${message.slug}`)
-					} else {
-						break
-					}
-				} else {
-					rulesFolderPath = path.join(getGlobalConfigDirectory(), `rules-${message.slug}`)
-				}
-
-				// Check if the rules folder exists
-				const rulesFolderExists = await fileExistsAtPath(rulesFolderPath)
-
-				// If this is a check request, send back the folder info
+				const workspacePath = getWorkspacePath()
 				if (message.checkOnly) {
 					await provider.postMessageToWebview({
 						type: "deleteCustomModeCheck",
 						slug: message.slug,
-						rulesFolderPath: rulesFolderExists ? rulesFolderPath : undefined,
+						rulesFolderPath: await provider.customModesManager.getCustomModeRulesFolder(
+							message.slug,
+							workspacePath,
+						),
 					})
 					break
 				}
 
-				// Delete the mode
-				await provider.customModesManager.deleteCustomMode(message.slug)
-
-				// Delete the rules folder if it exists
-				if (rulesFolderExists) {
-					try {
-						await fs.rm(rulesFolderPath, { recursive: true, force: true })
-						provider.log(`Deleted rules folder for mode ${message.slug}: ${rulesFolderPath}`)
-					} catch (error) {
-						provider.log(`Failed to delete rules folder for mode ${message.slug}: ${error}`)
-						// Notify the user about the failure
-						vscode.window.showErrorMessage(
-							t("common:errors.delete_rules_folder_failed", {
-								rulesFolderPath,
-								error: error instanceof Error ? error.message : String(error),
-							}),
-						)
-						// Continue with mode deletion even if folder deletion fails
-					}
-				}
+				if (!(await provider.customModesManager.deleteCustomMode(message.slug, workspacePath))) break
 
 				// Switch back to default mode after deletion
 				await updateGlobalState("mode", defaultModeSlug)
@@ -2687,6 +2696,7 @@ export const webviewMessageHandler = async (
 			break
 		case "importMode":
 			try {
+				const workspacePath = getWorkspacePath()
 				// Get last used directory for import
 				const lastImportPath = getGlobalState("lastModeImportPath")
 				let defaultUri: vscode.Uri | undefined
@@ -2697,10 +2707,7 @@ export const webviewMessageHandler = async (
 					defaultUri = vscode.Uri.file(lastDir)
 				} else {
 					// Default to workspace or home directory
-					const workspaceFolders = vscode.workspace.workspaceFolders
-					if (workspaceFolders && workspaceFolders.length > 0) {
-						defaultUri = vscode.Uri.file(workspaceFolders[0].uri.fsPath)
-					}
+					if (workspacePath) defaultUri = vscode.Uri.file(workspacePath)
 				}
 
 				// Show file picker to select YAML file
@@ -2720,12 +2727,13 @@ export const webviewMessageHandler = async (
 					await updateGlobalState("lastModeImportPath", fileUri[0].fsPath)
 
 					// Read the file content
-					const yamlContent = await fs.readFile(fileUri[0].fsPath, "utf-8")
+					const yamlContent = Buffer.from(await vscode.workspace.fs.readFile(fileUri[0])).toString("utf-8")
 
 					// Import the mode with the specified source level
 					const result = await provider.customModesManager.importModeWithRules(
 						yamlContent,
 						message.source === "global" ? "global" : "project", // Mode imports support user sources only.
+						workspacePath,
 					)
 
 					if (result.success) {
@@ -2806,6 +2814,9 @@ export const webviewMessageHandler = async (
 			}
 			const settings = parsedSettings.data
 			try {
+				const currentCodeIndexManager = provider.getCurrentWorkspaceCodeIndexManager()
+				const indexManagers = new Set(CodeIndexManager.getAllInstances())
+				if (currentCodeIndexManager) indexManagers.add(currentCodeIndexManager)
 				const currentConfig = { ...(getGlobalState("codebaseIndexConfig") || {}) }
 
 				for (const field of [
@@ -2840,6 +2851,9 @@ export const webviewMessageHandler = async (
 
 				// Save global state first
 				await updateGlobalState("codebaseIndexConfig", globalStateConfig)
+				if (!settings.codebaseIndexEnabled && !getGlobalState("codebaseIndexConfig")?.codebaseIndexEnabled) {
+					for (const manager of indexManagers) manager.stopIndexing()
+				}
 
 				// Save secrets directly using context proxy
 				if (settings.codeIndexQdrantApiKey !== undefined) {
@@ -2878,6 +2892,9 @@ export const webviewMessageHandler = async (
 						"codebaseIndexBedrockApiKey",
 						settings.codebaseIndexBedrockApiKey,
 					)
+				if (settings.codebaseIndexEnabled && indexManagers.size) {
+					await provider.contextProxy.refreshSecrets()
+				}
 				// Send success response first - settings are saved regardless of validation
 				await provider.postMessageToWebview({
 					type: "codeIndexSettingsSaved",
@@ -2888,41 +2905,23 @@ export const webviewMessageHandler = async (
 				// Update webview state
 				await provider.postStateToWebview()
 
-				// Then handle validation and initialization for the current workspace
-				const currentCodeIndexManager = provider.getCurrentWorkspaceCodeIndexManager()
-				if (currentCodeIndexManager) {
+				// Reconcile every manager against the same global settings, including a cold selected root.
+				for (const manager of indexManagers) {
 					try {
-						await currentCodeIndexManager.handleSettingsChange()
+						await manager.handleSettingsChange(provider.contextProxy, { refreshSecrets: false })
 					} catch (error) {
 						provider.log(
 							`Code index settings validation failed: ${error instanceof Error ? error.message : String(error)}`,
 						)
-						await provider.postMessageToWebview({
-							type: "indexingStatusUpdate",
-							values: currentCodeIndexManager.getCurrentStatus(),
-						})
-						// Keep the saved credentials, but leave validation retries to an explicit start or save.
-						break
 					}
+				}
 
-					// Auto-start indexing if now enabled and configured
-					if (currentCodeIndexManager.isFeatureEnabled && currentCodeIndexManager.isFeatureConfigured) {
-						if (!currentCodeIndexManager.isInitialized) {
-							try {
-								await currentCodeIndexManager.initialize(provider.contextProxy)
-								provider.log(`Code index manager initialized after settings save`)
-							} catch (error) {
-								provider.log(
-									`Code index initialization failed: ${error instanceof Error ? error.message : String(error)}`,
-								)
-								// Send error status to webview
-								await provider.postMessageToWebview({
-									type: "indexingStatusUpdate",
-									values: currentCodeIndexManager.getCurrentStatus(),
-								})
-							}
-						}
-					}
+				const selectedManager = provider.getCurrentWorkspaceCodeIndexManager()
+				if (selectedManager) {
+					await provider.postMessageToWebview({
+						type: "indexingStatusUpdate",
+						values: selectedManager.getCurrentStatus(),
+					})
 				} else {
 					// No workspace open - send error status
 					provider.log("Cannot save code index settings: No workspace folder open")
@@ -2949,37 +2948,17 @@ export const webviewMessageHandler = async (
 		}
 
 		case "requestIndexingStatus": {
-			const manager = provider.getCurrentWorkspaceCodeIndexManager()
-			if (!manager) {
-				// No workspace open - send error status
-				provider.postMessageToWebview({
-					type: "indexingStatusUpdate",
-					values: {
-						systemStatus: "Error",
-						message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
-						processedItems: 0,
-						totalItems: 0,
-						currentItemUnit: "items",
-						workspacePath: undefined,
-					},
-				})
-				return
-			}
-
-			const status = manager
-				? manager.getCurrentStatus()
-				: {
-						systemStatus: "Standby",
-						message: "No workspace folder open",
-						processedItems: 0,
-						totalItems: 0,
-						currentItemUnit: "items",
-						workspacePath: undefined,
-					}
-
-			provider.postMessageToWebview({
+			if (!codeIndexTarget?.isSelected()) return
+			await provider.postMessageToWebview({
 				type: "indexingStatusUpdate",
-				values: status,
+				codeIndexWorkspaceSelected: true,
+				values: getCodeIndexManager()?.getCurrentStatus() ?? {
+					systemStatus: "Standby",
+					message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
+					processedItems: 0,
+					totalItems: 0,
+					currentItemUnit: "items",
+				},
 			})
 			break
 		}
@@ -3012,29 +2991,16 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "startIndexing": {
-			const manager = provider.getCurrentWorkspaceCodeIndexManager()
+			const manager = getCodeIndexManager()
+			if (!manager) return
 			try {
-				if (!manager) {
-					provider.postMessageToWebview({
-						type: "indexingStatusUpdate",
-						values: {
-							systemStatus: "Error",
-							message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
-							processedItems: 0,
-							totalItems: 0,
-							currentItemUnit: "items",
-						},
-					})
-					provider.log("Cannot start indexing: No workspace folder open")
-					return
-				}
-
 				// "Start Indexing" implicitly enables the workspace
 				await manager.setWorkspaceEnabled(true)
+				if (!codeIndexTarget?.isAvailable()) return
 				// Load persisted settings before reading readiness, including newly added workspaces.
 				await manager.initialize(provider.contextProxy)
 
-				if (manager.isFeatureEnabled && manager.isInitialized) {
+				if (codeIndexTarget.isAvailable() && manager.isFeatureEnabled && manager.isInitialized) {
 					const currentState = manager.state
 					if (currentState === "Standby" || currentState === "Error") {
 						manager.startIndexing()
@@ -3043,44 +3009,33 @@ export const webviewMessageHandler = async (
 			} catch (error) {
 				provider.log(`Error starting indexing: ${error instanceof Error ? error.message : String(error)}`)
 			} finally {
-				if (manager) {
-					await provider.postMessageToWebview({
-						type: "indexingStatusUpdate",
-						values: manager.getCurrentStatus(),
-					})
-				}
+				await postCodeIndexStatus(manager)
 			}
 			break
 		}
 		case "stopIndexing": {
+			const manager = getCodeIndexManager()
+			if (!manager) return
 			try {
-				const manager = provider.getCurrentWorkspaceCodeIndexManager()
-				if (!manager) {
-					provider.log("Cannot stop indexing: No workspace folder open")
-					return
-				}
 				manager.stopIndexing()
-				provider.postMessageToWebview({
-					type: "indexingStatusUpdate",
-					values: manager.getCurrentStatus(),
-				})
+				await postCodeIndexStatus(manager)
 			} catch (error) {
 				provider.log(`Error stopping indexing: ${error instanceof Error ? error.message : String(error)}`)
 			}
 			break
 		}
 		case "toggleWorkspaceIndexing": {
-			const manager = provider.getCurrentWorkspaceCodeIndexManager()
+			const manager = getCodeIndexManager()
+			if (!manager || typeof message.bool !== "boolean") return
 			try {
-				if (!manager) {
-					provider.log("Cannot toggle workspace indexing: No workspace folder open")
-					return
-				}
-				const enabled = message.bool ?? false
+				const enabled = message.bool
 				await manager.setWorkspaceEnabled(enabled)
+				if (!codeIndexTarget?.isAvailable()) return
 				if (enabled) {
 					await manager.initialize(provider.contextProxy)
-					if (manager.isFeatureEnabled && manager.isInitialized) manager.startIndexing()
+					if (codeIndexTarget.isAvailable() && manager.isFeatureEnabled && manager.isInitialized) {
+						manager.startIndexing()
+					}
 				} else {
 					manager.stopIndexing()
 				}
@@ -3089,12 +3044,7 @@ export const webviewMessageHandler = async (
 					`Error toggling workspace indexing: ${error instanceof Error ? error.message : String(error)}`,
 				)
 			} finally {
-				if (manager) {
-					await provider.postMessageToWebview({
-						type: "indexingStatusUpdate",
-						values: manager.getCurrentStatus(),
-					})
-				}
+				await postCodeIndexStatus(manager)
 			}
 			break
 		}
@@ -3132,30 +3082,25 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "clearIndexData": {
+			const manager = getCodeIndexManager()
+			const acknowledge = async (values: { success: boolean; error?: string }) => {
+				if (!options?.isCurrentWebview?.() || (manager && !codeIndexTarget?.isAvailable())) return
+				await provider.postMessageToWebview({
+					type: "indexCleared",
+					requestId: message.requestId,
+					values: { ...values, workspacePath: message.codeIndexWorkspacePath },
+				})
+			}
+			if (!manager) {
+				await acknowledge({ success: false, error: t("embeddings:orchestrator.indexingRequiresWorkspace") })
+				return
+			}
 			try {
-				const manager = provider.getCurrentWorkspaceCodeIndexManager()
-				if (!manager) {
-					provider.log("Cannot clear index data: No workspace folder open")
-					provider.postMessageToWebview({
-						type: "indexCleared",
-						values: {
-							success: false,
-							error: t("embeddings:orchestrator.indexingRequiresWorkspace"),
-						},
-					})
-					return
-				}
 				await manager.clearIndexData()
-				provider.postMessageToWebview({ type: "indexCleared", values: { success: true } })
+				await acknowledge({ success: true })
 			} catch (error) {
 				provider.log(`Error clearing index data: ${error instanceof Error ? error.message : String(error)}`)
-				provider.postMessageToWebview({
-					type: "indexCleared",
-					values: {
-						success: false,
-						error: error instanceof Error ? error.message : String(error),
-					},
-				})
+				await acknowledge({ success: false, error: error instanceof Error ? error.message : String(error) })
 			}
 			break
 		}
@@ -3230,18 +3175,34 @@ export const webviewMessageHandler = async (
 			break
 		}
 		case "updateScheduledTask": {
-			const service = provider.getScheduledTaskService()
-			if (!service || !message.scheduledTaskId || !message.scheduledTaskUpdate) {
-				vscode.window.showErrorMessage("Scheduled task update is missing required data.")
+			const request = scheduledTaskEditRequestSchema.safeParse(message.scheduledTaskEditRequest)
+			if (!request.success) {
+				provider.log("[ScheduledTaskEdit] invalid_request")
 				break
 			}
+			const { requestId, setupRevision } = request.data
+			const service = provider.getScheduledTaskService()
+			let result: ScheduledTaskEditResult
 			try {
-				await service.updateTask(message.scheduledTaskId, message.scheduledTaskUpdate)
-			} catch (error) {
-				vscode.window.showErrorMessage(
-					`Failed to update scheduled task: ${error instanceof Error ? error.message : String(error)}`,
+				if (!service || typeof message.scheduledTaskId !== "string" || !message.scheduledTaskUpdate) {
+					throw new Error("Scheduled task update is missing required data")
+				}
+				const task = await service.updateTask(
+					message.scheduledTaskId,
+					message.scheduledTaskUpdate,
+					setupRevision,
 				)
+				result = { requestId, status: "success", task }
+			} catch (error) {
+				result = {
+					requestId,
+					status: "error",
+					error: error instanceof ScheduledTaskEditConflictError ? "conflict" : "save_failed",
+				}
 			}
+			await provider
+				.postMessageToWebview({ type: "scheduledTaskEditResult", scheduledTaskEditResult: result })
+				.catch(() => provider.log("[ScheduledTaskEdit] acknowledgement_failed"))
 			break
 		}
 		case "deleteScheduledTask": {
@@ -3395,7 +3356,7 @@ export const webviewMessageHandler = async (
 			let resolved = { text: parsed.data.text, images: parsed.data.images ?? [] }
 			try {
 				if (resolved.images.length || textHasImageMention(resolved.text)) {
-					resolved = await resolveIncomingImages({ ...resolved, taskId: parsed.data.taskId })
+					resolved = await resolveIncomingImages({ ...resolved, task })
 				}
 			} catch {
 				await postChatCommandResult("sendAndSteer", "rejected", "image_resolution_failed")
@@ -3472,7 +3433,7 @@ export const webviewMessageHandler = async (
 					const resolved = await resolveIncomingImages({
 						text,
 						images: suppliedImages,
-						taskId: message.taskId,
+						task: provider.getLiveTask(message.taskId),
 					})
 					resolvedText = resolved.text
 					resolvedImages = resolved.images
@@ -3547,7 +3508,11 @@ export const webviewMessageHandler = async (
 		case "steerNextQueuedMessage":
 		case "steerQueuedMessage": {
 			const command = message.type
-			if (command === "steerNextQueuedMessage" && !steerNextQueuedMessageSchema.safeParse(message).success) {
+			const requestId = message.requestId
+			if (
+				(command === "steerNextQueuedMessage" && !steerNextQueuedMessageSchema.safeParse(message).success) ||
+				(requestId !== undefined && (typeof requestId !== "string" || !requestId || requestId.length > 128))
+			) {
 				await postChatCommandResult(command, "rejected", "unknown")
 				break
 			}
@@ -3564,115 +3529,107 @@ export const webviewMessageHandler = async (
 			}
 			// Capture before queue hydration; an older client cannot retarget a later turn while waiting.
 			const expectedTurnId = parsedExpectedTurn.data ?? provider.getAgentLifecycleSnapshot?.(task.taskId)?.turnId
-			const isStaleTurn = () =>
-				provider.getLiveTask(message.taskId) !== task ||
-				(expectedTurnId !== undefined &&
-					(typeof task.matchesExpectedTurn === "function"
-						? !task.matchesExpectedTurn(expectedTurnId)
-						: provider.getAgentLifecycleSnapshot?.(task.taskId)?.turnId !== expectedTurnId))
-			if (isStaleTurn()) {
-				await postChatCommandResult(command, "rejected", "stale_turn")
-				break
-			}
-			const canResumeCompletedFollowup = () =>
-				task.taskKind === "primary" &&
-				task.isCompleted?.() === true &&
-				!task.abort &&
-				!task.abandoned &&
-				provider.getLiveTask(message.taskId) === task &&
-				provider.getLiveTaskMetadata()[task.taskId]?.lifecycle === TaskLifecycleState.Completed
-			const canAdmitSteer = () =>
-				provider.getLiveTask(message.taskId) === task &&
-				!task.abort &&
-				!task.abandoned &&
-				(task.isCompleted?.() ? canResumeCompletedFollowup() : provider.canAcceptTaskInput(message.taskId))
-			if (!canAdmitSteer()) {
-				provider.log(`[webviewMessageHandler] Ignoring steerQueuedMessage: task ${message.taskId} is terminal`)
-				await postChatCommandResult(command, "rejected", "task_unavailable")
-				break
-			}
-
-			try {
-				await task.messageQueueService.ready
-			} catch (error) {
-				provider.log(
-					`[webviewMessageHandler] Unable to load queued input for task ${task.taskId}: ${String(error)}`,
-				)
-				await postChatCommandResult(command, "rejected", "unknown")
-				break
-			}
-			if (isStaleTurn()) {
-				await postChatCommandResult(command, "rejected", "stale_turn")
-				break
-			}
-			if (!canAdmitSteer()) {
-				await postChatCommandResult(command, "rejected", "task_unavailable")
-				break
-			}
-			// Selection stays recoverable until the containing transcript is committed.
-			// Choose from the task-owned queue after hydration, never from a stale UI projection.
-			// Claimed/delivering messages are excluded by MessageQueueService.messages.
-			// Codex also separates queued input from pending steers (openai/codex@c587d6e54cb1).
-			const queued =
-				command === "steerNextQueuedMessage"
-					? task.messageQueueService.messages[0]
-					: task.messageQueueService.getMessage(message.text ?? "")
-
-			if (!queued) {
-				if (command === "steerNextQueuedMessage") await postChatCommandResult(command, "accepted")
-				else await postChatCommandResult(command, "rejected", "message_not_found")
-				break
-			}
-			const resumeCompletedFollowup = canResumeCompletedFollowup()
-			if (
-				!resumeCompletedFollowup &&
-				typeof task.canAcceptSteerMessage === "function" &&
-				!task.canAcceptSteerMessage()
-			) {
-				await postChatCommandResult(command, "rejected", "steer_pending")
-				break
-			}
-
-			try {
-				if (resumeCompletedFollowup) {
-					// An accepted follow-up can return to the FIFO if its first wake
-					// fails. Retry that same receipt through the completed-task owner.
-					let admissionLost = false
-					await task.resumeCompletedTaskFollowup(queued.text, queued.images, "human", [queued.id], () => {
-						const admissible = !isStaleTurn() && canResumeCompletedFollowup()
-						if (!admissible) admissionLost = true
-						return admissible
-					})
-					if (admissionLost) {
-						await postChatCommandResult(
-							command,
-							"rejected",
-							isStaleTurn() ? "stale_turn" : "task_unavailable",
-						)
-						break
-					}
-				} else {
-					await task.steerQueuedUserMessage(
-						command === "steerNextQueuedMessage" ? undefined : queued.id,
-						expectedTurnId,
-					)
+			const admit = async (): Promise<ChatCommandErrorCode | undefined> => {
+				const isStaleTurn = () =>
+					provider.getLiveTask(message.taskId) !== task ||
+					(expectedTurnId !== undefined &&
+						(typeof task.matchesExpectedTurn === "function"
+							? !task.matchesExpectedTurn(expectedTurnId)
+							: provider.getAgentLifecycleSnapshot?.(task.taskId)?.turnId !== expectedTurnId))
+				if (isStaleTurn()) {
+					return "stale_turn"
 				}
-				await postChatCommandResult(command, "accepted")
-			} catch (error) {
-				provider.log(
-					`[webviewMessageHandler] steerQueuedMessage failed for task ${task.taskId}: ${error instanceof Error ? error.message : String(error)}`,
-				)
-				await postChatCommandResult(
-					command,
-					"rejected",
-					isStaleTurn()
+				const canResumeCompletedFollowup = () =>
+					task.taskKind === "primary" &&
+					task.isCompleted?.() === true &&
+					!task.abort &&
+					!task.abandoned &&
+					provider.getLiveTask(message.taskId) === task &&
+					provider.getLiveTaskMetadata()[task.taskId]?.lifecycle === TaskLifecycleState.Completed
+				const canAdmitSteer = () =>
+					provider.getLiveTask(message.taskId) === task &&
+					!task.abort &&
+					!task.abandoned &&
+					(task.isCompleted?.() ? canResumeCompletedFollowup() : provider.canAcceptTaskInput(message.taskId))
+				if (!canAdmitSteer()) {
+					provider.log(
+						`[webviewMessageHandler] Ignoring steerQueuedMessage: task ${message.taskId} is terminal`,
+					)
+					return "task_unavailable"
+				}
+
+				try {
+					await task.messageQueueService.ready
+				} catch (error) {
+					provider.log(
+						`[webviewMessageHandler] Unable to load queued input for task ${task.taskId}: ${String(error)}`,
+					)
+					return "unknown"
+				}
+				if (isStaleTurn()) {
+					return "stale_turn"
+				}
+				if (!canAdmitSteer()) {
+					return "task_unavailable"
+				}
+				// Selection stays recoverable until the containing transcript is committed.
+				// Choose from the task-owned queue after hydration, never from a stale UI projection.
+				// Claimed/delivering messages are excluded by MessageQueueService.messages.
+				// Codex also separates queued input from pending steers (openai/codex@c587d6e54cb1).
+				const queued =
+					command === "steerNextQueuedMessage"
+						? task.messageQueueService.messages[0]
+						: task.messageQueueService.getMessage(message.text ?? "")
+
+				if (!queued) {
+					return command === "steerNextQueuedMessage" ? undefined : "message_not_found"
+				}
+				const resumeCompletedFollowup = canResumeCompletedFollowup()
+				if (
+					!resumeCompletedFollowup &&
+					typeof task.canAcceptSteerMessage === "function" &&
+					!task.canAcceptSteerMessage()
+				) {
+					return "steer_pending"
+				}
+
+				try {
+					if (resumeCompletedFollowup) {
+						// An accepted follow-up can return to the FIFO if its first wake
+						// fails. Retry that same receipt through the completed-task owner.
+						let admissionLost = false
+						await task.resumeCompletedTaskFollowup(queued.text, queued.images, "human", [queued.id], () => {
+							const admissible = !isStaleTurn() && canResumeCompletedFollowup()
+							if (!admissible) admissionLost = true
+							return admissible
+						})
+						if (admissionLost) {
+							return isStaleTurn() ? "stale_turn" : "task_unavailable"
+						}
+					} else {
+						await task.steerQueuedUserMessage(
+							command === "steerNextQueuedMessage" ? undefined : queued.id,
+							expectedTurnId,
+						)
+					}
+				} catch (error) {
+					provider.log(
+						`[webviewMessageHandler] steerQueuedMessage failed for task ${task.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+					)
+					return isStaleTurn()
 						? "stale_turn"
 						: typeof task.hasPendingSteerMessage === "function" && task.hasPendingSteerMessage()
 							? "steer_pending"
-							: "unknown",
-				)
+							: "unknown"
+				}
+				return undefined
 			}
 
+			const errorCode =
+				requestId && parsedExpectedTurn.data
+					? await task.runQueuedSteerRequest(requestId, parsedExpectedTurn.data, admit)
+					: await admit()
+			await postChatCommandResult(command, errorCode ? "rejected" : "accepted", errorCode)
 			break
 		}
 		case "editQueuedMessage": {
@@ -3696,7 +3653,7 @@ export const webviewMessageHandler = async (
 			}
 			try {
 				await task.messageQueueService.ready
-				const resolved = await resolveIncomingImages({ text, images, taskId: message.taskId })
+				const resolved = await resolveIncomingImages({ text, images, task })
 				if (!(await task.messageQueueService.updateMessageDurably(id, resolved.text ?? "", resolved.images))) {
 					await postChatCommandResult("editQueuedMessage", "rejected", "message_not_found")
 					break

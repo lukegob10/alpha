@@ -65,6 +65,7 @@ function completedCommandEdit(
 	originalContent: string,
 	finalContent: string,
 	commandExecutionId: string,
+	includeStats = true,
 ): AlphaMessage {
 	const lineCount = (content: string) => (content ? content.split("\n").length - (content.endsWith("\n") ? 1 : 0) : 0)
 	return {
@@ -75,7 +76,7 @@ function completedCommandEdit(
 			tool: "appliedDiff",
 			path,
 			diff: createTwoFilesPatch(path, path, originalContent, finalContent),
-			diffStats: { added: lineCount(finalContent), removed: lineCount(originalContent) },
+			...(includeStats && { diffStats: { added: lineCount(finalContent), removed: lineCount(originalContent) } }),
 			originalContent,
 			finalContent,
 			changeStatus: "applied",
@@ -449,9 +450,49 @@ describe("FileChangesPanel", () => {
 describe("Net stats caching", () => {
 	beforeEach(() => vi.clearAllMocks())
 
+	it("uses the captured counts for a single large edit on first paint", () => {
+		const lines = Array.from({ length: 2000 }, (_, index) => String(index))
+		const original = lines.map((line) => "old-" + line)
+		const final = lines.map((line) => "new-" + line)
+		const message: AlphaMessage = {
+			type: "say",
+			say: "tool",
+			ts: 1,
+			text: JSON.stringify({
+				tool: "appliedDiff",
+				path: "large.txt",
+				changeStatus: "applied",
+				originalContent: original.join("\n") + "\n",
+				finalContent: final.join("\n") + "\n",
+				diff: [
+					"@@ -1,2000 +1,2000 @@",
+					...original.map((line) => "-" + line),
+					...final.map((line) => "+" + line),
+				].join("\n"),
+				diffStats: { added: lines.length, removed: lines.length },
+			}),
+		}
+		renderPanel([message], "large-edit", false)
+		expect(screen.getByTestId("total-added")).toHaveTextContent("+2000")
+		expect(screen.getByTestId("total-removed")).toHaveTextContent("-2000")
+		expect(diffLines).not.toHaveBeenCalled()
+	})
+
+	it.each([-1, 0.5])("recomputes a saved edit with an invalid count of %s", (added) => {
+		const message = completedCommandEdit("file.ts", "old\n", "new\n", "repair")
+		message.text = JSON.stringify({ ...JSON.parse(message.text!), diffStats: { added, removed: 1 } })
+		renderPanel([message], "repair", false)
+		expect(screen.getByTestId("total-added")).toHaveTextContent("+1")
+		expect(screen.getByTestId("total-removed")).toHaveTextContent("-1")
+		expect(diffLines).toHaveBeenCalledWith("old\n", "new\n")
+	})
+
+	// Saved edits without counts and turns with multiple edits still need the net snapshot cache.
+	const editWithoutCounts = (path: string, original: string, final: string, id: string) =>
+		completedCommandEdit(path, original, final, id, false)
 	const capturedFiles = (count: number) =>
 		Array.from({ length: count }, (_, index) =>
-			completedCommandEdit(`src/file-${index}.ts`, `before-${index}\n`, `after-${index}\n`, `edit-${index}`),
+			editWithoutCounts(`src/file-${index}.ts`, `before-${index}\n`, `after-${index}\n`, `edit-${index}`),
 		)
 	const panel = (messages: AlphaMessage[], taskId = "stats-task") => (
 		<TranslationProvider>
@@ -501,7 +542,7 @@ describe("Net stats caching", () => {
 		const view = render(panel(edits))
 		view.rerender(panel(stream(edits, 0)))
 		const updated = [
-			completedCommandEdit("src/file-0.ts", replacement.originalContent, replacement.finalContent, "replacement"),
+			editWithoutCounts("src/file-0.ts", replacement.originalContent, replacement.finalContent, "replacement"),
 			...edits.slice(1),
 		]
 		vi.mocked(diffLines).mockClear()
@@ -534,7 +575,7 @@ describe("Net stats caching", () => {
 
 		const replacement = [
 			...remaining.slice(1),
-			completedCommandEdit("src/replacement.ts", "", "one\ntwo\n", "new-path"),
+			editWithoutCounts("src/replacement.ts", "", "one\ntwo\n", "new-path"),
 		]
 		view.rerender(panel(replacement))
 		expect(diffLines).toHaveBeenCalledTimes(1)
@@ -557,7 +598,7 @@ describe("Net stats caching", () => {
 		view.rerender(panel(stream(edits, 1), "task-b"))
 
 		expect(diffLines).toHaveBeenCalledTimes(1)
-		const updated = [completedCommandEdit("src/file-0.ts", "old\n", "new\nextra\n", "next-task-edit")]
+		const updated = [editWithoutCounts("src/file-0.ts", "old\n", "new\nextra\n", "next-task-edit")]
 		view.rerender(panel(updated, "task-b"))
 		expect(diffLines).toHaveBeenCalledWith("old\n", "new\nextra\n")
 		expect(screen.getByTestId("total-added")).toHaveTextContent("+2")

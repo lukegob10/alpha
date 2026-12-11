@@ -1,11 +1,14 @@
 // npx vitest src/core/config/__tests__/ProviderSettingsManager.spec.ts
 
+import { createHash } from "node:crypto"
 import { ExtensionContext } from "vscode"
 
 import { retiredProviderNames, type ProviderSettings } from "@alpha-code/types"
 
 import * as api from "../../../api"
 import { ProviderSettingsManager, ProviderProfiles } from "../ProviderSettingsManager"
+
+vi.mock("node:crypto", { spy: true })
 
 // Mock VSCode ExtensionContext
 const mockSecrets = {
@@ -100,6 +103,30 @@ describe("ProviderSettingsManager", () => {
 			})
 			expect(mockSecrets.store).not.toHaveBeenCalled()
 		})
+	})
+
+	it("only computes the requested profile version for a saved snapshot", async () => {
+		const profiles = Object.fromEntries(
+			Array.from({ length: 16 }, (_, index) => [
+				`profile-${index}`,
+				{ id: `id-${index}`, apiProvider: "openai", openAiModelId: `model-${index}` },
+			]),
+		)
+		mockSecrets.get.mockResolvedValue(JSON.stringify({ currentApiConfigName: "profile-0", apiConfigs: profiles }))
+		const entries = await providerSettingsManager.listConfig()
+		const expected = {
+			id: "id-0",
+			name: "profile-0",
+			version: entries[0].version,
+			configuration: { apiProvider: "openai", openAiModelId: "model-0" },
+		}
+		const hash = vi.mocked(createHash)
+		for (const identity of [{ name: "profile-0" }, { id: "id-0" }]) {
+			hash.mockClear()
+			await expect(providerSettingsManager.getProfileSnapshot(identity)).resolves.toEqual(expected)
+			// The storage fence may hash the saved document, and the snapshot needs one version.
+			expect(hash.mock.calls.length).toBeLessThanOrEqual(2)
+		}
 	})
 
 	it.each([...retiredProviderNames, "future-provider"])(

@@ -1539,6 +1539,36 @@ describe("mergeExtensionState", () => {
 		const makeMessage = (ts: number, text: string): AlphaMessage =>
 			({ ts, type: "say", say: "text", text }) as AlphaMessage
 
+		it("hydrates after newer same-selection status without accepting a previous visit's transcript", () => {
+			const selection = { currentTaskId: "live", currentView: { type: "task" as const, taskId: "live" } }
+			const state = mergeExtensionState(baseState, {
+				...selection,
+				taskNavigationGeneration: 4,
+				taskStateSeq: 11,
+			})
+			const snapshot = {
+				...selection,
+				taskStateSeq: 10,
+				alphaMessages: [makeMessage(5, "Live answer")],
+				alphaMessagesSeq: 20,
+				alphaMessagesRevision: 7,
+			}
+			const oldVisit = mergeExtensionState(state, { ...snapshot, taskNavigationGeneration: 2 })
+			expect(oldVisit.alphaMessages).toHaveLength(0)
+			const hydrated = mergeExtensionState(state, { ...snapshot, taskNavigationGeneration: 4 })
+			expect(hydrated.alphaMessages).toEqual(snapshot.alphaMessages)
+			expect(hydrated.alphaMessagesRevision).toBe(7)
+			expect(hydrated.taskStateSeq).toBe(11)
+			expect(
+				mergeExtensionState(hydrated, {
+					...snapshot,
+					taskNavigationGeneration: 4,
+					alphaMessagesSeq: 19,
+					alphaMessages: [],
+				}).alphaMessages,
+			).toBe(hydrated.alphaMessages)
+		})
+
 		it("keeps a preview through shell refreshes, and keeps the full history through late previews", () => {
 			const cache = new Map()
 			const preview = {

@@ -3,6 +3,13 @@ import { z } from "zod"
 export const MAX_NATIVE_COMPACTION_CHARACTERS = 8 * 1024 * 1024
 const MAX_NATIVE_COMPACTION_ITEMS = 256
 
+const retainedFieldsSchema = z.record(z.string(), z.unknown())
+// Validate each record, then copy its original wire fields as data properties,
+// including "__proto__", which Zod's record parser would omit from the next request.
+const retainedItemSchema = z
+	.custom<z.infer<typeof retainedFieldsSchema>>((item) => retainedFieldsSchema.safeParse(item).success)
+	.transform((item) => Object.fromEntries(Object.entries(item)))
+
 /** A native window is opaque provider input. Its retained items must stay in their original order. */
 const checkpointShape = z
 	.object({
@@ -10,7 +17,7 @@ const checkpointShape = z
 		provider: z.literal("openai-native"),
 		modelId: z.string().min(1).max(1_024),
 		responseId: z.string().min(1).max(1_024),
-		output: z.array(z.record(z.string(), z.unknown())).min(1).max(MAX_NATIVE_COMPACTION_ITEMS),
+		output: z.array(retainedItemSchema).min(1).max(MAX_NATIVE_COMPACTION_ITEMS),
 	})
 	.strict()
 	.superRefine((checkpoint, context) => {

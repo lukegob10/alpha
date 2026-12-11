@@ -255,6 +255,7 @@ vi.mock("vscode", () => {
 				stat: vi.fn().mockResolvedValue({ type: 1 }),
 			},
 			onDidSaveTextDocument: vi.fn(() => mockDisposable),
+			onDidChangeWorkspaceFolders: vi.fn(() => mockDisposable),
 			getConfiguration: vi.fn(() => ({ get: (_key: string, defaultValue: unknown) => defaultValue })),
 		},
 		env: {
@@ -2670,47 +2671,65 @@ describe("Task persistence", () => {
 			})
 		})
 
-		it("keeps long-running tool execution cancellable after the provider stream ends", async () => {
+		it.each(["steer", "stop"] as const)("settles a running tool and its queued sibling on %s", async (action) => {
 			const task = new Task({
 				provider: mockProvider,
 				apiConfiguration: mockApiConfig,
 				task: "steer a running tool",
 				startTask: false,
 			})
+			// Usage collection may still own the preceding model request while the tool runs.
+			const transport = new AbortController()
+			task.currentRequestAbortController = transport
+			let legacyToolSignal: AbortSignal | undefined
 			let toolSignal: AbortSignal | undefined
-			const execute = vi.fn(async ({ signal }: { signal?: AbortSignal }) => {
-				toolSignal = signal
-				await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }))
+			let release!: () => void
+			const gate = new Promise<void>((resolve) => {
+				release = resolve
 			})
-			const surface = createReadFileSurface(execute as ToolDescriptor["execute"])
+			let started!: () => void
+			const admitted = new Promise<void>((resolve) => {
+				started = resolve
+			})
+			const execute = vi.fn<ToolDescriptor["execute"]>(async ({ signal, callbacks }) => {
+				toolSignal = signal
+				legacyToolSignal = task.getTaskCancellationSignal()
+				started()
+				await gate
+				callbacks.pushToolResult("original file contents")
+			})
+			const surface = createReadFileSurface(execute)
 			const call = {
 				type: "tool_call" as const,
 				id: "long-tool",
 				name: "read_file",
 				arguments: { path: "a.txt" },
 			}
-			const response = { items: [call], text: "", reasoning: "", toolCalls: [call] }
+			const calls = [call, { ...call, id: "queued-tool" }]
+			const response = { items: calls, text: "", reasoning: "", toolCalls: calls }
 			task.assistantMessageSavedToHistory = true
 			;(task as any).isTaskLoopActive = true
 			vi.spyOn(task as any, "assertCurrentProviderTranscriptBeforeEffects").mockResolvedValue(undefined)
 
 			const run = (task as any).executeCanonicalToolCallsForTurn(response, surface, "code", undefined)
-			await vi.waitFor(() => expect(toolSignal).toBeInstanceOf(AbortSignal))
+			await admitted
 
-			await task.steerUserMessage("stop this tool and use the new direction")
+			await task.steerUserMessage("Also check the documentation")
+			const abortedBySteer = [toolSignal?.aborted, legacyToolSignal?.aborted]
+			if (action === "stop") task["taskCancellationController"].abort()
+			release()
 			const outcome = await run
-
-			expect(toolSignal?.aborted).toBe(true)
-			expect(outcome).toMatchObject({
-				status: "aborted",
-				results: [{ callId: "long-tool", status: "cancelled" }],
-			})
-			expect(task.currentRequestAbortController).toBeUndefined()
-			expect((task as any).currentRequestSignal).toBeUndefined()
-			expect((task as any).pendingSteerMessage).toMatchObject({
-				text: "stop this tool and use the new direction",
-			})
-			expect(task.abort).toBe(false)
+			expect(transport.signal.aborted).toBe(true)
+			expect(abortedBySteer).toEqual([false, false])
+			expect(legacyToolSignal?.aborted).toBe(action === "stop")
+			expect(toolSignal?.aborted).toBe(action === "stop")
+			expect(execute).toHaveBeenCalledOnce()
+			if (action === "steer") expect(outcome.results[0].content).toBe("original file contents")
+			expect(outcome.results).toMatchObject([
+				{ callId: "long-tool", status: action === "stop" ? "cancelled" : "success" },
+				{ callId: "queued-tool", status: "cancelled" },
+			])
+			expect(task["pendingSteerMessage"]?.text).toBe("Also check the documentation")
 		})
 
 		it("stops the turn before effects when assistant history cannot be saved", async () => {

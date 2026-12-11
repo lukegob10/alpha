@@ -3,7 +3,7 @@
 	"displayName": "%extension.displayName%",
 	"description": "%extension.description%",
 	"publisher": "AlphaInc",
-	"version": "3.2.51",
+	"version": "3.2.52",
 	"icon": "assets/icons/icon.png",
 	"galleryBanner": {
 		"color": "#617A91",
@@ -51,6 +51,9 @@
 		"onStartupFinished"
 	],
 	"main": "./dist/extension.js",
+	"capabilities": {
+		"virtualWorkspaces": false
+	},
 	"contributes": {
 		"viewsContainers": {
 			"activitybar": [

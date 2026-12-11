@@ -208,6 +208,7 @@ export class EditTool extends BaseTool<"edit"> {
 						throw new Error("The file became write-protected after approval. Request a new edit.")
 					}
 				},
+				callbacks.signal,
 			)
 
 			// Track file edit operation

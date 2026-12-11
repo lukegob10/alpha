@@ -199,6 +199,52 @@ describe("ScheduledTaskStore", () => {
 		expect(reloaded.getTask(task.id)?.enabled).toBe(false)
 	})
 
+	it("keeps the newer occurrence projected when an older run starts and finishes", async () => {
+		const workspace = path.join(tmpDir, "repo-a")
+		const task = makeTask({ workspace })
+		await store.upsertTask(task)
+		const otherWindow = new ScheduledTaskStore(tmpDir)
+		await otherWindow.initialize()
+
+		const firstRun = makeRun({ id: "first", workspace })
+		await store.claimRun(task.id, firstRun.scheduledFor, "schedule", (current) => ({
+			task: { ...current, lastRunId: firstRun.id, lastRunStatus: firstRun.status, nextRunAt: 2_000 },
+			run: firstRun,
+		}))
+		const skippedRun = makeRun({
+			id: "second",
+			workspace,
+			scheduledFor: 2_000,
+			status: "skipped",
+			skipReason: "already_running",
+			summary: "Skipped: already_running",
+			finishedAt: 2_000,
+		})
+		const skipped = await otherWindow.claimRun(task.id, skippedRun.scheduledFor, "schedule", (current, active) => {
+			expect(active).toBe(true)
+			return {
+				task: {
+					...current,
+					lastRunId: skippedRun.id,
+					lastRunStatus: skippedRun.status,
+					lastRunSummary: skippedRun.summary,
+					nextRunAt: 3_000,
+				},
+				run: skippedRun,
+			}
+		})
+		expect(skipped).toBeDefined()
+
+		expect(await store.projectRunStatus({ ...firstRun, status: "running" })).toBe(true)
+		expect.soft(store.getTask(task.id)).toMatchObject(skipped!.task)
+		const completed = { ...firstRun, status: "succeeded" as const, summary: "Finished", finishedAt: 2_001 }
+		await expect(store.completeRun(completed)).resolves.toMatchObject({ task: skipped!.task, run: completed })
+
+		await otherWindow.refresh()
+		expect(otherWindow.getTask(task.id)).toMatchObject(skipped!.task)
+		expect(otherWindow.getRunsForTask(task.id)).toMatchObject([skippedRun, completed])
+	})
+
 	it("allows a user to reschedule a completed one-time task for the same time", async () => {
 		const task = makeTask({ workspace: path.join(tmpDir, "repo-a") })
 		await store.upsertTask(task)
@@ -536,6 +582,48 @@ describe("ScheduledTaskStore", () => {
 		expect(JSON.parse(await fs.readFile(path.join(directory, "scheduled_task_runs.json"), "utf8"))).toContainEqual(
 			invalidRun,
 		)
+	})
+
+	it("retains all rows with duplicate IDs while allowing unrelated schedules and runs to change", async () => {
+		const directory = path.join(tmpDir, "scheduled-tasks")
+		const tasksPath = path.join(directory, "scheduled_tasks.json")
+		const runsPath = path.join(directory, "scheduled_task_runs.json")
+		const creationRequestId = "d5b82d17-3f59-4ba9-883c-b9a865cd1234"
+		const first = makeTask({ id: "duplicate-task", workspace: tmpDir, creationRequestId })
+		const second = { ...first, name: "Different schedule" }
+		const taskWithDuplicateRuns = makeTask({ id: "duplicate-run-owner", workspace: tmpDir })
+		const firstRun = makeRun({ id: "duplicate-run", taskId: taskWithDuplicateRuns.id })
+		const secondRun = makeRun({ id: firstRun.id, taskId: firstRun.taskId, status: "succeeded" })
+		await writeJson(tasksPath, [first, second, taskWithDuplicateRuns, makeTask()])
+		await writeJson(runsPath, [firstRun, secondRun, makeRun()])
+
+		const warn = vi.fn()
+		const reloaded = new ScheduledTaskStore(tmpDir, undefined, warn)
+		await reloaded.initialize()
+		expect(reloaded.getTask(first.id)).toBeUndefined()
+		expect(reloaded.getRunsForTask(taskWithDuplicateRuns.id)).toEqual([])
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("duplicate"))
+		const build = vi.fn()
+		expect(await reloaded.claimRun(first.id, 1_000, "schedule", build)).toBeUndefined()
+		expect(await reloaded.claimRun(taskWithDuplicateRuns.id, 1_000, "schedule", build)).toBeUndefined()
+		await expect(reloaded.claimRun(taskWithDuplicateRuns.id, 1_000, "manual", build)).rejects.toThrow("duplicate")
+		expect(build).not.toHaveBeenCalled()
+		await expect(reloaded.upsertTask(first)).rejects.toThrow("duplicate")
+		await expect(reloaded.createTask({ ...first, id: "retried-create" })).rejects.toThrow("duplicate")
+		await expect(reloaded.upsertRun({ ...firstRun, taskId: "task-1" })).rejects.toThrow("duplicate")
+		await expect(reloaded.deleteTask(taskWithDuplicateRuns.id)).rejects.toThrow("duplicate")
+
+		await reloaded.updateTask("task-1", (task) => ({ ...task, name: "Updated unrelated schedule" }))
+		await reloaded.upsertRun(makeRun({ status: "running" }))
+		expect(JSON.parse(await fs.readFile(tasksPath, "utf8"))).toEqual(expect.arrayContaining([first, second]))
+		expect(JSON.parse(await fs.readFile(runsPath, "utf8"))).toEqual(expect.arrayContaining([firstRun, secondRun]))
+
+		const reopened = new ScheduledTaskStore(tmpDir)
+		await reopened.initialize()
+		expect(reopened.getTask(first.id)).toBeUndefined()
+		expect(reopened.getTask("task-1")?.name).toBe("Updated unrelated schedule")
+		expect(reopened.getRunsForTask(taskWithDuplicateRuns.id)).toEqual([])
+		expect(reopened.getRunsForTask("task-1")[0]?.status).toBe("running")
 	})
 
 	it("normalizes legacy interval defaults and preserves unknown fields on valid records", async () => {

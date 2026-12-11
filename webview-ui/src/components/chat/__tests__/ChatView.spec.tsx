@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import {
 	agentLifecycleSnapshotSchema,
 	TaskLifecycleState,
+	TaskStatus,
 	type AlphaMessageTurn,
 	type RequestUserInputAnswerMap,
 	type ToolApprovalPrompt,
@@ -512,6 +513,24 @@ const renderChatView = (props: Partial<ChatViewProps> = {}, ref?: React.Ref<Chat
 	)
 }
 
+const nativeInputTaskMetadata = (taskId: string, instanceId: string, turnId?: string) => ({
+	id: taskId,
+	instanceId,
+	turnId,
+	status: TaskStatus.Running,
+	lifecycle: TaskLifecycleState.Running,
+	isActive: true,
+	isStreaming: true,
+	isTurnActive: true,
+	isWaitingForInput: false,
+	hasPendingToolCalls: false,
+	lastUpdatedAt: 0,
+	queueCount: 0,
+	tokensIn: 0,
+	tokensOut: 0,
+	totalCost: 0,
+})
+
 describe("ChatView host message compatibility", () => {
 	beforeEach(() => vi.clearAllMocks())
 
@@ -785,7 +804,15 @@ describe("ChatView toolbar navigation", () => {
 				currentTaskItem,
 				{ ...currentTaskItem, id: "sidebar-other", task: "Other chat", displayName: "Other chat" },
 			],
-			alphaMessages: [{ type: "say", say: "task", ts: 1, text: currentTaskItem.task }],
+			alphaMessages: [
+				{ type: "say", say: "task", ts: 1, text: currentTaskItem.task },
+				...Array.from({ length: 100 }, (_, i) => ({
+					type: "say" as const,
+					say: "text" as const,
+					ts: i + 2,
+					text: String(i),
+				})),
+			],
 		})
 		await view.findByRole("button", { name: "history:backToHome" })
 		const toolbar = view.getByRole("group", { name: "common:chatToolbar.label" })
@@ -802,30 +829,34 @@ describe("ChatView toolbar navigation", () => {
 		}
 		const input = view.getByTestId("chat-textarea").querySelector("input")!
 		fireEvent.change(input, { target: { value: "Keep sidebar guidance" } })
+		fireEvent.click(view.getByTestId("chat-load-older"))
+		const firstRow = view.getByTestId("chat-message-0")
 		fireEvent.click(within(toolbar).getByRole("button", { name: "history:switchChat" }))
 		fireEvent.click(await view.findByTestId("task-item-sidebar-other"))
-		const first = vi.mocked(vscode.postMessage).mock.lastCall?.[0]
-		fireEvent.click(within(toolbar).getByRole("button", { name: "history:switchChat" }))
-		fireEvent.click(await view.findByTestId("task-item-sidebar-other"))
-		const second = vi.mocked(vscode.postMessage).mock.lastCall?.[0]
-		const fail = (requestId?: string) =>
-			act(() =>
-				window.dispatchEvent(
-					new MessageEvent("message", {
-						data: { type: "taskOpenResult", taskId: "sidebar-other", requestId, success: false },
-					}),
-				),
-			)
-		fail(first?.requestId)
-		fail(undefined)
+		expect(view.getByTestId("chat-message-0")).toBe(firstRow)
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "showTaskWithId",
+			text: "sidebar-other",
+			requestId: expect.any(String),
+		})
+		const request = vi.mocked(vscode.postMessage).mock.calls.at(-1)?.[0]
 		expect(view.getByTestId("mock-send")).toBeDisabled()
-		expect(first).toMatchObject({ type: "showTaskWithId", text: "sidebar-other", requestId: expect.any(String) })
-		expect(second?.requestId).not.toBe(first?.requestId)
 		vi.mocked(vscode.postMessage).mockClear()
 		fireEvent.keyDown(input, { key: "Enter" })
 		expect(vscode.postMessage).not.toHaveBeenCalled()
 		expect(input).toHaveValue("Keep sidebar guidance")
-		fail(second?.requestId)
+		act(() =>
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: {
+						type: "taskOpenResult",
+						taskId: "sidebar-other",
+						requestId: request?.requestId,
+						success: false,
+					},
+				}),
+			),
+		)
 		expect(view.getByTestId("mock-send")).toBeEnabled()
 	})
 
@@ -931,6 +962,32 @@ describe("ChatView toolbar navigation", () => {
 			expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "cancelTask" }))
 		},
 	)
+
+	it.each([
+		"Let’s create a new thread.",
+		"A new chat or a new thread, please.",
+		"Can we launch a new thread?",
+		"Can we create a new thread? And then finish the parser review we outlined.",
+	])("sends the thread request to the current conversation for %s", async (text) => {
+		const view = renderChatView()
+		const currentTaskItem = { id: "new-chat-source", task: "Parser review", ts: 1 }
+		mockPostMessage({
+			showWorktreesInHomeScreen: false,
+			currentTaskId: currentTaskItem.id,
+			currentView: { type: "task", taskId: currentTaskItem.id },
+			currentTaskItem,
+			alphaMessages: [{ type: "say", say: "task", ts: 1, text: currentTaskItem.task }],
+		})
+		await view.findByRole("button", { name: "history:backToHome" })
+		const input = view.getByTestId("chat-textarea").querySelector("input")!
+		fireEvent.change(input, { target: { value: text } })
+		vi.mocked(vscode.postMessage).mockClear()
+		fireEvent.keyDown(input, { key: "Enter", code: "Enter" })
+		expect(vscode.postMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ type: "askResponse", taskId: currentTaskItem.id, text }),
+		)
+		expect(view.queryByTestId("alpha-home-brand")).not.toBeInTheDocument()
+	})
 
 	it("reopens the same chat before the host acknowledges returning home", async () => {
 		const view = renderChatView()
@@ -2335,7 +2392,7 @@ describe("ChatView activity trace", () => {
 				new MessageEvent("message", { data: { type: "condenseTaskContextStarted", text: taskId } }),
 			)
 		})
-		expect(view.getByTestId("chat-transcript-content")).toHaveAttribute("data-count", "2001")
+		expect(view.getByTestId("chat-transcript-content")).toHaveAttribute("data-count", "2000")
 		expect(view.getByTestId("chat-transcript-content")).toHaveAttribute("data-rendered-count", "80")
 		await act(async () => {
 			window.dispatchEvent(
@@ -2646,15 +2703,12 @@ describe("ChatView - New chat submissions", () => {
 
 	it("shows preparation for a host-started chat once its first prompt arrives", () => {
 		const view = renderChatView()
-		mockPostMessage(
-			{
-				currentTaskId: "new",
-				currentView: { type: "task", taskId: "new" },
-				liveTasksById: { new: { id: "new", lifecycle: TaskLifecycleState.Initializing, isStreaming: false } },
-				alphaMessages: [{ ts: 1, type: "say", say: "text", text: "New task" }],
-			},
-			true,
-		)
+		mockPostMessage({
+			currentTaskId: "new",
+			currentView: { type: "task", taskId: "new" },
+			liveTasksById: { new: { id: "new", lifecycle: TaskLifecycleState.Initializing, isStreaming: false } },
+			alphaMessages: [{ ts: 1, type: "say", say: "text", text: "New task" }],
+		}, true)
 		expect(view.getByText("chat:taskStartup.starting")).toBeVisible()
 	})
 
@@ -2809,6 +2863,56 @@ describe("ChatView - New chat submissions", () => {
 		await waitFor(() => expect(input).toHaveValue("Recover after partial admission"))
 		expect(view.getByRole("alert")).toHaveTextContent("chat:taskStartup.failed")
 		expect(input).toHaveAttribute("data-sending-disabled", "false")
+	})
+
+	it("acknowledges only the exact API draft and preserves the local composer", async () => {
+		const { getByTestId } = renderChatView()
+		const draftId = "e1606243-3078-4b32-8eeb-51d3f2bea210"
+		mockPostMessage({
+			mode: "code",
+			currentTaskId: undefined,
+			currentView: { type: "newTaskDraft", draftId },
+			alphaMessages: [],
+		})
+		const composer = await waitFor(() => {
+			const element = getByTestId("chat-textarea")
+			expect(element).toHaveAttribute("data-is-task-draft", "true")
+			return element
+		})
+		const input = composer.querySelector("input") as HTMLInputElement
+		fireEvent.change(input, { target: { value: "Keep my unfinished draft" } })
+		fireEvent.click(getByTestId("mock-draft-approval-ask"))
+		vi.mocked(vscode.postMessage).mockClear()
+		const requestId = "86cef584-d7c7-4eb8-89e0-8f93a8dfeeca"
+		const send = (target: string) =>
+			act(() =>
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: {
+							type: "invoke",
+							invoke: "sendToDraft",
+							requestId,
+							nativeChatInputTarget: { kind: "draft", draftId: target },
+						},
+					}),
+				),
+			)
+
+		send("04319933-50ca-4ef1-8c66-d3004cafec9d")
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "apiDraftSendResponse", requestId, status: "replaced" })
+		send(draftId)
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({
+			type: "apiDraftSendResponse",
+			requestId,
+			status: "accepted",
+			taskApprovalMode: "ask",
+		})
+		expect(input).toHaveValue("Keep my unfinished draft")
+
+		fireEvent.keyDown(input, { key: "Enter", code: "Enter" })
+		send(draftId)
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "apiDraftSendResponse", requestId, status: "busy" })
+		expect(vi.mocked(vscode.postMessage).mock.calls.filter(([message]) => message.type === "newTask")).toHaveLength(1)
 	})
 
 	it("includes a selected draft approval mode in the first new task request", async () => {
@@ -3400,6 +3504,18 @@ describe("ChatView - Inline Chats navigation", () => {
 		expect(view.queryByText("Recent chat 5")).not.toBeInTheDocument()
 		fireEvent.click(expand)
 		expect(focusedElements.at(-1)).toBe(view.getByRole("searchbox"))
+		mockFocus.mockClear()
+		const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true)
+		try {
+			const action = (name: string) =>
+				act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "action", action: name } })))
+			action("didBecomeVisible")
+			expect(mockFocus).not.toHaveBeenCalled()
+			action("focusInput")
+			expect(mockFocus).toHaveBeenCalledOnce()
+		} finally {
+			hasFocus.mockRestore()
+		}
 		expect(composer).toHaveValue("Home draft")
 		fireEvent.click(view.getByRole("button", { name: "history:closeChats" }))
 		expect(view.queryByRole("searchbox")).not.toBeInTheDocument()
@@ -3676,7 +3792,6 @@ describe("ChatView - Managed agent monitor", () => {
 		expect(vscode.postMessage).toHaveBeenCalledWith({
 			type: "showTaskWithId",
 			text: "child-1",
-			requestId: expect.any(String),
 		})
 	})
 
@@ -3772,11 +3887,7 @@ describe("ChatView - Managed agent monitor", () => {
 
 		vi.mocked(vscode.postMessage).mockClear()
 		fireEvent.click(nestedTask)
-		expect(vscode.postMessage).toHaveBeenCalledWith({
-			type: "showTaskWithId",
-			text: "child-2",
-			requestId: expect.any(String),
-		})
+		expect(vscode.postMessage).toHaveBeenCalledWith({ type: "showTaskWithId", text: "child-2" })
 	})
 
 	it("shows one parent return control in an opened managed child", async () => {
@@ -5458,6 +5569,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				const view = renderChatView({}, ref)
 				mockPostMessage({
 					currentTaskId: "task-1",
+					liveTasksById: { "task-1": nativeInputTaskMetadata("task-1", "runtime-1") },
 					...(autoSteer === undefined ? {} : { autoSteer }),
 					alphaMessages: [
 						{ type: "say", say: "task", ts: 1, text: "Initial task" },
@@ -5471,7 +5583,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				expect(vscode.postMessage).not.toHaveBeenCalled()
 				if (submission === "Enter") fireEvent.keyDown(input, { key: "Enter", code: "Enter" })
 				else if (submission === "click") fireEvent.click(view.getByTestId("mock-send"))
-				else act(() => ref.current!.acceptInput())
+				else act(() => ref.current!.acceptInput({ kind: "task", taskId: "task-1", instanceId: "runtime-1" }))
 				expect(vscode.postMessage).toHaveBeenCalledWith(
 					expect.objectContaining({
 						type: autoSteer ? "sendAndSteer" : "queueMessage",
@@ -5486,6 +5598,120 @@ describe("ChatView - Message Queueing Tests", () => {
 				expect(input).toHaveValue("Use the new direction")
 			},
 		)
+	})
+
+	it("submits only the native command's current draft identity", async () => {
+		const ref = React.createRef<ChatViewRef>()
+		const view = renderChatView({}, ref)
+		const draftId = "b4053900-d16f-44cd-bf96-59c69bbe3633"
+		const oldDraft = { kind: "draft", draftId } as const
+		mockPostMessage({ currentView: { type: "newTaskDraft", draftId } }, true)
+		const input = view.getByTestId("chat-textarea").querySelector("input") as HTMLInputElement
+		fireEvent.change(input, { target: { value: "Draft input" } })
+
+		act(() => ref.current!.startNewChat())
+		vi.mocked(vscode.postMessage).mockClear()
+		act(() => ref.current!.acceptInput(oldDraft))
+		expect(vscode.postMessage).not.toHaveBeenCalled()
+
+		const newDraftId = "774ee776-60e8-46b9-a023-1e0c089db1c4"
+		mockPostMessage({ currentView: { type: "newTaskDraft", draftId: newDraftId } }, true)
+		act(() => ref.current!.acceptInput(oldDraft))
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "newTask" }))
+		act(() => ref.current!.acceptInput({ kind: "draft", draftId: newDraftId }))
+		expect(vscode.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "newTask", text: "Draft input" }))
+	})
+
+	it.each(["acceptInput", "primaryButtonClick", "secondaryButtonClick"] as const)(
+		"routes %s only for the captured task runtime, turn and ask",
+		async (command) => {
+			const ref = React.createRef<ChatViewRef>()
+			const view = renderChatView({}, ref)
+			const target = {
+				kind: "task",
+				taskId: "task-b",
+				instanceId: "runtime-b",
+				turnId: "turn-b",
+				askMessageTs: 4,
+			} as const
+			mockPostMessage({
+				currentTaskId: "task-b",
+				liveTasksById: { "task-b": nativeInputTaskMetadata("task-b", "runtime-b", "turn-b") },
+				alphaMessages: [
+					{ type: "say", say: "task", ts: 1, text: "Prompt B" },
+					{
+						type: "ask",
+						ask: "command",
+						ts: target.askMessageTs,
+						text: "Read src/main.ts",
+						toolApprovalRequest: {
+							requestId: "task-b:call-b",
+							taskId: "task-b",
+							toolName: "read_file",
+							description: "Read src/main.ts",
+							availableDecisions: ["approve_once", "deny"],
+						},
+					},
+				],
+			})
+			await waitFor(() => expect(view.getByText("chat:approveOnce.title")).toBeInTheDocument())
+			vi.mocked(vscode.postMessage).mockClear()
+
+			const invoke = (inputTarget: Parameters<ChatViewRef["acceptInput"]>[0]) => {
+				if (command === "acceptInput") ref.current!.acceptInput(inputTarget)
+				else ref.current!.pressButton(command, inputTarget)
+			}
+			act(() => {
+				invoke({ ...target, taskId: "task-a" })
+				invoke({ ...target, instanceId: "runtime-a" })
+				invoke({ ...target, turnId: "turn-a" })
+				invoke({ ...target, askMessageTs: 3 })
+				invoke({ ...target, askMessageTs: undefined })
+			})
+			expect(vscode.postMessage).not.toHaveBeenCalled()
+			act(() => invoke(target))
+			expect(vscode.postMessage).toHaveBeenCalledExactlyOnceWith({
+				type: "toolApprovalResponse",
+				taskId: "task-b",
+				approvalRequestId: "task-b:call-b",
+				toolApprovalDecision: { decision: command === "secondaryButtonClick" ? "deny" : "approve_once" },
+			})
+		},
+	)
+
+	it.each(["click", "shortcut"])("scopes Kill Command to its output prompt on %s", async (action) => {
+		const ref = React.createRef<ChatViewRef>()
+		const view = renderChatView({}, ref)
+		const target = {
+			kind: "task",
+			taskId: "task-b",
+			instanceId: "runtime-b",
+			turnId: "turn-b",
+			askMessageTs: 4,
+		} as const
+		mockPostMessage({
+			currentTaskId: target.taskId,
+			liveTasksById: { [target.taskId]: nativeInputTaskMetadata(target.taskId, target.instanceId, target.turnId) },
+			alphaMessages: [
+				{ type: "say", say: "task", ts: 1, text: "Run command" },
+				{ type: "ask", ask: "command_output", ts: target.askMessageTs, text: "" },
+			],
+		})
+		const kill = await view.findByRole("button", { name: "chat:killCommand.title" })
+		vi.mocked(vscode.postMessage).mockClear()
+		act(() => {
+			ref.current!.pressButton("secondaryButtonClick", { ...target, askMessageTs: 3 })
+			ref.current!.pressButton("secondaryButtonClick", { ...target, askMessageTs: undefined })
+		})
+		expect(vscode.postMessage).not.toHaveBeenCalled()
+		if (action === "click") fireEvent.click(kill)
+		else act(() => ref.current!.pressButton("secondaryButtonClick", target))
+		expect(vscode.postMessage).toHaveBeenCalledExactlyOnceWith({
+			type: "terminalOperation",
+			terminalOperation: "abort",
+			taskId: target.taskId,
+			askMessageTs: target.askMessageTs,
+		})
 	})
 
 	it("keeps the explicit Queue action when auto-steer is enabled", async () => {
@@ -5683,7 +5909,10 @@ describe("ChatView - Message Queueing Tests", () => {
 			)
 			fireEvent.change(input, { target: { value: "Draft for later" } })
 			vi.mocked(vscode.postMessage).mockClear()
-			act(() => ref.current![command]("task-1"))
+			act(() => {
+				if (command === "steerNextQueuedMessage") ref.current!.steerNextQueuedMessage("task-1", "turn-1")
+				else ref.current!.sendAndSteer("task-1")
+			})
 			expect(vscode.postMessage).not.toHaveBeenCalled()
 			expect(input).toHaveValue("Draft for later")
 		},
@@ -5715,6 +5944,22 @@ describe("ChatView - Message Queueing Tests", () => {
 		const view = renderChatView({}, ref)
 		mockPostMessage({
 			currentTaskId: "task-1",
+			agentLifecycleSnapshots: {
+				"task-1": agentLifecycleSnapshotSchema.parse({
+					version: 1,
+					taskId: "task-1",
+					runId: "queue-run",
+					turnId: "current-turn",
+					status: "in_progress",
+					phase: "working",
+					lastSequence: 0,
+					items: [],
+					steps: [],
+					acceptedToolCallIds: [],
+					terminalToolCallIds: [],
+					processedEvents: [],
+				}),
+			},
 			alphaMessages: [
 				{ type: "say", say: "task", ts: 1, text: "Initial task" },
 				{ type: "say", say: "api_req_started", ts: 2, text: JSON.stringify({ apiProtocol: "anthropic" }) },
@@ -5724,9 +5969,11 @@ describe("ChatView - Message Queueing Tests", () => {
 		const input = await view.findByRole("textbox")
 		fireEvent.change(input, { target: { value: "leave this unsent draft alone" } })
 		vi.mocked(vscode.postMessage).mockClear()
+		act(() => ref.current!.steerNextQueuedMessage("task-1", "previous-turn"))
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "steerNextQueuedMessage" }))
 		act(() => {
-			ref.current!.steerNextQueuedMessage("task-1")
-			ref.current!.steerNextQueuedMessage("task-1")
+			ref.current!.steerNextQueuedMessage("task-1", "current-turn")
+			ref.current!.steerNextQueuedMessage("task-1", "current-turn")
 		})
 		const requests = () =>
 			vi
@@ -5734,6 +5981,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				.mock.calls.flatMap(([message]) => (message.type === "steerNextQueuedMessage" ? [message] : []))
 		expect(requests()).toHaveLength(1)
 		const request = requests()[0]
+		expect(request.expectedTurnId).toBe("current-turn")
 		expect(request).not.toHaveProperty("text")
 		expect(request).not.toHaveProperty("images")
 		expect(input).toHaveValue("leave this unsent draft alone")
@@ -5755,7 +6003,7 @@ describe("ChatView - Message Queueing Tests", () => {
 			),
 		)
 		// The host selects the next item even if the displayed queue has not refreshed yet.
-		act(() => ref.current!.steerNextQueuedMessage("task-1"))
+		act(() => ref.current!.steerNextQueuedMessage("task-1", "current-turn"))
 		expect(requests()).toHaveLength(2)
 		expect(requests()[1].requestId).not.toBe(request.requestId)
 		expect(input).toHaveValue("leave this unsent draft alone")
@@ -6465,6 +6713,96 @@ describe("ChatView - Message Queueing Tests", () => {
 			expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "cancelTask" }))
 		},
 	)
+
+	it.each([false, true])("preserves an owned command approval after background output (reopened: %s)", (reopen) => {
+		const taskId = "pending-command"
+		const prompt: AlphaMessage = {
+			type: "ask",
+			ask: "command",
+			ts: 2,
+			text: "pnpm test",
+			toolApprovalRequest: {
+				requestId: "command-request",
+				taskId,
+				toolName: "exec_command",
+				availableDecisions: ["approve_once", "deny", "abort"],
+			},
+		}
+		const messages: AlphaMessage[] = [{ type: "say", say: "task", ts: 1, text: "Check the project" }, prompt]
+		const liveTask = {
+			...nativeInputTaskMetadata(taskId, "runtime"),
+			isWaitingForInput: true,
+			hasPendingToolCalls: true,
+			activeAskTs: prompt.ts,
+		}
+		const state = { currentTaskId: taskId, liveTasksById: { [taskId]: liveTask } }
+		let view = renderChatView()
+		mockPostMessage({ ...state, alphaMessages: messages }, true)
+		if (reopen) {
+			view.unmount()
+			view = renderChatView()
+		}
+		const output: AlphaMessage = { type: "say", say: "command_output", ts: 3, text: "Earlier command finished" }
+		mockPostMessage({ ...state, alphaMessages: [...messages, output] }, true)
+		fireEvent.click(view.getByText("chat:approveOnce.title"))
+		const replies = vi
+			.mocked(vscode.postMessage)
+			.mock.calls.map(([message]) => message)
+			.filter((message) => message.type === "askResponse" || message.type === "toolApprovalResponse")
+		expect(replies).toEqual([
+			{
+				type: "toolApprovalResponse",
+				taskId,
+				approvalRequestId: "command-request",
+				toolApprovalDecision: { decision: "approve_once" },
+			},
+		])
+		mockPostMessage({ ...state, alphaMessages: [...messages, output, { ...output, ts: 4 }] }, true)
+		expect(view.queryByText("chat:approveOnce.title")).toBeNull()
+		mockPostMessage(
+			{ ...state, liveTasksById: { [taskId]: { ...liveTask, activeAskTs: null } }, alphaMessages: messages },
+			true,
+		)
+		expect(view.queryByText("chat:approveOnce.title")).toBeNull()
+		mockPostMessage({ ...state, alphaMessages: [messages[0], { ...prompt, isAnswered: true }, output] }, true)
+		expect(view.queryByText("chat:approveOnce.title")).toBeNull()
+		mockPostMessage({ currentTaskId: taskId, taskStateSeq: 1, liveTasksById: {}, alphaMessages: messages }, true)
+		expect(view.queryByText("chat:approveOnce.title")).toBeNull()
+		mockPostMessage(
+			{
+				currentTaskId: "other-task",
+				taskStateSeq: 2,
+				liveTasksById: { "other-task": { ...liveTask, id: "other-task" } },
+				alphaMessages: [...messages, output],
+			},
+			true,
+		)
+		expect(view.queryByText("chat:approveOnce.title")).toBeNull()
+	})
+
+	it("keeps a timestamp-scoped command reply available behind a checkpoint", () => {
+		const taskId = "legacy-command"
+		const view = renderChatView()
+		mockPostMessage(
+			{
+				currentTaskId: taskId,
+				liveTasksById: { [taskId]: { ...nativeInputTaskMetadata(taskId, "runtime"), activeAskTs: 2 } },
+				alphaMessages: [
+					{ type: "say", say: "task", ts: 1, text: "Check the project" },
+					{ type: "ask", ask: "command", ts: 2, text: "pnpm test" },
+					{ type: "say", say: "checkpoint_saved", ts: 3 },
+				],
+			},
+			true,
+		)
+		fireEvent.click(view.getByText("chat:runCommand.title"))
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "askResponse",
+			taskId,
+			askMessageTs: 2,
+			askResponse: "yesButtonClicked",
+		})
+	})
 
 	it("keeps an auto-approved command in the expandable actions without approval controls", async () => {
 		const { getByTestId, getByRole, queryByText } = renderChatView()
@@ -7667,80 +8005,45 @@ describe("ChatView - Context Condensing Indicator Tests", () => {
 		},
 	)
 
-	it("should add a condensing message to groupedMessages when isCondensing is true", async () => {
-		// This test verifies that when the condenseTaskContextStarted message is received,
-		// the isCondensing state is set to true and a synthetic condensing message is added
-		// to the grouped messages list
-		const { getByTestId, container } = renderChatView()
-
-		// First hydrate state with an active task
+	it("shows task-scoped compaction progress without borrowing a transcript row's identity", async () => {
+		const view = renderChatView()
+		const id = "active-task"
+		const stamp = 1_800_000_000_000
+		const messages: AlphaMessage[] = Array.from({ length: 100 }, (_, i) => ({
+			type: "say",
+			say: "text",
+			ts: stamp + i,
+			text: `Message ${i}`,
+		}))
 		mockPostMessage({
-			currentTaskId: "active-task",
-			currentView: { type: "task", taskId: "active-task" },
-			currentTaskItem: { id: "active-task", task: "Initial task", ts: Date.now() - 2000 },
-			alphaMessages: [
-				{
-					type: "say",
-					say: "task",
-					ts: Date.now() - 2000,
-					text: "Initial task",
-				},
-				{
-					type: "say",
-					say: "api_req_started",
-					ts: Date.now() - 1000,
-					text: JSON.stringify({ apiProtocol: "anthropic" }),
-				},
-			],
+			currentTaskId: id,
+			currentView: { type: "task", taskId: id },
+			currentTaskItem: { id, task: "Initial task", ts: 1 },
+			alphaMessages: [{ type: "say", say: "task", ts: 1, text: "Initial task" }, ...messages],
 		})
-
-		// Wait for component to render
-		await waitFor(() => {
-			expect(getByTestId("chat-view")).toBeInTheDocument()
-		})
-
-		// Allow time for useEvent hook to register message listener
-		await act(async () => {
-			await new Promise((resolve) => setTimeout(resolve, 10))
-		})
-
-		// A background task must not change the visible task's condensation state.
-		await act(async () => {
-			window.dispatchEvent(
-				new MessageEvent("message", {
-					data: { type: "condenseTaskContextStarted", text: "background-task" },
-				}),
-			)
-			await new Promise((resolve) => setTimeout(resolve, 0))
-		})
-		expect(container.textContent).not.toContain('"say":"condense_context"')
-
-		// The task-scoped event for the visible task starts the indicator.
-		await act(async () => {
-			const event = new MessageEvent("message", {
-				data: {
-					type: "condenseTaskContextStarted",
-					text: "active-task",
-				},
+		const content = await view.findByTestId("chat-transcript-content")
+		const rows = () => Array.from(content.querySelectorAll("[data-chat-message-ts]"))
+		const before = rows()
+		expect(before).toHaveLength(80)
+		const event = async (type: string, taskId: string) => {
+			await act(async () => {
+				window.dispatchEvent(new MessageEvent("message", { data: { type, text: taskId } }))
 			})
-			window.dispatchEvent(event)
-			// Wait for React state updates
-			await new Promise((resolve) => setTimeout(resolve, 0))
-		})
-
-		// Check that groupedMessages now includes a condensing message.
-		await waitFor(
-			() => {
-				const rows = container.querySelectorAll('[data-testid="chat-row"]')
-				// Check for the actual message structure: partial condense_context message
-				const condensingRow = Array.from(rows).find((row) => {
-					const text = row.textContent || ""
-					return text.includes('"say":"condense_context"') && text.includes('"partial":true')
-				})
-				expect(condensingRow).toBeTruthy()
-			},
-			{ timeout: 2000 },
-		)
+		}
+		const clock = vi.spyOn(Date, "now").mockReturnValue(stamp + 84)
+		try {
+			await event("condenseTaskContextStarted", "other")
+			expect(view.queryByTestId("chat-condensing")).toBeNull()
+			await event("condenseTaskContextStarted", id)
+			expect(content).toHaveAttribute("data-count", "100")
+			expect(view.getByTestId("chat-condensing")).toBeVisible()
+			await event("condenseTaskContextResponse", id)
+			expect(view.queryByTestId("chat-condensing")).toBeNull()
+			expect(rows()).toHaveLength(80)
+			for (const [index, row] of rows().entries()) expect(row).toBe(before[index])
+		} finally {
+			clock.mockRestore()
+		}
 	})
 })
 
@@ -7776,6 +8079,22 @@ describe("ChatView chat-owned composer commands", () => {
 			{ type: "say", say: "api_req_started", ts: 2, text: JSON.stringify({ apiProtocol: "anthropic" }) },
 		],
 		messageQueue: queue,
+	})
+	it.each([
+		["api_req_failed", "chat:retry.title"],
+		["mistake_limit_reached", "chat:proceedAnyways.title"],
+	] as const)("restores the pending %s control after background command output", async (ask, label) => {
+		const view = renderChatView()
+		const state = recoveryState("returning", ask)
+		mockPostMessage({
+			...state,
+			liveTasksById: { returning: { ...state.liveTasksById!.returning, activeAskTs: 2 } },
+			alphaMessages: [
+				...state.alphaMessages!,
+				{ type: "say", say: "command_output", ts: 3, text: "Background output" },
+			],
+		})
+		expect(await view.findByRole("button", { name: label })).toBeEnabled()
 	})
 	const receipt = (command: string, requestId: string, taskId: string, status: string, deliveryState?: "queued") =>
 		act(() =>
@@ -8167,6 +8486,7 @@ describe("ChatView chat-owned composer commands", () => {
 				liveTasksById: {
 					a: {
 						id: "a",
+						instanceId: "runtime-a",
 						status: "running",
 						isActive: true,
 						isTurnActive: true,
@@ -8196,7 +8516,14 @@ describe("ChatView chat-owned composer commands", () => {
 			const input = view.getByTestId("chat-textarea").querySelector("input")! as HTMLInputElement
 			fireEvent.change(input, { target: { value: "Review the remaining changes" } })
 			vi.mocked(vscode.postMessage).mockClear()
-			act(() => ref.current!.acceptInput())
+			act(() =>
+				ref.current!.acceptInput({
+					kind: "task",
+					taskId: "a",
+					instanceId: "runtime-a",
+					...(boundary === "streaming" ? {} : { askMessageTs: 2 }),
+				}),
+			)
 			expect(vscode.postMessage).toHaveBeenCalledWith(
 				expect.objectContaining({
 					type: autoSteer && boundary === "streaming" ? "sendAndSteer" : "queueMessage",

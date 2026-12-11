@@ -131,6 +131,15 @@ test("actual Worker result claims reject duplicate delivery, wrong sender, stale
 	assert.throws(() => validateWorkerClaims(stale, manifest, roots, result))
 })
 
+test("a winning Worker claim requires a literal outcome and its delivered event ID", () => {
+	const [winner, other] = claims()
+	for (const outcome of [["claimed"], "claimed"]) {
+		assert.throws(() =>
+			validateWorkerClaims([{ ...winner, outcome, eventIds: [] }, other], manifest, roots, result),
+		)
+	}
+})
+
 test("durable Worker evidence rejects replayed results, missing ACK and wrong parent tombstones", () => {
 	const report: SharedWorkerMailboxReport = {
 		version: 1,

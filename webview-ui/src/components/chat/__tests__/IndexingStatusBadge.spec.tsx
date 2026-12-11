@@ -225,6 +225,33 @@ describe("IndexingStatusBadge", () => {
 		})
 	})
 
+	it("follows the native workspace selection and drops late progress from another root", () => {
+		renderComponent()
+		const send = (workspacePath: string | undefined, systemStatus: string, selected = false) => {
+			act(() => {
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: {
+							type: "indexingStatusUpdate",
+							codeIndexWorkspaceSelected: selected,
+							values: { workspacePath, systemStatus, processedItems: 0, totalItems: 0 },
+						},
+					}),
+				)
+			})
+		}
+		send("/first", "Indexing", true)
+		expect(screen.getByRole("button", { name: "Indexing 0%" })).toBeVisible()
+		send("/second", "Standby", true)
+		send("/first", "Error")
+		expect(screen.getByRole("button", { name: "Index ready" })).toBeVisible()
+		send("/second", "Indexed")
+		expect(screen.getByRole("button", { name: "Indexed" })).toBeVisible()
+		send(undefined, "Standby", true)
+		send("/second", "Error")
+		expect(screen.getByRole("button", { name: "Index ready" })).toBeVisible()
+	})
+
 	it("cleans up event listener on unmount", () => {
 		const { unmount } = renderComponent()
 		const removeEventListenerSpy = vi.spyOn(window, "removeEventListener")

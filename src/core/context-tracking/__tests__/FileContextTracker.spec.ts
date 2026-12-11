@@ -3,6 +3,9 @@ import { taskMetadataSchema, type FileMetadataEntry, type TaskMetadata } from ".
 import type { AlphaProvider } from "../../webview/AlphaProvider"
 import * as vscode from "vscode"
 import * as path from "path"
+import fs from "fs/promises"
+import * as os from "os"
+import { onTestFinished } from "vitest"
 
 const host = vi.hoisted(() => ({ folders: [] as Array<{ uri: { fsPath: string } }> }))
 
@@ -13,7 +16,7 @@ vi.mock("vscode", () => ({
 		},
 		createFileSystemWatcher: vi.fn(),
 	},
-	Uri: { file: (fsPath: string) => ({ fsPath }) },
+	Uri: { file: (fsPath: string) => ({ scheme: "file", fsPath }) },
 	RelativePattern: class {
 		constructor(
 			readonly base: string,
@@ -49,7 +52,7 @@ function createWatcher() {
 	return {
 		watcher,
 		fireCreate: () => create?.(vscode.Uri.file(path.join(taskCwd, "src/one.ts"))),
-		fireChange: () => change?.(vscode.Uri.file(path.join(taskCwd, "src/one.ts"))),
+		fireChange: (uri = vscode.Uri.file(path.join(taskCwd, "src/one.ts"))) => change?.(uri),
 		fireDelete: () => remove?.(vscode.Uri.file(path.join(taskCwd, "src/one.ts"))),
 	}
 }
@@ -98,6 +101,58 @@ async function markUserEditedFile(tracker: FileContextTracker, filePath: string)
 }
 
 describe("FileContextTracker metadata updates", () => {
+	async function createDiskTracker() {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-file-context-"))
+		onTestFinished(() => fs.rm(directory, { recursive: true, force: true }))
+		const taskId = "disk-task"
+		const provider = { contextProxy: { globalStorageUri: { fsPath: directory } } } as AlphaProvider
+		const tracker = new FileContextTracker(provider, taskId, taskCwd)
+		const taskDirectory = path.join(directory, "tasks", taskId)
+		await fs.mkdir(taskDirectory, { recursive: true })
+		return { tracker, taskId, file: path.join(taskDirectory, "task_metadata.json") }
+	}
+
+	it("keeps metadata intact across a failed read and merges the next observation on retry", async () => {
+		const { tracker, taskId, file } = await createDiskTracker()
+		const prior = { path: "prior.ts", record_source: "read_tool", record_state: "active", extra: { keep: true } }
+		const contents = JSON.stringify({ files_in_context: [prior], extra: ["keep"] })
+		await fs.writeFile(file, contents)
+		vi.spyOn(console, "error").mockImplementation(() => {})
+		vi.spyOn(fs, "readFile").mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EBUSY" }))
+
+		await tracker.addFileToFileContextTracker(taskId, "new.ts", "read_tool")
+		expect(await fs.readFile(file, "utf8")).toBe(contents)
+		await tracker.addFileToFileContextTracker(taskId, "new.ts", "read_tool")
+		expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({
+			files_in_context: [prior, expect.objectContaining({ path: "new.ts" })],
+			extra: ["keep"],
+		})
+	})
+
+	it("projects readable records from mixed metadata and preserves the file when an update cannot decode it", async () => {
+		const { tracker, taskId, file } = await createDiskTracker()
+		const prior = legacyEntry({ record_state: "active", alpha_read_date: null })
+		const contents = JSON.stringify({ files_in_context: [prior, null] })
+		await fs.writeFile(file, contents)
+		vi.spyOn(console, "error").mockImplementation(() => {})
+
+		expect(await tracker.getFilesReadByAlpha(1000)).toEqual([prior.path])
+		await tracker.restoreColdFileContext()
+		expect(tracker.captureRecentlyModifiedFiles().files).toEqual([prior.path])
+		await tracker.addFileToFileContextTracker(taskId, "new.ts", "read_tool")
+		expect(await fs.readFile(file, "utf8")).toBe(contents)
+	})
+
+	it("creates metadata for a missing file and preserves malformed JSON on later observations", async () => {
+		const { tracker, taskId, file } = await createDiskTracker()
+		vi.spyOn(console, "error").mockImplementation(() => {})
+		await tracker.addFileToFileContextTracker(taskId, "new.ts", "read_tool")
+		expect(await tracker.getFilesReadByAlpha()).toEqual(["new.ts"])
+		await fs.writeFile(file, "{")
+		await tracker.addFileToFileContextTracker(taskId, "other.ts", "read_tool")
+		expect(await fs.readFile(file, "utf8")).toBe("{")
+	})
+
 	it("serializes concurrent read-modify-write transactions so neither file record is lost", async () => {
 		const tracker = createTracker()
 		let persisted: TaskMetadata = { files_in_context: [] }
@@ -306,6 +361,32 @@ describe("FileContextTracker watcher ownership", () => {
 		expect(tracker.saveTaskMetadata).toHaveBeenCalledOnce()
 		expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledOnce()
 		tracker.dispose()
+	})
+
+	it.each([
+		["[id].tsx", "i.tsx"],
+		["{one,two}.ts", "one.ts"],
+		[" draft.ts", "draft.ts"],
+		["draft.ts ", "draft.ts"],
+		["a?.ts", "ab.ts"],
+		["a*.ts", "abc.ts"],
+	])("tracks only the literal filename %s", async (name, sibling) => {
+		const tracker = createTracker()
+		const { watcher, fireChange } = createWatcher()
+		vi.mocked(vscode.workspace.createFileSystemWatcher).mockReturnValue(watcher)
+		const tracked = `src/${name}`
+		await tracker.trackFileContext(tracked, "read_tool")
+		expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledWith(
+			expect.objectContaining({ base: path.join(taskCwd, "src"), pattern: "*" }),
+		)
+
+		fireChange(vscode.Uri.file(path.join(taskCwd, "src", sibling)))
+		expect(tracker.captureRecentlyModifiedFiles().files).toEqual([])
+		fireChange(vscode.Uri.file(path.join(taskCwd, tracked)))
+		expect(tracker.captureRecentlyModifiedFiles().files).toEqual([tracked])
+		await tracker.dispose()
+		expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledOnce()
+		expect(watcher.dispose).toHaveBeenCalledOnce()
 	})
 
 	it("retains the first external change after an initial Alpha write", async () => {

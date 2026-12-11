@@ -504,7 +504,7 @@ class WriteStdinToolAdapter extends BaseTool<"write_stdin"> {
 					: Math.max(WRITE_STDIN_MIN_POLL_MS, Math.min(MANAGE_COMMAND_MAX_TIMEOUT_MS, requestedYieldTimeMs))
 		if (chars.length > 0) commandSessionRegistry.resetQuietPoll(task, params.session_id)
 		const boundedCallbacks = withMaxOutputTokens(callbacks, maxOutputTokens, true)
-		let returnedResult = false
+		let deliveredFinalReceipt = false
 		let completedOrigin: PostToolUseInvocation | undefined
 		await manageCommandTool.execute(
 			{
@@ -530,13 +530,10 @@ class WriteStdinToolAdapter extends BaseTool<"write_stdin"> {
 					}
 					boundedCallbacks.setResultMetadata?.({ ...metadata, postToolUse: completedOrigin ?? null })
 				},
-				pushToolResult: (content) => {
-					boundedCallbacks.pushToolResult(content)
-					returnedResult = true
-				},
 				pushCommandResult: (result, additionalContent) => {
 					boundedCallbacks.pushCommandResult!(result, additionalContent)
-					returnedResult = true
+					// Codex 68015075 retires a process from the same status snapshot used in the receipt.
+					deliveredFinalReceipt = result.session_id === undefined
 				},
 			},
 			() => {
@@ -551,14 +548,11 @@ class WriteStdinToolAdapter extends BaseTool<"write_stdin"> {
 			session.process,
 		)
 		if (
-			returnedResult &&
+			deliveredFinalReceipt &&
 			session.process.isSettled &&
 			session.process.isOutputFinalized !== false &&
 			!commandSessionRegistry.isRunning(task, params.session_id, session.process) &&
-			!session.process.hasUnretrievedOutput() &&
-			task
-				.getCommandExecutionEvidence()
-				.some((item) => item.executionId === session.executionId && item.status !== "running")
+			!session.process.hasUnretrievedOutput()
 		) {
 			commandSessionRegistry.release(task, params.session_id)
 		}
@@ -1270,6 +1264,7 @@ export class ToolRegistry {
 						supportsImages,
 						beforeMcpDispatch: assertCurrent,
 						mcpSource: capturedTarget?.source,
+						mcpReadOnly: capturedTarget?.parallelRead === true,
 						askApproval: async (...args) => {
 							const approved = await callbacks.askApproval(...args)
 							if (approved) assertCurrent()
@@ -1338,8 +1333,9 @@ export class ToolRegistry {
 						)
 							return
 						signal?.throwIfAborted()
-						const result = await execute(args, { mode, task, signal })
+						const result: unknown = await execute(args, { mode, task, signal })
 						signal?.throwIfAborted()
+						if (typeof result !== "string") throw new Error(t("tools:customToolInvalidResult"))
 						callbacks.pushToolResult(result)
 					},
 				})

@@ -6,10 +6,11 @@ import { setImmediate as nextTurn, setTimeout as waitForIo } from "node:timers/p
 import { load } from "cheerio"
 import * as vscode from "vscode"
 import { HTML_DOCUMENT_LIMITS } from "@alpha-code/types"
+import { registerHtmlDocumentViewer } from "../index"
 import { HtmlDocumentViewer } from "../viewer"
 
 const host = vi.hoisted(() => {
-	function event() {
+	function event(defaultValue?: unknown) {
 		const listeners = new Set<(value?: any) => void>()
 		return {
 			listeners,
@@ -17,7 +18,7 @@ const host = vi.hoisted(() => {
 				listeners.add(listener)
 				return { dispose: vi.fn(() => listeners.delete(listener)) }
 			}),
-			fire: (value?: any) => {
+			fire: (value = defaultValue) => {
 				for (const listener of [...listeners]) listener(value)
 			},
 		}
@@ -93,14 +94,19 @@ vi.mock("vscode", async () => {
 			onDidCloseTextDocument: host.closes.subscribe,
 			onDidChangeWorkspaceFolders: host.folders.subscribe,
 			openTextDocument: vi.fn(async (uri: any) => ({ uri, lineCount: 3 })),
-			createFileSystemWatcher: vi.fn(() => {
-				const change = host.event(),
-					create = host.event(),
-					deleted = host.event()
+			createFileSystemWatcher: vi.fn(({ base, pattern }: { base: string; pattern: string }) => {
+				const uri = file(nodePath.join(base, pattern))
+				const change = host.event(uri),
+					create = host.event(uri),
+					deleted = host.event(uri)
+				const events = { change, create, deleted }
 				const watcher = {
-					change,
-					create,
-					deleted,
+					...events,
+					emit: (event: keyof typeof events, target: ReturnType<typeof file>) => {
+						if (nodePath.matchesGlob(nodePath.relative(base, target.fsPath), pattern.trim())) {
+							events[event].fire(target)
+						}
+					},
 					onDidChange: change.subscribe,
 					onDidCreate: create.subscribe,
 					onDidDelete: deleted.subscribe,
@@ -112,6 +118,9 @@ vi.mock("vscode", async () => {
 		},
 		window: {
 			tabGroups: { activeTabGroup: { viewColumn: 3 } },
+			registerWebviewPanelSerializer: vi.fn((_type: string, _serializer: vscode.WebviewPanelSerializer) => ({
+				dispose: vi.fn(),
+			})),
 			createWebviewPanel: vi.fn(() => {
 				const panel = host.panel()
 				host.panels.push(panel)
@@ -120,6 +129,7 @@ vi.mock("vscode", async () => {
 			showTextDocument: vi.fn(async () => undefined),
 			showErrorMessage: vi.fn(async () => undefined),
 		},
+		commands: { registerCommand: vi.fn(() => ({ dispose: vi.fn() })) },
 	}
 })
 vi.mock("../../../../i18n", () => ({
@@ -140,7 +150,7 @@ vi.mock("../parser", async () => {
 })
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>()
-	return { ...actual, open: vi.fn(actual.open) }
+	return { ...actual, open: vi.fn(actual.open), realpath: vi.fn(actual.realpath) }
 })
 
 const documentHtml = (title: string, body = "<p>Evidence</p>") =>
@@ -190,6 +200,16 @@ describe("HTML document viewer lifecycle through host boundaries", () => {
 			revision: current.revision,
 			...extra,
 		})
+	}
+	async function withSerializer(test: (serializer: vscode.WebviewPanelSerializer) => Promise<void>) {
+		const subscriptions: vscode.Disposable[] = []
+		registerHtmlDocumentViewer({ extensionUri: vscode.Uri.file(root), subscriptions } as vscode.ExtensionContext)
+		try {
+			await test(vi.mocked(vscode.window.registerWebviewPanelSerializer).mock.calls[0][1])
+		} finally {
+			for (const subscription of subscriptions) subscription.dispose()
+			await nextTurn()
+		}
 	}
 
 	it("refreshes referenced image changes, recovers missing assets, and disposes image watchers", async () => {
@@ -273,6 +293,32 @@ describe("HTML document viewer lifecycle through host boundaries", () => {
 		expect(vscode.env.openExternal).not.toHaveBeenCalled()
 		panel.dispose()
 		expect(imageWatcher.dispose).toHaveBeenCalledOnce()
+	})
+
+	it.each([
+		{ name: "[draft].html", imageName: "chart[1].png", sibling: "d.html", siblingImage: "chart1.png" },
+		{ name: " draft.html", imageName: " chart.png", sibling: "draft.html", siblingImage: "chart.png" },
+	])("refreshes literal paths for $name and $imageName", async ({ name, imageName, sibling, siblingImage }) => {
+		const documentPath = path.join(root, name)
+		const imagePath = path.join(root, imageName)
+		const image = `<img data-image="${imageName}" alt="Chart">`
+		const panel = await open(name, "Draft", image)
+		expect(latest(panel).html).toContain("image-unavailable")
+		const [sourceWatcher, imageWatcher] = host.watchers
+
+		await fs.writeFile(documentPath, documentHtml("Revised", `<h1>Revised body</h1>${image}`))
+		await refresh(panel, () => sourceWatcher.emit("change", vscode.Uri.file(documentPath)))
+		expect(panel.title).toBe("Revised")
+		expect(latest(panel).html).toContain("<h1>Revised body</h1>")
+
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII="
+		await fs.writeFile(imagePath, Buffer.from(png, "base64"))
+		await refresh(panel, () => imageWatcher.emit("create", vscode.Uri.file(imagePath)))
+		expect(latest(panel).html).toContain(`src="data:image/png;base64,${png}"`)
+
+		sourceWatcher.emit("change", vscode.Uri.file(path.join(root, sibling)))
+		imageWatcher.emit("create", vscode.Uri.file(path.join(root, siblingImage)))
+		expect(vi.getTimerCount()).toBe(0)
 	})
 
 	beforeEach(async () => {
@@ -385,19 +431,111 @@ describe("HTML document viewer lifecycle through host boundaries", () => {
 		expect(latest(panel).error).toBeUndefined()
 	})
 
-	it("reconstructs a restored panel from durable source and disposes duplicate restored panels", async () => {
+	it("restores a legacy target from durable source and disposes duplicate restored panels", async () => {
 		await fs.writeFile(path.join(root, "one.html"), documentHtml("Restored"))
+		const savedState = { target: target("one.html") }
+		await withSerializer(async (serializer) => {
+			const restored = host.panel()
+			await serializer.deserializeWebviewPanel(restored as unknown as vscode.WebviewPanel, savedState)
+			await vi.advanceTimersByTimeAsync(0)
+			await flushUntil(() => expect(latest(restored)?.title).toBe("Restored"))
+			expect(vscode.window.createWebviewPanel).not.toHaveBeenCalled()
+			const duplicate = host.panel()
+			await serializer.deserializeWebviewPanel(duplicate as unknown as vscode.WebviewPanel, savedState)
+			expect(duplicate.dispose).toHaveBeenCalledOnce()
+			expect(restored.reveal).not.toHaveBeenCalled()
+			send(restored, "ready")
+			await flushUntil(() => expect(restored.webview.postMessage).toHaveBeenCalledTimes(2))
+		})
+	})
+
+	it("skips a restored panel closed before the lazy viewer is ready", async () => {
 		const restored = host.panel()
-		await viewer.open(target("one.html"), restored as unknown as vscode.WebviewPanel)
-		await vi.advanceTimersByTimeAsync(0)
-		await flushUntil(() => expect(latest(restored)?.title).toBe("Restored"))
-		expect(vscode.window.createWebviewPanel).not.toHaveBeenCalled()
-		const duplicate = host.panel()
-		await viewer.open(target("one.html"), duplicate as unknown as vscode.WebviewPanel)
-		expect(duplicate.dispose).toHaveBeenCalledOnce()
+		await fs.writeFile(path.join(root, "one.html"), documentHtml("Restored"))
+		await withSerializer(async (serializer) => {
+			const restoration = serializer.deserializeWebviewPanel(restored as unknown as vscode.WebviewPanel, {
+				target: target("one.html"),
+			})
+			restored.dispose()
+			await restoration
+			expect(restored.dispose).toHaveBeenCalledOnce()
+			expect(restored.webview.html).toBe("")
+			expect(restored.closed.listeners.size).toBe(0)
+			expect(host.watchers).toHaveLength(0)
+			expect(vscode.window.showErrorMessage).not.toHaveBeenCalled()
+		})
+	})
+
+	it("does not restore a preview into a broader workspace after its nested root is removed", async () => {
+		const nested = path.join(root, "nested")
+		await fs.mkdir(nested)
+		Object.assign(vscode.workspace, {
+			workspaceFolders: [{ uri: vscode.Uri.file(root) }, { uri: vscode.Uri.file(nested) }],
+		})
+		const original = await open("nested/one.html", "Nested")
+		const { target: savedTarget } = JSON.parse(load(original.webview.html)("body").attr("data-viewer-config")!)
+		original.dispose()
+
+		await withSerializer(async (serializer) => {
+			const sameScope = host.panel()
+			await serializer.deserializeWebviewPanel(sameScope as unknown as vscode.WebviewPanel, {
+				target: savedTarget,
+			})
+			await vi.advanceTimersByTimeAsync(0)
+			await flushUntil(() => expect(latest(sameScope)?.title).toBe("Nested"))
+			sameScope.dispose()
+
+			Object.assign(vscode.workspace, { workspaceFolders: [{ uri: vscode.Uri.file(root) }] })
+			const changedScope = host.panel()
+			await serializer.deserializeWebviewPanel(changedScope as unknown as vscode.WebviewPanel, {
+				target: savedTarget,
+			})
+			expect(changedScope.dispose).toHaveBeenCalledOnce()
+			expect(changedScope.webview.html).toBe("")
+		})
+	})
+
+	it("reopens the same file after its restored panel closes during path validation", async () => {
+		await fs.writeFile(path.join(root, "one.html"), documentHtml("Reopened"))
+		const restored = host.panel()
+		const realpath = vi.mocked(fs.realpath).getMockImplementation()!
+		let start!: () => void
+		let release!: () => void
+		const started = new Promise<void>((resolve) => (start = resolve))
+		const gate = new Promise<void>((resolve) => (release = resolve))
+		vi.mocked(fs.realpath).mockImplementationOnce(async (...args) => {
+			start()
+			await gate
+			return realpath(...args)
+		})
+		const restoration = viewer.open(target("one.html"), restored as unknown as vscode.WebviewPanel)
+		await started
+		restored.dispose()
+		release()
+		await restoration
+		expect(restored.webview.html).toBe("")
+		expect(restored.closed.listeners.size).toBe(0)
+		expect(host.watchers).toHaveLength(0)
+		const reopened = await open("one.html", "Reopened")
+		expect(reopened).not.toBe(restored)
 		expect(restored.reveal).not.toHaveBeenCalled()
-		send(restored, "ready")
-		await flushUntil(() => expect(restored.webview.postMessage).toHaveBeenCalledTimes(2))
+	})
+
+	it("rolls back a partially configured preview and releases its file identity", async () => {
+		await fs.writeFile(path.join(root, "one.html"), documentHtml("Reopened"))
+		const failed = host.panel()
+		Object.defineProperty(failed.webview, "html", {
+			set() {
+				throw new Error("Preview setup failed")
+			},
+		})
+		vi.mocked(vscode.window.createWebviewPanel).mockReturnValueOnce(failed as unknown as vscode.WebviewPanel)
+		await expect(viewer.open(target("one.html"))).rejects.toThrow("Preview setup failed")
+		expect(failed.dispose).toHaveBeenCalledOnce()
+		expect(failed.closed.listeners.size).toBe(0)
+		expect(host.watchers[0].dispose).toHaveBeenCalledOnce()
+		const reopened = await open("one.html", "Reopened")
+		expect(reopened).not.toBe(failed)
 	})
 
 	it("rejects malformed, stale, cross-document, and unknown-reference messages; follows validated source lines", async () => {

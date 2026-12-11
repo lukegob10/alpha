@@ -6,8 +6,22 @@ import type { AlphaProvider } from "./AlphaProvider"
 import { openFile } from "../../integrations/misc/open-file"
 import { t } from "../../i18n"
 import { builtinSkillInspectionUri } from "../../services/skills/builtinSkillInspection"
+import type { SkillsManager } from "../../services/skills/SkillsManager"
 
 type SkillSource = SkillMetadata["source"]
+
+async function publishSkillCatalog(
+	provider: AlphaProvider,
+	manager: SkillsManager,
+	skills = manager.getSkillsMetadata(),
+): Promise<SkillMetadata[]> {
+	if (manager.isCatalogUnavailable) {
+		await provider.postMessageToWebview({ type: "skills", skillsError: "unavailable" })
+		return []
+	}
+	await provider.postMessageToWebview({ type: "skills", skills })
+	return skills
+}
 
 /**
  * Handles the requestSkills message - returns all skills metadata
@@ -17,8 +31,7 @@ export async function handleRequestSkills(provider: AlphaProvider): Promise<Skil
 		const skillsManager = provider.getSkillsManager()
 		if (skillsManager) {
 			const skills = await skillsManager.refreshSkills()
-			await provider.postMessageToWebview({ type: "skills", skills })
-			return skills
+			return await publishSkillCatalog(provider, skillsManager, skills)
 		} else {
 			await provider.postMessageToWebview({ type: "skills", skillsError: "unavailable" })
 			return []
@@ -43,8 +56,9 @@ export async function handleCreateSkill(
 		const skillName = message.skillName
 		const source = message.source as SkillSource
 		const skillDescription = message.skillDescription
-		// Support new modeSlugs array or fall back to legacy skillMode
-		const modeSlugs = message.skillModeSlugs ?? (message.skillMode ? [message.skillMode] : undefined)
+		// Fall back to the legacy selector only when the mode list was omitted.
+		let modeSlugs = message.skillModeSlugs
+		if (modeSlugs === undefined && message.skillMode) modeSlugs = [message.skillMode]
 
 		if (!skillName || !source || !skillDescription) {
 			throw new Error(t("skills:errors.missing_create_fields"))
@@ -65,9 +79,7 @@ export async function handleCreateSkill(
 		openFile(createdPath)
 
 		// Send updated skills list
-		const skills = skillsManager.getSkillsMetadata()
-		await provider.postMessageToWebview({ type: "skills", skills })
-		return skills
+		return await publishSkillCatalog(provider, skillsManager)
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error)
 		provider.log(`Error creating skill: ${errorMessage}`)
@@ -108,9 +120,7 @@ export async function handleDeleteSkill(
 		})
 
 		// Send updated skills list
-		const skills = skillsManager.getSkillsMetadata()
-		await provider.postMessageToWebview({ type: "skills", skills })
-		return skills
+		return await publishSkillCatalog(provider, skillsManager)
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error)
 		provider.log(`Error deleting skill: ${errorMessage}`)
@@ -148,9 +158,7 @@ export async function handleMoveSkill(
 		await skillsManager.moveSkill(skillName, source, currentMode, newMode)
 
 		// Send updated skills list
-		const skills = skillsManager.getSkillsMetadata()
-		await provider.postMessageToWebview({ type: "skills", skills })
-		return skills
+		return await publishSkillCatalog(provider, skillsManager)
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error)
 		provider.log(`Error moving skill: ${errorMessage}`)
@@ -191,9 +199,7 @@ export async function handleUpdateSkillModes(
 		})
 
 		// Send updated skills list
-		const skills = skillsManager.getSkillsMetadata()
-		await provider.postMessageToWebview({ type: "skills", skills })
-		return skills
+		return await publishSkillCatalog(provider, skillsManager)
 	} catch (error) {
 		const errorMessage = error instanceof Error ? error.message : String(error)
 		provider.log(`Error updating skill modes: ${errorMessage}`)

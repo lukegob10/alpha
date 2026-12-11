@@ -1,6 +1,7 @@
 import { AlphaCodeEventName, TodoItem } from "@alpha-code/types"
 
 import { AttemptCompletionToolUse } from "../../../shared/tools"
+import { PendingAsyncHookContextError } from "../../agent/AsyncLifecycleHooks"
 
 // Mock the formatResponse module before importing the tool
 vi.mock("../../prompts/responses", () => ({
@@ -884,6 +885,39 @@ describe("attemptCompletionTool", () => {
 				)
 			})
 
+			it("replaces a rolled-back legacy handoff receipt with a hook continuation", async () => {
+				const callId = "legacy-child-completion"
+				Object.assign(mockTask, {
+					parentTaskId: "parent",
+					flushPendingToolResultsToHistory: vi.fn(async () => true),
+					rollbackPersistedToolResult: vi.fn(async () => true),
+					providerRef: {
+						deref: () => ({
+							getTaskWithId: vi.fn(async () => ({ historyItem: { status: "active" } })),
+							reopenParentFromDelegation: vi.fn().mockRejectedValue(new PendingAsyncHookContextError()),
+						}),
+					},
+				})
+				mockAskFinishSubTaskApproval.mockResolvedValue(true)
+
+				await attemptCompletionTool.execute({ result: "First answer." }, mockTask as Task, {
+					askApproval: mockAskApproval,
+					handleError: mockHandleError,
+					pushToolResult: mockPushToolResult,
+					askFinishSubTaskApproval: mockAskFinishSubTaskApproval,
+					toolDescription: mockToolDescription,
+					toolCallId: callId,
+				})
+
+				expect(mockTask.rollbackPersistedToolResult).toHaveBeenCalledExactlyOnceWith(callId)
+				expect(mockTask.retractCompletionResult).toHaveBeenCalledOnce()
+				expect(mockPushToolResult).toHaveBeenCalledExactlyOnceWith(
+					JSON.stringify({ status: "success", requiresContinuation: true }),
+				)
+				expect(mockTask.finalizeTaskCompletion).not.toHaveBeenCalled()
+				expect(mockTask.suspendAfterCurrentTurn).not.toHaveBeenCalled()
+			})
+
 			it("fails closed when a legacy child cannot load its handoff state", async () => {
 				;(mockTask as any).parentTaskId = "parent"
 				mockTask.providerRef = {
@@ -1057,7 +1091,7 @@ describe("attemptCompletionTool", () => {
 						undefined,
 						undefined,
 						undefined,
-						{ queuedMessageIds: ["queued"] },
+						{ queuedMessageIds: ["queued"], feedbackSource: "steer" },
 					)
 					expect(mockPushToolResult).toHaveBeenCalledWith(expect.stringContaining("<user_message>"))
 					expect(mockTask.ask).not.toHaveBeenCalled()

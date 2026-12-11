@@ -11,6 +11,7 @@ import { ToolScheduler } from "../../agent/ToolScheduler"
 import { AgentLifecycleJournal, type AgentLifecycleEventInput } from "../../agent/lifecycle/AgentLifecycleJournal"
 import { ToolRegistry, type ToolDescriptor } from "../../tools/ToolRegistry"
 import { Task } from "../Task"
+import { getVsCodeLmCanonicalCallId } from "../../../api/transform/vscode-lm-format"
 
 describe("completed provider tool-call receipts", () => {
 	it("waits for the explicit completion marker and publishes one durable acceptance before EOF", async () => {
@@ -103,7 +104,19 @@ describe("completed provider tool-call receipts", () => {
 	it("pairs an accepted call into provider history after a crash before EOF without executing it", async () => {
 		const fixture = await createFixture()
 		try {
-			const call = { id: "crash-call", name: "write_to_file", arguments: { path: "state.txt", content: "x" } }
+			const providerItem = {
+				protocol: "vscode-lm",
+				modelId: "fixture",
+				modelVersion: "1",
+				providerId: "copilot",
+				callId: "write/7:read",
+			}
+			const call = {
+				id: getVsCodeLmCanonicalCallId(providerItem.callId),
+				name: "write_to_file",
+				arguments: { path: "state.txt", content: "x" },
+				providerItem,
+			}
 			await (fixture.task as any).publishCompletedCanonicalToolCall(call, { stepId: fixture.stepId })
 			fixture.task.apiConversationHistory = [
 				{ role: "user", content: [{ type: "text", text: "write state.txt" }], ts: 1 },
@@ -138,6 +151,7 @@ describe("completed provider tool-call receipts", () => {
 				acceptedToolCallIds: [call.id],
 				terminalToolCallIds: [call.id],
 			})
+			expect(fixture.task.apiConversationHistory[1].content[0].providerItem).toEqual(providerItem)
 
 			await (fixture.task as any).recoverIncompleteCanonicalToolCallsForResume()
 			expect(overwrite).toHaveBeenCalledOnce()
@@ -334,6 +348,7 @@ describe("completed provider tool-call receipts", () => {
 						{ type: "tool_result", tool_call_id: call.id, content: "retained output", is_error: failed },
 					],
 				},
+				{ role: "user", input_origin: "human", content: "Later steering within the same turn", ts: 2 },
 			]
 			const original = structuredClone(fixture.task.apiConversationHistory)
 			const overwrite = vi.fn()
@@ -382,6 +397,81 @@ describe("completed provider tool-call receipts", () => {
 			await fixture.close()
 		}
 	})
+	it.each(["current", "legacy text", "legacy image"])(
+		"recovers a reused call before its assistant boundary is saved (%s)",
+		async (format) => {
+			const fixture = await createFixture()
+			try {
+				const call = { id: "repeat", name: "read_file", arguments: { path: "state.txt" } }
+				const legacy = format !== "current"
+				const before = [
+					{
+						role: "assistant",
+						content: [
+							legacy
+								? {
+										type: "tool_call",
+										tool_call_id: call.id,
+										name: call.name,
+										arguments: call.arguments,
+									}
+								: { type: "tool_use", id: call.id, name: call.name, input: call.arguments },
+						],
+					},
+					{
+						role: "user",
+						content: [{ type: "tool_result", tool_use_id: call.id, content: "stale contents" }],
+					},
+					{
+						role: "user",
+						content:
+							format === "legacy image"
+								? [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }]
+								: "Read the file again",
+						...(legacy ? {} : { input_origin: "human", ts: 1 }),
+					},
+				]
+				fixture.task.apiConversationHistory = structuredClone(before)
+				await fixture.task.publishCompletedCanonicalToolCall(call, { stepId: fixture.stepId })
+				const overwrite = vi.fn(async (history: unknown[]) => {
+					fixture.task.apiConversationHistory = history
+					return true
+				})
+				fixture.task.overwriteApiConversationHistory = overwrite
+
+				await fixture.task.recoverIncompleteCanonicalToolCallsForResume()
+				await fixture.task.recoverIncompleteCanonicalToolCallsForResume()
+				expect(fixture.journal.getSnapshot()?.items.filter((item) => item.type === "tool_result")).toEqual([
+					expect.objectContaining({
+						toolCallId: call.id,
+						status: "cancelled",
+						output: expect.stringContaining("not executed"),
+					}),
+				])
+				expect(overwrite).toHaveBeenCalledOnce()
+				expect(fixture.task.apiConversationHistory.slice(0, before.length)).toEqual(before)
+				expect(fixture.task.apiConversationHistory.slice(before.length)).toEqual([
+					expect.objectContaining({
+						role: "assistant",
+						content: [{ type: "tool_use", id: call.id, name: call.name, input: call.arguments }],
+					}),
+					expect.objectContaining({
+						role: "user",
+						content: [
+							{
+								type: "tool_result",
+								tool_use_id: call.id,
+								is_error: true,
+								content: expect.stringContaining("not executed"),
+							},
+						],
+					}),
+				])
+			} finally {
+				await fixture.close()
+			}
+		},
+	)
 	it("persists a reused call ID's new scheduler output after flushing its earlier occurrence", async () => {
 		const fixture = await createFixture()
 		try {

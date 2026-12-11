@@ -269,7 +269,11 @@ const provider = {
 				}
 				progress.report(
 					new vscode.LanguageModelToolCallPart(
-						scenario === "claude-tool-followup" ? "alpha-e2e-claude-read-1" : "alpha-e2e-command-read-1",
+						scenario === "claude-tool-followup"
+							? "alpha-e2e-claude-read-1"
+							: scenario === "metadata-tool-followup"
+								? "alpha/e2e:read-1"
+								: "alpha-e2e-command-read-1",
 						"exec_command",
 						{
 							cmd: scenario === "claude-tool-followup" ? CLAUDE_READ_COMMAND : READ_COMMAND,
@@ -291,6 +295,7 @@ const provider = {
 							"usage",
 						),
 					)
+					progress.report(new vscode.LanguageModelTextPart(""))
 				}
 				if (
 					(scenario === "tool-followup-tail" || scenario === "tool-followup-tail-error") &&

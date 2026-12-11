@@ -27,6 +27,12 @@ describe("checkpointRestoreHandler", () => {
 	let mockProvider: any
 	let mockAlphaTask: any
 
+	const installReplacement = () => {
+		const task = { taskId: mockAlphaTask.taskId, resumeWithEditedMessage: vi.fn() }
+		mockProvider.getLiveTask.mockReturnValue(task)
+		return task
+	}
+
 	beforeEach(() => {
 		vi.clearAllMocks()
 
@@ -58,12 +64,15 @@ describe("checkpointRestoreHandler", () => {
 		mockProvider = {
 			getCurrentTask: vi.fn(() => mockAlphaTask),
 			getLiveTask: vi.fn(() => mockAlphaTask),
+			getTaskNavigationGeneration: vi.fn(() => 0),
+			getTaskOwner: vi.fn(() => undefined),
 			runWorkspaceMutation: vi.fn(async (_task, _label, run) => run()),
 			postMessageToWebview: vi.fn(),
+			postTaskStateToWebview: vi.fn(),
 			getTaskWithId: vi.fn(() => ({
 				historyItem: { id: "test-task-123", messages: mockAlphaTask.alphaMessages },
 			})),
-			createTaskWithHistoryItem: vi.fn().mockResolvedValue({ resumeWithEditedMessage: vi.fn() }),
+			createTaskWithHistoryItem: vi.fn(async () => installReplacement()),
 			contextProxy: {
 				globalStorageUri: { fsPath: "/test/storage" },
 			},
@@ -77,6 +86,78 @@ describe("checkpointRestoreHandler", () => {
 	})
 
 	describe("handleCheckpointRestoreOperation", () => {
+		it.each([false, true])("restarts a borrowed task through its owner (with checkpoint: %s)", async (restore) => {
+			const resumeWithEditedMessage = vi.fn()
+			const replacement = { taskId: mockAlphaTask.taskId, resumeWithEditedMessage }
+			const stoppedResume = vi.fn().mockRejectedValue(new Error("The task was cancelled"))
+			mockProvider.getCurrentTask.mockReturnValue({ taskId: "owners-current-task" })
+			const borrower = {
+				getCurrentTask: vi.fn(() => mockProvider.getLiveTask()),
+				getLiveTask: mockProvider.getLiveTask,
+				getTaskOwner: vi.fn(() => mockProvider),
+				runWorkspaceMutation: mockProvider.runWorkspaceMutation,
+				getTaskWithId: mockProvider.getTaskWithId,
+				createTaskWithHistoryItem: vi.fn().mockResolvedValue({ resumeWithEditedMessage: stoppedResume }),
+				postTaskStateToWebview: vi.fn(),
+			}
+			mockProvider.createTaskWithHistoryItem.mockImplementation(async () => {
+				mockProvider.getLiveTask.mockReturnValue(replacement)
+				return replacement
+			})
+
+			await restartTaskFromMessage(
+				borrower as unknown as AlphaProvider,
+				mockAlphaTask,
+				3,
+				"Replacement",
+				undefined,
+				restore ? { hash: "abc123" } : undefined,
+			)
+
+			expect(borrower.createTaskWithHistoryItem).not.toHaveBeenCalled()
+			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(
+				expect.objectContaining({ id: mockAlphaTask.taskId }),
+				expect.objectContaining({ startTask: false, preserveExisting: true, background: true }),
+			)
+			expect(resumeWithEditedMessage).toHaveBeenCalledExactlyOnceWith("Replacement", undefined)
+			expect(borrower.postTaskStateToWebview).toHaveBeenCalledOnce()
+		})
+
+		it("restores a borrowed task after checkpoint deletion without changing the owner's selection", async () => {
+			const replacement = { taskId: mockAlphaTask.taskId }
+			const otherTask = { taskId: "owners-current-task" }
+			mockProvider.getCurrentTask.mockReturnValue(otherTask)
+			const borrower = {
+				...mockProvider,
+				getCurrentTask: vi.fn(() => mockProvider.getLiveTask()),
+				getTaskOwner: vi.fn(() => mockProvider),
+				createTaskWithHistoryItem: vi.fn().mockResolvedValue(mockAlphaTask),
+				postTaskStateToWebview: vi.fn(),
+			}
+			mockProvider.createTaskWithHistoryItem.mockImplementation(async () => {
+				mockProvider.getLiveTask.mockReturnValue(replacement)
+				return replacement
+			})
+
+			await handleCheckpointRestoreOperation({
+				provider: borrower,
+				currentAlpha: mockAlphaTask,
+				messageTs: 3,
+				messageIndex: 2,
+				checkpoint: { hash: "abc123" },
+				operation: "delete",
+			})
+
+			expect(borrower.createTaskWithHistoryItem).not.toHaveBeenCalled()
+			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(
+				expect.objectContaining({ id: mockAlphaTask.taskId }),
+				expect.objectContaining({ preserveExisting: true, background: true }),
+			)
+			expect(mockProvider.getCurrentTask()).toBe(otherTask)
+			expect(borrower.getCurrentTask()).toBe(replacement)
+			expect(borrower.postTaskStateToWebview).toHaveBeenCalledOnce()
+		})
+
 		it("joins cancellation before rewinding and coalesces duplicate restarts", async () => {
 			let release!: () => void
 			mockAlphaTask.waitForTermination.mockReturnValue(
@@ -111,6 +192,56 @@ describe("checkpointRestoreHandler", () => {
 				"task changed",
 			)
 			expect(mockAlphaTask.messageManager.rewindToTimestamp).not.toHaveBeenCalled()
+		})
+
+		it.each(["delete", "edit"] as const)("rejects a replacement during the %s history read", async (operation) => {
+			const reading = barrier()
+			const finishReading = barrier()
+			mockProvider.getTaskWithId.mockImplementation(async () => {
+				reading.resolve()
+				await finishReading.promise
+				return { historyItem: { id: mockAlphaTask.taskId } }
+			})
+			const restoring = handleCheckpointRestoreOperation({
+				provider: mockProvider,
+				currentAlpha: mockAlphaTask,
+				messageTs: 3,
+				messageIndex: 2,
+				checkpoint: { hash: "abc123" },
+				operation,
+				editData: { editedContent: "Replacement", apiConversationHistoryIndex: 2 },
+			})
+			const rejected = expect(restoring).rejects.toThrow("The task changed")
+			await reading.promise
+			const successor = installReplacement()
+			finishReading.resolve()
+			await rejected
+
+			expect(mockProvider.createTaskWithHistoryItem).not.toHaveBeenCalled()
+			expect(successor.resumeWithEditedMessage).not.toHaveBeenCalled()
+		})
+
+		it("never sends an edited prompt to the successor returned by superseded restore admission", async () => {
+			const admitting = barrier()
+			const finishAdmission = barrier()
+			mockProvider.createTaskWithHistoryItem.mockImplementation(
+				async (...[, options]: Parameters<AlphaProvider["createTaskWithHistoryItem"]>) => {
+					expect(options?.isRestoreCurrent?.()).toBe(true)
+					admitting.resolve()
+					await finishAdmission.promise
+					expect(options?.isRestoreCurrent?.()).toBe(false)
+					return mockProvider.getLiveTask()
+				},
+			)
+			const restarting = restartTaskFromMessage(mockProvider, mockAlphaTask, 3, "Replacement")
+			const rejected = expect(restarting).rejects.toThrow("The task changed")
+			await admitting.promise
+			const successor = installReplacement()
+			finishAdmission.resolve()
+			await rejected
+
+			expect(mockProvider.getLiveTask()).toBe(successor)
+			expect(successor.resumeWithEditedMessage).not.toHaveBeenCalled()
 		})
 
 		it("should abort task before checkpoint restore for delete operations", async () => {
@@ -246,7 +377,7 @@ describe("checkpointRestoreHandler", () => {
 				},
 			)
 			mockProvider.createTaskWithHistoryItem.mockImplementation(() =>
-				gate.run(mockAlphaTask.taskId, "rehydrate", async () => ({ resumeWithEditedMessage: vi.fn() })),
+				gate.run(mockAlphaTask.taskId, "rehydrate", async () => installReplacement()),
 			)
 			await handleCheckpointRestoreOperation({
 				provider: mockProvider,
@@ -301,7 +432,7 @@ describe("checkpointRestoreHandler", () => {
 			})
 			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(
 				expect.objectContaining({ id: mockAlphaTask.taskId }),
-				{ startTask: false, preserveExisting: true, background: false },
+				expect.objectContaining({ startTask: false, preserveExisting: true, background: false }),
 			)
 			const resumed = await mockProvider.createTaskWithHistoryItem.mock.results[0].value
 			expect(resumed.resumeWithEditedMessage).toHaveBeenCalledWith("Edited content", ["image1.png"])
@@ -393,10 +524,10 @@ describe("checkpointRestoreHandler", () => {
 			})
 
 			// Verify createTaskWithHistoryItem was called with the correct history item
-			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(expectedHistoryItem, {
-				preserveExisting: true,
-				background: false,
-			})
+			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(
+				expect.objectContaining(expectedHistoryItem),
+				expect.objectContaining({ preserveExisting: true, background: false }),
+			)
 		})
 
 		it("keeps navigation performed while a checkpoint deletion joins cancellation", async () => {
@@ -420,7 +551,7 @@ describe("checkpointRestoreHandler", () => {
 			await restore
 			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(
 				expect.objectContaining({ id: mockAlphaTask.taskId }),
-				{ preserveExisting: true, background: true },
+				expect.objectContaining({ preserveExisting: true, background: true, preserveSelection: true }),
 			)
 		})
 
@@ -448,7 +579,12 @@ describe("checkpointRestoreHandler", () => {
 			// Rehydrate the addressed task without changing focus.
 			expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledWith(
 				expect.objectContaining({ id: mockAlphaTask.taskId }),
-				{ startTask: false, preserveExisting: true, background: true },
+				expect.objectContaining({
+					startTask: false,
+					preserveExisting: true,
+					background: true,
+					preserveSelection: true,
+				}),
 			)
 		})
 

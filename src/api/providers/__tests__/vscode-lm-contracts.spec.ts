@@ -77,6 +77,8 @@ vi.mock("vscode", () => {
 import * as vscode from "vscode"
 import { VsCodeLmHandler } from "../vscode-lm"
 import { collectAgentResponse, AgentTurnEngine } from "../../../core/agent/AgentTurnEngine"
+import { buildCanonicalAssistantHistoryContent } from "../../../core/task-persistence/canonicalAssistantHistory"
+import { convertToVsCodeLmMessages } from "../../transform/vscode-lm-format"
 import { resolveCodexModelPrompt } from "../../../core/prompts/codex-model-instructions"
 import type { ApiStreamChunk } from "../../transform/stream"
 
@@ -403,14 +405,18 @@ describe("VS Code LM canonical contracts", () => {
 		})
 	})
 
-	it("retains terminal host usage when followed by metadata-only thinking", async () => {
+	it.each([
+		["metadata-only thinking", { value: "", id: "segment", metadata: { signature: "terminal-signature" } }],
+		["empty host text", new vscode.LanguageModelTextPart("")],
+		["empty raw text", ""],
+	])("retains terminal host usage when followed by %s", async (_label, tail) => {
 		const { chunks } = await observe([
 			new vscode.LanguageModelTextPart("Complete."),
 			new vscode.LanguageModelDataPart(
 				new TextEncoder().encode(JSON.stringify({ prompt_tokens: 321, completion_tokens: 45 })),
 				"usage",
 			),
-			{ value: "", id: "segment", metadata: { signature: "terminal-signature" } },
+			tail,
 		])
 		expect(chunks.at(-1)).toEqual({
 			type: "usage",
@@ -418,6 +424,56 @@ describe("VS Code LM canonical contracts", () => {
 			inputTokens: 321,
 			outputTokens: 45,
 		})
+	})
+
+	it("correlates opaque host IDs across colliding calls, retry, and saved receipt replay", async () => {
+		const hostIds = ["request/7:read", "request_7_read", "request/7_read", "vslm_legacy", "a".repeat(260)]
+		const { result } = await observe(
+			hostIds.map((id) => new vscode.LanguageModelToolCallPart(id, "read_file", { path: "fixture.ts" })),
+		)
+		const localIds = result.toolCalls.map((call) => call.id)
+		expect(new Set(localIds).size).toBe(hostIds.length)
+		expect(localIds[1]).toBe(hostIds[1])
+		const history: Anthropic.Messages.MessageParam[] = [
+			...messages,
+			{ role: "assistant", content: buildCanonicalAssistantHistoryContent(result) },
+			{
+				role: "user",
+				content: localIds.map((id, index) => ({
+					type: "tool_result",
+					tool_use_id: id,
+					content: String(index),
+				})),
+			},
+		]
+		const restored = JSON.parse(JSON.stringify(history))
+		sendRequest.mockRejectedValueOnce(new Error("Response contained no choices."))
+		await expect(collectAgentResponse(handler.createMessage("Instructions", restored))).rejects.toThrow(
+			"Response contained no choices.",
+		)
+		sendRequest.mockResolvedValueOnce(response([new vscode.LanguageModelTextPart("Complete.")]))
+		await collectAgentResponse(handler.createMessage("Instructions", restored))
+		for (const attempt of sendRequest.mock.calls.slice(1)) {
+			const request = attempt[0] as vscode.LanguageModelChatMessage[]
+			expect(request[2]!.content).toEqual(
+				hostIds.map((id) => new vscode.LanguageModelToolCallPart(id, "read_file", { path: "fixture.ts" })),
+			)
+			expect(request[3]!.content).toEqual(
+				hostIds.map(
+					(id, index) =>
+						new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart(String(index))]),
+				),
+			)
+		}
+		const foreign = convertToVsCodeLmMessages(restored, { ...client, version: "different" })
+		expect(foreign[1]!.content.map((part) => (part as vscode.LanguageModelToolCallPart).callId)).toEqual(localIds)
+		restored[1].content[0].providerItem.callId = hostIds[2]
+		expect(() => convertToVsCodeLmMessages(restored, client)).toThrow("call identity does not match")
+		// Historical IDs that happen to use the reserved prefix carry no source metadata.
+		delete restored[1].content[0].providerItem
+		const legacy = convertToVsCodeLmMessages(restored, client)
+		expect(legacy[1]!.content[0]).toHaveProperty("callId", localIds[0])
+		expect(legacy[2]!.content[0]).toHaveProperty("callId", localIds[0])
 	})
 
 	it.each(["host error", "cancellation"] as const)(

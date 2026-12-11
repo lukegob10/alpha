@@ -594,11 +594,9 @@ describe("QdrantVectorStore", () => {
 
 	describe("initialize", () => {
 		it("should create a new collection if none exists and return true", async () => {
-			// Mock getCollection to throw a 404-like error
-			mockQdrantClientInstance.getCollection.mockRejectedValue({
-				response: { status: 404 },
-				message: "Not found",
-			})
+			mockQdrantClientInstance.getCollection.mockRejectedValue(
+				Object.assign(new Error("Not found"), { status: 404 }),
+			)
 			mockQdrantClientInstance.createCollection.mockResolvedValue(true as any) // Cast to any to satisfy QdrantClient types if strict
 			mockQdrantClientInstance.createPayloadIndex.mockResolvedValue({} as any) // Mock successful index creation
 
@@ -684,10 +682,7 @@ describe("QdrantVectorStore", () => {
 						},
 					},
 				} as any)
-				.mockRejectedValueOnce({
-					response: { status: 404 },
-					message: "Not found",
-				})
+				.mockRejectedValueOnce(Object.assign(new Error("Not found"), { status: 404 }))
 			mockQdrantClientInstance.deleteCollection.mockResolvedValue(true as any)
 			mockQdrantClientInstance.createCollection.mockResolvedValue(true as any)
 			mockQdrantClientInstance.createPayloadIndex.mockResolvedValue({} as any)
@@ -729,29 +724,49 @@ describe("QdrantVectorStore", () => {
 			expect(mockQdrantClientInstance.createPayloadIndex).toHaveBeenCalledTimes(6)
 			;(console.warn as any).mockRestore() // Restore console.warn
 		})
-		it("should log warning for non-404 errors but still create collection", async () => {
-			const genericError = new Error("Generic Qdrant Error")
-			mockQdrantClientInstance.getCollection.mockRejectedValue(genericError)
-			vitest.spyOn(console, "warn").mockImplementation(() => {}) // Suppress console.warn
+		it.each([new Error("Qdrant unavailable"), Object.assign(new Error("Forbidden"), { status: 403 })])(
+			"preserves a failed initial collection lookup: %s",
+			async (lookupError) => {
+				mockQdrantClientInstance.getCollection.mockRejectedValue(lookupError)
+				const log = vitest.spyOn(console, "error").mockImplementation(() => {})
+				try {
+					await expect(vectorStore.initialize()).rejects.toThrow(lookupError.message)
+				} finally {
+					log.mockRestore()
+				}
+				expect(mockQdrantClientInstance.getCollection).toHaveBeenCalledTimes(1)
+				expect(mockQdrantClientInstance.createCollection).not.toHaveBeenCalled()
+				expect(mockQdrantClientInstance.deleteCollection).not.toHaveBeenCalled()
+				expect(mockQdrantClientInstance.createPayloadIndex).not.toHaveBeenCalled()
+			},
+		)
 
-			const result = await vectorStore.initialize()
-
-			expect(result).toBe(true) // Collection was created
-			expect(mockQdrantClientInstance.getCollection).toHaveBeenCalledTimes(1)
-			expect(mockQdrantClientInstance.createCollection).toHaveBeenCalledTimes(1)
-			expect(mockQdrantClientInstance.deleteCollection).not.toHaveBeenCalled()
-			expect(mockQdrantClientInstance.createPayloadIndex).toHaveBeenCalledTimes(6)
-			expect(console.warn).toHaveBeenCalledWith(
-				expect.stringContaining(`Warning during getCollectionInfo for "${expectedCollectionName}"`),
-				genericError.message,
-			)
-			;(console.warn as any).mockRestore()
+		it("preserves a failed collection lookup after the deletion commits", async () => {
+			const lookupError = Object.assign(new Error("Service unavailable"), { status: 503 })
+			mockQdrantClientInstance.getCollection
+				.mockResolvedValueOnce({ config: { params: { vectors: { size: 768 } } } })
+				.mockRejectedValueOnce(lookupError)
+			mockQdrantClientInstance.deleteCollection.mockResolvedValue(true)
+			const errorLog = vitest.spyOn(console, "error").mockImplementation(() => {})
+			const warningLog = vitest.spyOn(console, "warn").mockImplementation(() => {})
+			try {
+				await expect(vectorStore.initialize()).rejects.toMatchObject({
+					message: expect.stringContaining("failed verification step"),
+					cause: lookupError,
+				})
+			} finally {
+				errorLog.mockRestore()
+				warningLog.mockRestore()
+			}
+			expect(mockQdrantClientInstance.getCollection).toHaveBeenCalledTimes(2)
+			expect(mockQdrantClientInstance.deleteCollection).toHaveBeenCalledTimes(1)
+			expect(mockQdrantClientInstance.createCollection).not.toHaveBeenCalled()
+			expect(mockQdrantClientInstance.createPayloadIndex).not.toHaveBeenCalled()
 		})
 		it("should re-throw error from createCollection when no collection initially exists", async () => {
-			mockQdrantClientInstance.getCollection.mockRejectedValue({
-				response: { status: 404 },
-				message: "Not found",
-			})
+			mockQdrantClientInstance.getCollection.mockRejectedValue(
+				Object.assign(new Error("Not found"), { status: 404 }),
+			)
 			const createError = new Error("Create Collection Failed")
 			mockQdrantClientInstance.createCollection.mockRejectedValue(createError)
 			vitest.spyOn(console, "error").mockImplementation(() => {}) // Suppress console.error
@@ -770,10 +785,9 @@ describe("QdrantVectorStore", () => {
 		})
 		it("should log but not fail if payload index creation errors occur", async () => {
 			// Mock successful collection creation
-			mockQdrantClientInstance.getCollection.mockRejectedValue({
-				response: { status: 404 },
-				message: "Not found",
-			})
+			mockQdrantClientInstance.getCollection.mockRejectedValue(
+				Object.assign(new Error("Not found"), { status: 404 }),
+			)
 			mockQdrantClientInstance.createCollection.mockResolvedValue(true as any)
 
 			// Mock payload index creation to fail
@@ -860,10 +874,7 @@ describe("QdrantVectorStore", () => {
 					},
 				} as any)
 				// Second call should return 404 to confirm deletion
-				.mockRejectedValueOnce({
-					response: { status: 404 },
-					message: "Not found",
-				})
+				.mockRejectedValueOnce(Object.assign(new Error("Not found"), { status: 404 }))
 
 			// Delete succeeds but create fails
 			mockQdrantClientInstance.deleteCollection.mockResolvedValue(true as any)
@@ -895,7 +906,7 @@ describe("QdrantVectorStore", () => {
 			;(console.warn as any).mockRestore()
 		})
 
-		it("should verify collection deletion before proceeding with recreation", async () => {
+		it.each([true, false])("verifies absence after Qdrant returns %s from deletion", async (deleted) => {
 			const differentVectorSize = 768
 			mockQdrantClientInstance.getCollection
 				.mockResolvedValueOnce({
@@ -908,12 +919,9 @@ describe("QdrantVectorStore", () => {
 					},
 				} as any)
 				// Second call should return 404 to confirm deletion
-				.mockRejectedValueOnce({
-					response: { status: 404 },
-					message: "Not found",
-				})
+				.mockRejectedValueOnce(Object.assign(new Error("Not found"), { status: 404 }))
 
-			mockQdrantClientInstance.deleteCollection.mockResolvedValue(true as any)
+			mockQdrantClientInstance.deleteCollection.mockResolvedValue(deleted)
 			mockQdrantClientInstance.createCollection.mockResolvedValue(true as any)
 			mockQdrantClientInstance.createPayloadIndex.mockResolvedValue({} as any)
 			vitest.spyOn(console, "warn").mockImplementation(() => {})
@@ -966,7 +974,7 @@ describe("QdrantVectorStore", () => {
 			expect(caughtError).toBeDefined()
 			expect(caughtError.message).toContain("Failed to update vector index for new model")
 			// The error message should contain the contextual error details
-			expect(caughtError.message).toContain("Deleted existing collection but failed verification step")
+			expect(caughtError.message).toContain("Collection deletion completed but failed verification step")
 
 			expect(mockQdrantClientInstance.getCollection).toHaveBeenCalledTimes(2)
 			expect(mockQdrantClientInstance.deleteCollection).toHaveBeenCalledTimes(1)
@@ -995,10 +1003,7 @@ describe("QdrantVectorStore", () => {
 					},
 				} as any)
 				// Second call should return 404 to confirm deletion
-				.mockRejectedValueOnce({
-					response: { status: 404 },
-					message: "Not found",
-				})
+				.mockRejectedValueOnce(Object.assign(new Error("Not found"), { status: 404 }))
 
 			mockQdrantClientInstance.deleteCollection.mockResolvedValue(true as any)
 			mockQdrantClientInstance.createCollection.mockResolvedValue(true as any)
@@ -1078,10 +1083,7 @@ describe("QdrantVectorStore", () => {
 	})
 
 	it("should return false when collection does not exist (404 error)", async () => {
-		mockQdrantClientInstance.getCollection.mockRejectedValue({
-			response: { status: 404 },
-			message: "Not found",
-		})
+		mockQdrantClientInstance.getCollection.mockRejectedValue(Object.assign(new Error("Not found"), { status: 404 }))
 
 		const result = await vectorStore.collectionExists()
 
@@ -1137,37 +1139,23 @@ describe("QdrantVectorStore", () => {
 		})
 	})
 	describe("deleteCollection", () => {
-		it("should delete collection when it exists", async () => {
-			// Mock collectionExists to return true
-			vitest.spyOn(vectorStore, "collectionExists").mockResolvedValue(true)
-			mockQdrantClientInstance.deleteCollection.mockResolvedValue(true as any)
+		it.each([true, false])("uses the deletion result for existing and absent collections (%s)", async (deleted) => {
+			mockQdrantClientInstance.deleteCollection.mockResolvedValue(deleted)
 
 			await vectorStore.deleteCollection()
 
-			expect(vectorStore.collectionExists).toHaveBeenCalledTimes(1)
-			expect(mockQdrantClientInstance.deleteCollection).toHaveBeenCalledTimes(1)
-			expect(mockQdrantClientInstance.deleteCollection).toHaveBeenCalledWith(expectedCollectionName)
-		})
-
-		it("should not attempt to delete collection when it does not exist", async () => {
-			// Mock collectionExists to return false
-			vitest.spyOn(vectorStore, "collectionExists").mockResolvedValue(false)
-
-			await vectorStore.deleteCollection()
-
-			expect(vectorStore.collectionExists).toHaveBeenCalledTimes(1)
-			expect(mockQdrantClientInstance.deleteCollection).not.toHaveBeenCalled()
+			expect(mockQdrantClientInstance.getCollection).not.toHaveBeenCalled()
+			expect(mockQdrantClientInstance.deleteCollection).toHaveBeenCalledExactlyOnceWith(expectedCollectionName)
 		})
 
 		it("should log and re-throw error when deletion fails", async () => {
-			vitest.spyOn(vectorStore, "collectionExists").mockResolvedValue(true)
 			const deleteError = new Error("Deletion failed")
 			mockQdrantClientInstance.deleteCollection.mockRejectedValue(deleteError)
 			vitest.spyOn(console, "error").mockImplementation(() => {})
 
 			await expect(vectorStore.deleteCollection()).rejects.toThrow(deleteError)
 
-			expect(vectorStore.collectionExists).toHaveBeenCalledTimes(1)
+			expect(mockQdrantClientInstance.getCollection).not.toHaveBeenCalled()
 			expect(mockQdrantClientInstance.deleteCollection).toHaveBeenCalledTimes(1)
 			expect(console.error).toHaveBeenCalledWith(
 				`[QdrantVectorStore] Failed to delete collection ${expectedCollectionName}:`,
@@ -1366,6 +1354,41 @@ describe("QdrantVectorStore", () => {
 	})
 
 	describe("search", () => {
+		it.each(["semantic", "lexical"])(
+			"preserves matches when %s results have malformed optional context",
+			async (channel) => {
+				const first = {
+					id: "first",
+					score: 0.85,
+					payload: {
+						filePath: "src/first.ts",
+						codeChunk: "first match",
+						startLine: 1,
+						endLine: 2,
+						fileHash: "current-file-hash",
+						context: "Valid context",
+					},
+				}
+				const { context: _context, ...rawPayload } = first.payload
+				const second = { id: "second", score: 0.75, payload: { ...rawPayload, filePath: "src/second.ts" } }
+				const third = { id: "third", score: 0.7, payload: { ...rawPayload, filePath: "src/third.ts" } }
+				mockQdrantClientInstance.query.mockResolvedValueOnce({
+					points: [
+						first,
+						{ ...second, payload: { ...second.payload, context: { label: "section" } } },
+						{ ...third, payload: { ...third.payload, context: null } },
+					],
+				})
+
+				const results =
+					channel === "semantic"
+						? await vectorStore.search([0.1, 0.2, 0.3])
+						: await vectorStore.searchLexical("match")
+
+				expect(results).toStrictEqual([first, second, third])
+			},
+		)
+
 		it("should correctly call qdrantClient.query and transform results", async () => {
 			const queryVector = [0.1, 0.2, 0.3]
 			const mockQdrantResults = {

@@ -98,8 +98,10 @@ export class OutputInterceptor {
 	private readonly previewBytes: number
 	/** Budget for the head buffer (50% of total preview) */
 	private readonly headBudget: number
-	/** Budget for the tail buffer (50% of total preview) */
-	private readonly tailBudget: number
+
+	private get tailBudget(): number {
+		return this.previewBytes - this.headBytes
+	}
 
 	/**
 	 * Creates a new OutputInterceptor instance.
@@ -109,7 +111,6 @@ export class OutputInterceptor {
 	constructor(private readonly options: OutputInterceptorOptions) {
 		this.previewBytes = TERMINAL_PREVIEW_BYTES[options.previewSize]
 		this.headBudget = Math.floor(this.previewBytes / 2)
-		this.tailBudget = this.previewBytes - this.headBudget
 		this.artifactPath = path.join(options.storageDir, `cmd-${options.executionId}.txt`)
 	}
 

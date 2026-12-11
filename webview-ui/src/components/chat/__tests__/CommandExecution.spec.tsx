@@ -81,10 +81,13 @@ describe("CommandExecution", () => {
 		const card = (
 			<ExtensionStateWrapper>
 				<CommandExecution
+					taskId="retained-task"
 					executionId="retained-status"
 					text="pnpm test"
 					executionStatus={{
 						executionId: "retained-status",
+						processExecutionId: "retained-status:physical-attempt",
+						taskId: "retained-task",
 						status: "started",
 						command: "pnpm test",
 						pid: 42,
@@ -97,7 +100,13 @@ describe("CommandExecution", () => {
 		const first = render(card)
 		first.unmount()
 		render(card)
-		expect(screen.getByRole("button", { name: "chat:commandExecution.abortCommand" })).toBeVisible()
+		fireEvent.click(screen.getByRole("button", { name: "chat:commandExecution.abortCommand" }))
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "terminalOperation",
+			terminalOperation: "abort",
+			taskId: "retained-task",
+			terminalOperationExecutionId: "retained-status:physical-attempt",
+		})
 		expect(screen.getByTestId("terminal-output")).toHaveTextContent("Still running")
 	})
 

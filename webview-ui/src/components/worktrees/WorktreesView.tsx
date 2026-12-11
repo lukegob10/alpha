@@ -93,7 +93,7 @@ export const WorktreesView = ({
 
 	// Handle create worktree include file
 	const handleCreateWorktreeInclude = useCallback(() => {
-		if (!includeStatus?.gitignoreContent) {
+		if (includeStatus?.gitignoreContent === undefined) {
 			return
 		}
 		setIsCreatingInclude(true)

@@ -429,7 +429,7 @@ describe("ticket editor", () => {
 		const oldList = requests("list")[0]
 		fireEvent.click(screen.getByRole("button", { name: "delete" }))
 		fireEvent.click(screen.getByRole("button", { name: "deleteAction" }))
-		reply({ type: "ticketOpen", target: { project: "project", id: ticket.id } })
+		reply({ type: "ticketOpen", requestId: "request", target: { project: "project", id: ticket.id } })
 		reply({ type: "ticketResponse", requestId: requests("delete")[0].requestId, result: ticket })
 		await act(async () => {})
 		reply({
@@ -536,6 +536,21 @@ describe("ticket editor", () => {
 		expect(screen.getByRole("button", { name: /Original/ })).toBeVisible()
 		expect(screen.queryByRole("alert")).not.toBeInTheDocument()
 	})
+	it("lets a restored unavailable project switch to a healthy sibling and keeps the notice visible", async () => {
+		vi.mocked(vscode.getState).mockReturnValue({ project: "damaged" })
+		render(<TicketsView />)
+		reply({ ...projectsMessage, error: "Alpha Tickets could not load Damaged." })
+		const projects = screen.getByRole("combobox", { name: "project" })
+		expect(projects).toHaveValue("damaged")
+		expect(screen.getByRole("option", { name: "projectUnavailable" })).toBeDisabled()
+		fireEvent.change(projects, { target: { value: "project" } })
+		expect(await screen.findByRole("button", { name: /Original/ })).toBeVisible()
+		expect(screen.getByRole("alert")).toHaveTextContent("Alpha Tickets could not load Damaged.")
+
+		reply(projectsMessage)
+		expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+	})
+
 	it("preserves visible tickets through a failed refresh and recovers when the same project is reloaded", async () => {
 		vi.mocked(vscode.getState).mockReturnValue({ project: "project" })
 		render(<TicketsView />)
@@ -569,10 +584,13 @@ describe("ticket editor", () => {
 		render(<TicketsView />)
 		fireEvent.click(screen.getByRole("button", { name: "edit" }))
 		fireEvent.change(screen.getByLabelText("name"), { target: { value: "Unsaved" } })
-		reply({ type: "ticketOpen", target: { project: "other-project", id: ticket.id } })
+		reply({ type: "ticketOpen", requestId: "first-open", target: { project: "other-project", id: ticket.id } })
+		expect(vscode.postTicketMessage).toHaveBeenCalledWith({ type: "ticketOpenAccepted", requestId: "first-open" })
+		expect(requests("read")).toHaveLength(0)
 		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "cancel" }))
 		expect(screen.getByLabelText("name")).toHaveValue("Unsaved")
-		reply({ type: "ticketOpen", target: { project: "other-project", id: ticket.id } })
+		reply({ type: "ticketOpen", requestId: "second-open", target: { project: "other-project", id: ticket.id } })
+		expect(vscode.postTicketMessage).toHaveBeenCalledWith({ type: "ticketOpenAccepted", requestId: "second-open" })
 		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "discardAction" }))
 		await screen.findByRole("article", { name: "Original" })
 		expect(vscode.postTicketMessage).toHaveBeenCalledWith(
@@ -805,6 +823,51 @@ describe("ticket editor", () => {
 		expect(screen.getByRole("textbox", { name: "name" })).toHaveValue("New ticket")
 		expect(screen.getByRole("combobox", { name: "status" })).toHaveValue("in-progress")
 		expect(requests("update")).toHaveLength(0)
+	})
+
+	it("reuses a creation ID after the save response is lost and the draft is restored", async () => {
+		vi.useFakeTimers()
+		vi.mocked(vscode.getState).mockReturnValue({ project: "project" })
+		const view = render(<TicketsView />)
+		fireEvent.click(screen.getByRole("button", { name: "new" }))
+		fireEvent.change(screen.getByLabelText("name"), { target: { value: "New ticket" } })
+		fireEvent.click(screen.getByRole("button", { name: "save" }))
+		const [first] = requests("create")
+		if (first.operation.action !== "create") throw new Error("Expected a create request")
+		const creationId = first.operation.creationId
+		expect(creationId).toEqual(expect.any(String))
+
+		await act(() => vi.advanceTimersByTimeAsync(60_000))
+		expect(screen.getByRole("alert")).toHaveTextContent("tickets:timeout")
+		fireEvent.click(screen.getByRole("button", { name: "save" }))
+		expect(requests("create")[1].operation).toEqual(first.operation)
+
+		const savedState = vi.mocked(vscode.setState).mock.lastCall?.[0]
+		view.unmount()
+		vi.mocked(vscode.getState).mockReturnValue(savedState)
+		render(<TicketsView />)
+		fireEvent.click(screen.getByRole("button", { name: "save" }))
+		const [, , retry] = requests("create")
+		expect(retry.operation).toEqual(first.operation)
+		expect(new Set(requests("create").map(({ requestId }) => requestId)).size).toBe(3)
+		await act(async () => {
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: {
+						type: "ticketResponse",
+						requestId: retry.requestId,
+						result: { ...ticket, id: creationId, name: "New ticket" },
+					},
+				}),
+			)
+		})
+		expect(screen.getByRole("article", { name: "New ticket" })).toBeInTheDocument()
+
+		fireEvent.click(screen.getByRole("button", { name: "new" }))
+		fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "New ticket" } })
+		fireEvent.click(screen.getByRole("button", { name: "save" }))
+		expect(requests("create")[3].operation).toMatchObject({ creationId: expect.any(String) })
+		expect(requests("create")[3].operation).not.toEqual(first.operation)
 	})
 
 	it.each(["feature", "decision", "review"] as const)("preserves %s filtering through navigation", async (type) => {

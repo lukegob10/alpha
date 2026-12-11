@@ -9,6 +9,7 @@ import { promisify } from "util"
 import {
 	managedAgentTreeProjectionSchema,
 	AlphaCodeEventName,
+	type AgentMailboxEntry,
 	type AlphaMessage,
 	type LiveTaskMetadata,
 	type ManagedAgentTreeProjection,
@@ -77,6 +78,7 @@ type ManagedNotification = {
 	eventId?: string
 	sequence?: number
 	senderPath?: string
+	recipientTaskId?: string
 	kind?: string
 	payload?: { taskId?: string }
 }
@@ -144,6 +146,7 @@ class ManagedAgentScriptedAI {
 
 	constructor(
 		private readonly getTaskHistory: (taskId: string) => Promise<ManagedAgentHistory>,
+		private readonly getMailbox: (taskId: string) => AgentMailboxEntry[],
 		private readonly beforeWorkerCompletion: (taskId: string, role: ScriptRole) => Promise<void>,
 		private readonly waitForReviewBoundary: (taskId: string) => Promise<void>,
 	) {}
@@ -242,6 +245,7 @@ class ManagedAgentScriptedAI {
 		// Provider request shaping merges adjacent user messages and omits host receipt metadata.
 		// Ownership and provenance belong to the canonical persisted messages; bodies must also reach the model.
 		const history = await this.getTaskHistory(taskId)
+		const mailbox = this.getMailbox(taskId)
 		const modelNotificationsById = new Map(notifications.map((entry) => [entry.eventId, entry]))
 		for (const message of history) {
 			for (const entry of managedNotifications(message.content)) {
@@ -253,13 +257,22 @@ class ManagedAgentScriptedAI {
 				)
 					continue
 				assert.equal(message.role, "user")
-				assert.equal(message.input_origin, "agent", "Automatic child reports must retain agent provenance")
+				assert.equal(message.input_origin, "agent", "Child reports must retain agent provenance")
+				assert.equal(entry.recipientTaskId, taskId)
 				assert.deepStrictEqual(
 					modelNotificationsById.get(entry.eventId),
 					entry,
-					"The persisted automatic child report must reach the model unchanged",
+					"The persisted child report must reach the model unchanged",
 				)
-				this.observedAutomaticResultDelivery = true
+				if (
+					mailbox.some(
+						(mail) =>
+							mail.eventId === entry.eventId &&
+							mail.claimChannel === "automatic" &&
+							mail.acknowledgedAt !== undefined,
+					)
+				)
+					this.observedAutomaticResultDelivery = true
 			}
 		}
 		const waitResult: unknown = previousCall?.name === "wait_agent" ? JSON.parse(priorResult ?? "null") : undefined
@@ -269,10 +282,11 @@ class ManagedAgentScriptedAI {
 			assert.equal("events" in summary, false, "wait_agent must not return raw mailbox entries")
 			assert.ok(typeof summary.eventCount === "number" && summary.eventCount > 0 && summary.eventCount <= 16)
 			assert.ok(Array.isArray(summary.updatedAgents) && summary.updatedAgents.length <= 16)
-			const receiptMessage = history.find(
+			const receiptIndex = history.findIndex(
 				(message) => managedWaitReceipt(message.content, waitResult.claimId) !== undefined,
 			)
-			assert.ok(receiptMessage, "The wait receipt and its notifications must be persisted together")
+			assert.ok(receiptIndex >= 0, "The wait receipt must be persisted")
+			const receiptMessage = history[receiptIndex]!
 			assert.equal(receiptMessage.role, "user")
 			assert.equal(receiptMessage.input_origin, "agent", "Wait notifications must retain agent provenance")
 			const modelReceipt = messages
@@ -283,8 +297,36 @@ class ManagedAgentScriptedAI {
 				managedWaitReceipt(receiptMessage.content, waitResult.claimId),
 				"The persisted wait receipt must reach the model unchanged",
 			)
-			const waitNotifications = managedNotifications(receiptMessage.content)
-			assert.equal(waitNotifications.length, summary.eventCount)
+			const claimed = mailbox.filter(
+				(mail) => mail.claimId === waitResult.claimId && mail.claimChannel === "wait",
+			)
+			assert.equal(
+				claimed.length,
+				summary.eventCount,
+				"The native wait must account for its entire mailbox claim",
+			)
+			assert.ok(
+				claimed.every((mail) => mail.acknowledgedAt !== undefined),
+				"The wait claim must be acknowledged after persistence",
+			)
+			const claimedEventIds = new Set(claimed.map(({ eventId }) => eventId))
+			const waitNotifications: ManagedNotification[] = []
+			for (const message of history.slice(receiptIndex + 1)) {
+				if (message.role === "assistant") break
+				if (!message.agent_message_id || !claimedEventIds.has(message.agent_message_id)) continue
+				assert.equal(message.role, "user")
+				assert.equal(message.input_origin, "agent")
+				const entries = managedNotifications(message.content)
+				assert.equal(entries.length, 1, "Each waited event must have one durable input envelope")
+				assert.equal(entries[0]!.eventId, message.agent_message_id)
+				assert.equal(entries[0]!.recipientTaskId, taskId)
+				waitNotifications.push(entries[0]!)
+			}
+			assert.deepStrictEqual(
+				waitNotifications.map(({ eventId }) => eventId),
+				claimed.map(({ eventId }) => eventId),
+				"The receipt must be followed by every claimed report exactly once in mailbox order",
+			)
 			assert.ok(
 				waitNotifications.every(
 					(entry: { eventId?: string; senderPath?: string }) => entry.eventId && entry.senderPath,
@@ -303,9 +345,10 @@ class ManagedAgentScriptedAI {
 					"Every claimed notification must reach the model unchanged",
 				)
 			}
-			const claimedEventIds = new Set(waitNotifications.map(({ eventId }) => eventId))
 			assert.deepEqual(
-				notifications.filter(({ eventId }) => claimedEventIds.has(eventId)).map(({ eventId }) => eventId),
+				notifications
+					.filter(({ eventId }) => eventId !== undefined && claimedEventIds.has(eventId))
+					.map(({ eventId }) => eventId),
 				waitNotifications.map(({ eventId }) => eventId),
 				"Claimed notifications must preserve their order in the model input",
 			)
@@ -611,6 +654,7 @@ class ManagedAgentScriptedAI {
 }
 
 interface ManagedAgentHostProvider {
+	agentControlStore: { getSnapshot(): { mailbox: AgentMailboxEntry[] } }
 	postStateToWebview(): Promise<void>
 	getTaskWithId(taskId: string): Promise<{
 		apiConversationHistory: Array<{
@@ -883,6 +927,8 @@ suite("Managed-agent deterministic Extension Host acceptance", function () {
 				const { apiConversationHistory } = await provider.getTaskWithId(taskId)
 				return apiConversationHistory
 			},
+			(taskId) =>
+				provider.agentControlStore.getSnapshot().mailbox.filter((entry) => entry.recipientTaskId === taskId),
 			async (taskId, role) => {
 				const relativePath =
 					role === "nested"

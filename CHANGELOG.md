@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.2.52
+
+### Patch Changes
+
+- Preserve chat reading positions and focus while saved history loads and background sessions update.
+- Keep settings drafts, approvals, and task controls aligned with the selected chat.
+- Trim unused space around Mermaid diagrams in chat, editor previews, and PNG exports. Add the built-in
+  `mermaid-design` skill for readable layouts in the sidebar.
+- Harden cancellation, error reporting, saved state, and provider input handling, with TypeScript cleanup and
+  regression coverage across the extension and webview.
+
 ## 3.2.51
 
 ### Patch Changes

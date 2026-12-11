@@ -189,7 +189,10 @@ export function settingsForApprovalMode(
 } {
 	return {
 		approvalMode: mode,
-		...deriveAutoApprovalFlags(mode, options),
+		...deriveAutoApprovalFlags(mode),
+		// Keep user-selected grants across mode changes. Full Access supplies its override at execution.
+		alwaysAllowWriteProtected: options.alwaysAllowWriteProtected === true,
+		alwaysAllowMcp: options.alwaysAllowMcp === true,
 		...(mode === "bypass" || options.approvalModeBypassAcknowledged
 			? { approvalModeBypassAcknowledged: options.approvalModeBypassAcknowledged !== false }
 			: {}),

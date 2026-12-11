@@ -201,45 +201,6 @@ function serializeUpdatePlan(value: unknown): { markdown?: string; error?: strin
 	return { markdown: lines.join("\n") }
 }
 
-export function addTodoToTask(alphaTask: Task, content: string, status: TodoStatus = "pending", id?: string): TodoItem {
-	const todo: TodoItem = {
-		id: id ?? crypto.randomUUID(),
-		content,
-		status,
-	}
-	if (!alphaTask.todoList) alphaTask.todoList = []
-	alphaTask.todoList.push(todo)
-	return todo
-}
-
-export function updateTodoStatusForTask(alphaTask: Task, id: string, nextStatus: TodoStatus): boolean {
-	if (!alphaTask.todoList) return false
-	const idx = alphaTask.todoList.findIndex((t) => t.id === id)
-	if (idx === -1) return false
-	const current = alphaTask.todoList[idx]
-	if (
-		(current.status === "pending" && nextStatus === "in_progress") ||
-		(current.status === "in_progress" && nextStatus === "completed") ||
-		current.status === nextStatus
-	) {
-		alphaTask.todoList[idx] = { ...current, status: nextStatus }
-		return true
-	}
-	return false
-}
-
-export function removeTodoFromTask(alphaTask: Task, id: string): boolean {
-	if (!alphaTask.todoList) return false
-	const idx = alphaTask.todoList.findIndex((t) => t.id === id)
-	if (idx === -1) return false
-	alphaTask.todoList.splice(idx, 1)
-	return true
-}
-
-export function getTodoListForTask(alphaTask: Task): TodoItem[] | undefined {
-	return alphaTask.todoList?.slice()
-}
-
 export async function setTodoListForTask(alphaTask?: Task, todos?: TodoItem[]) {
 	if (alphaTask === undefined) return
 	alphaTask.todoList = Array.isArray(todos) ? todos : []
@@ -278,18 +239,22 @@ export function parseMarkdownChecklist(md: string): TodoItem[] {
 		.map((l) => l.trim())
 		.filter(Boolean)
 	const todos: TodoItem[] = []
+	const occurrences = new Map<string, number>()
 	for (const line of lines) {
 		const match = line.match(/^(?:-\s*)?\[\s*([ xX\-~])\s*\]\s+(.+)$/)
 		if (!match) continue
 		let status: TodoStatus = "pending"
 		if (match[1] === "x" || match[1] === "X") status = "completed"
 		else if (match[1] === "-" || match[1] === "~") status = "in_progress"
-		const id = crypto
+		const baseId = crypto
 			.createHash("md5")
 			.update(match[2] + status)
 			.digest("hex")
+		const occurrence = (occurrences.get(baseId) ?? 0) + 1
+		occurrences.set(baseId, occurrence)
 		todos.push({
-			id,
+			// Keep existing IDs for first occurrences while giving repeated steps independent approval identities.
+			id: occurrence === 1 ? baseId : `${baseId}-${occurrence}`,
 			content: match[2],
 			status,
 		})

@@ -6,7 +6,7 @@ import * as vscode from "vscode"
 // Extended content block types to support new Anthropic API features
 interface ReasoningBlock {
 	type: "reasoning"
-	text: string
+	text?: string
 }
 
 interface ThoughtSignatureBlock {
@@ -39,6 +39,8 @@ export async function downloadTask(
 
 	// Generate markdown
 	const markdownContent = conversationHistory
+		// Legacy provider replay can contain standalone reasoning records without a role.
+		.filter((message) => message.role === "user" || message.role === "assistant")
 		.map((message) => {
 			const role = message.role === "user" ? "**User:**" : "**Assistant:**"
 			const content = Array.isArray(message.content)
@@ -101,7 +103,7 @@ export function formatContentBlockToMarkdown(block: ExtendedContentBlock): strin
 			}
 		}
 		case "reasoning":
-			return `[Reasoning]\n${block.text}`
+			return block.text === undefined ? "" : `[Reasoning]\n${block.text}`
 		case "thoughtSignature":
 			// Not relevant for human-readable exports
 			return ""

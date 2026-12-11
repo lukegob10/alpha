@@ -9,61 +9,88 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
 	JSDOM: new (html: string, options: { runScripts: string }) => { window: Window & typeof globalThis }
 }
 
-describe("packaged HTML viewer runtime", () => {
-	it("preserves matching disclosures/filter state and scroll, rejects stale messages and disposes widgets", () => {
-		const dom = new JSDOM(
-			'<body><header><span id="viewer-title"></span><button id="viewer-source">Source</button></header><p id="viewer-status"></p><div id="viewer-content"></div></body>',
-			{ runScripts: "outside-only" },
+const target = { uri: "file:///work/review.html", taskId: "task-1" }
+const token = "a".repeat(48)
+
+function mountViewer(stored: unknown) {
+	const dom = new JSDOM(
+		'<body><header><span id="viewer-title"></span><button id="viewer-source">Source</button></header><p id="viewer-status"></p><div id="viewer-content"></div></body>',
+		{ runScripts: "outside-only" },
+	)
+	const { window } = dom
+	const api = {
+		getState: vi.fn(() => stored),
+		setState: vi.fn<(state: unknown) => void>(),
+		postMessage: vi.fn(),
+	}
+	const dispose = vi.fn()
+	const frames = new Map<number, FrameRequestCallback>()
+	let nextFrameId = 0
+	const scrollTo = vi.fn((_x: number, y: number) => Object.assign(window, { scrollY: y }))
+	Object.assign(window, {
+		DOMPurify: createDOMPurify(window),
+		acquireVsCodeApi: () => api,
+		AlphaDocumentKit: { mount: vi.fn(() => dispose) },
+		requestAnimationFrame: (callback: FrameRequestCallback) => {
+			const id = ++nextFrameId
+			frames.set(id, callback)
+			return id
+		},
+		cancelAnimationFrame: (id: number) => frames.delete(id),
+		scrollTo,
+	})
+	window.document.body.dataset.viewerConfig = JSON.stringify({
+		target,
+		documentId: target.uri,
+		token,
+		sanitizer: {
+			tags: HTML_DOCUMENT_TAGS,
+			attributes: HTML_DOCUMENT_RENDER_ATTRIBUTES,
+			maxHtmlLength: HTML_DOCUMENT_LIMITS.renderBytes,
+		},
+	})
+	window.eval(script)
+	const send = (revision: number, html: string, overrides = {}) =>
+		window.dispatchEvent(
+			new window.MessageEvent("message", {
+				data: {
+					type: "document",
+					documentId: target.uri,
+					token,
+					revision,
+					html,
+					title: "Review",
+					...overrides,
+				},
+			}),
 		)
-		const { window } = dom
-		const target = { uri: "file:///work/review.html", taskId: "task-1" }
-		const token = "a".repeat(48)
-		const api = {
-			getState: vi.fn(() => ({ target, view: { scroll: 240 } })),
-			setState: vi.fn(),
-			postMessage: vi.fn(),
-		}
-		const dispose = vi.fn()
-		const frames = new Map<number, FrameRequestCallback>()
-		let nextFrameId = 0
-		const scrollTo = vi.fn((_x: number, y: number) => Object.assign(window, { scrollY: y }))
-		Object.assign(window, {
-			DOMPurify: createDOMPurify(window),
-			acquireVsCodeApi: () => api,
-			AlphaDocumentKit: { mount: vi.fn(() => dispose) },
-			requestAnimationFrame: (callback: FrameRequestCallback) => {
-				const id = ++nextFrameId
-				frames.set(id, callback)
-				return id
-			},
-			cancelAnimationFrame: (id: number) => frames.delete(id),
-			scrollTo,
-		})
-		window.document.body.dataset.viewerConfig = JSON.stringify({
-			target,
-			documentId: target.uri,
-			token,
-			sanitizer: {
-				tags: HTML_DOCUMENT_TAGS,
-				attributes: HTML_DOCUMENT_RENDER_ATTRIBUTES,
-				maxHtmlLength: HTML_DOCUMENT_LIMITS.renderBytes,
-			},
-		})
-		window.eval(script)
-		const send = (revision: number, html: string, overrides = {}) =>
-			window.dispatchEvent(
-				new window.MessageEvent("message", {
-					data: {
-						type: "document",
-						documentId: target.uri,
-						token,
-						revision,
-						html,
-						title: "Review",
-						...overrides,
-					},
-				}),
-			)
+	return { window, api, dispose, frames, scrollTo, send }
+}
+
+describe("packaged HTML viewer runtime", () => {
+	it("restores the saved view after hiding before the first document arrives", () => {
+		const view = { scroll: 240, details: { evidence: true }, filters: { filter: "stable" } }
+		const first = mountViewer({ target, view })
+		first.window.dispatchEvent(new first.window.Event("pagehide"))
+		const saved = first.api.setState.mock.lastCall?.[0]
+		first.window.close()
+
+		const restored = mountViewer(saved)
+		restored.send(
+			1,
+			'<main class="alpha-doc"><details id="evidence"><summary>Evidence</summary></details><input data-alpha-filter id="filter"></main>',
+		)
+		for (const callback of restored.frames.values()) callback(0)
+		const evidence = restored.window.document.querySelector("details")
+		const filter = restored.window.document.querySelector("input")
+		expect(evidence?.open).toBe(true)
+		expect(filter?.value).toBe("stable")
+		expect(restored.scrollTo).toHaveBeenCalledWith(0, 240)
+		restored.window.close()
+	})
+
+	it("preserves matching disclosures/filter state and scroll, rejects stale messages and disposes widgets", () => {
+		const { window, api, dispose, frames, scrollTo, send } = mountViewer({ target, view: { scroll: 240 } })
 		const html =
 			'<main class="alpha-doc"><details id="evidence"><summary>Evidence</summary>Text</details><input data-alpha-filter id="filter"><a href="#" data-alpha-reference="ref-0">Source</a></main>'
 		send(1, html)

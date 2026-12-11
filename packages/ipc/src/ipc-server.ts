@@ -217,7 +217,8 @@ export class IpcServer extends EventEmitter<IpcServerEvents> implements AlphaCod
 	}
 
 	public broadcast(message: IpcMessage) {
-		if (!this._isListening || this._isDisposed) return
+		// node-ipc serializes before iterating sockets, even when there are none.
+		if (!this._isListening || this._isDisposed || this._clients.size === 0) return
 		this._server?.broadcast("message", message)
 	}
 

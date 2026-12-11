@@ -57,6 +57,20 @@ function correlatedFixture(save: () => Promise<void>) {
 describe("published ask response admission", () => {
 	afterEach(() => vi.useRealTimers())
 
+	it.each([undefined, "unknownResponse"])("rejects %s without consuming the active follow-up", async (response) => {
+		const { task, provider, message } = correlatedFixture(async () => {})
+		const reply = { type: message.type, taskId: message.taskId, askMessageTs: 10, requestId: message.requestId }
+		if (response !== undefined) Reflect.set(reply, "askResponse", response)
+		await webviewMessageHandler(provider, reply)
+		expect(provider.postMessageToWebview).toHaveBeenCalledWith(
+			expect.objectContaining({
+				chatCommandResult: expect.objectContaining({ requestId: reply.requestId, status: "rejected" }),
+			}),
+		)
+		expect(task.cancelAutoApprovalTimeout).not.toHaveBeenCalled()
+		expect(task["askResponse"]).toBeUndefined()
+	})
+
 	it.each<AlphaAsk>(["followup", "completion_result", "resume_task", "resume_completed_task"])(
 		"accepts a reply to %s before attention status is populated",
 		async (askType) => {

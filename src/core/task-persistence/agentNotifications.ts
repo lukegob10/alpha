@@ -1,8 +1,10 @@
 import type { AgentLifecycleStatus, AgentMailboxEntry } from "@alpha-code/types"
+import type Anthropic from "@anthropic-ai/sdk"
 import { isDeepStrictEqual } from "util"
 
 import { getToolCallId, getToolResultId, sanitizeToolUseId } from "../../utils/tool-id"
 import type { ApiMessage } from "./apiMessages"
+import { hasAgentMailSamplingEvidence } from "./agentMailSampling"
 
 /** Completed and errored turns report to the parent; resumable interruption and cancellation do not. */
 export const AGENT_RESULT_NOTIFICATION_STATUSES: readonly AgentLifecycleStatus[] = [
@@ -33,6 +35,134 @@ export function serializeAgentNotification(entry: AgentMailboxEntry): string {
 		name: entry.name,
 		payload: entry.payload,
 	})
+}
+
+function waitClaimIds(block: Anthropic.ToolResultBlockParam): string[] {
+	if (block.is_error) return []
+	const texts =
+		typeof block.content === "string"
+			? [block.content]
+			: (block.content ?? []).flatMap((part) => (part.type === "text" ? [part.text] : []))
+	return texts.flatMap((text) => {
+		try {
+			const receipt = JSON.parse(text) as { source?: unknown; claimId?: unknown } | null
+			return receipt?.source === "managed_agent_mailbox" && typeof receipt.claimId === "string" && receipt.claimId
+				? [receipt.claimId]
+				: []
+		} catch {
+			return []
+		}
+	})
+}
+
+/** Give verified wait deliveries the same durable sampling identity as automatic mail. */
+export function separateWaitAgentNotifications(
+	message: ApiMessage,
+	entriesForReceipt: (toolCallId: string, claimId: string) => readonly AgentMailboxEntry[] | undefined,
+	present: (text: string) => string,
+): ApiMessage[] {
+	if (message.role !== "user" || !Array.isArray(message.content)) return [message]
+	const expected = new Map<string, string>()
+	for (const block of message.content) {
+		if (block.type !== "tool_result") continue
+		const callId = getToolResultId(block)
+		if (!callId) continue
+		for (const claimId of waitClaimIds(block)) {
+			for (const entry of entriesForReceipt(sanitizeToolUseId(callId), claimId) ?? []) {
+				expected.set(present(serializeAgentNotification(entry)), entry.eventId)
+			}
+		}
+	}
+	if (!expected.size) return [message]
+	const content = message.content
+	const receiptContent: typeof content = []
+	const records: ApiMessage[] = [{ ...message, content: receiptContent }]
+	let ordinary = receiptContent
+	for (const block of content) {
+		const eventId = block.type === "text" ? expected.get(block.text) : undefined
+		if (eventId && block.type === "text") {
+			expected.delete(block.text)
+			records.push({
+				role: "user",
+				input_origin: "agent",
+				agent_message_id: eventId,
+				content: [block],
+				ts: message.ts,
+			})
+			ordinary = []
+		} else if (block.type === "tool_result") {
+			receiptContent.push(block)
+		} else {
+			if (!ordinary.length && ordinary !== receiptContent) {
+				records.push({ role: "user", input_origin: message.input_origin, content: ordinary, ts: message.ts })
+			}
+			ordinary.push(block)
+		}
+	}
+	return records.length > 1 ? records : [message]
+}
+
+function hasSuccessfulInference(message: ApiMessage): boolean {
+	if (message.agentResponseOutcome && message.agentResponseOutcome.status !== "completed") return false
+	const items = message.agentResponseItems
+	if (items) return !items.some((item) => item.type === "error") && hasAgentMailSamplingEvidence(items)
+	if (typeof message.content === "string") return !!message.content.trim()
+	return message.content.some((block) => {
+		if (block.type === "text") return !!block.text.trim()
+		if (block.type === "thinking") return !!(block.thinking.trim() || block.signature?.trim())
+		return !!getToolCallId(block)
+	})
+}
+
+/** Cold migration only revisits wait output that could still be awaiting its first inference. */
+export async function recoverLegacyWaitAgentNotifications(
+	history: ApiMessage[],
+	lookup: () => Promise<(claimId: string) => readonly AgentMailboxEntry[]>,
+	present: (text: string) => string,
+): Promise<ApiMessage[]> {
+	let end = history.length
+	let getClaim: Awaited<ReturnType<typeof lookup>> | undefined
+	let recovered = history
+	for (let index = end - 1; index >= 0; index--) {
+		const message = history[index]!
+		if (message.isSummary || message.isTruncationMarker) break
+		if (message.role !== "assistant") continue
+		const waitCalls = new Set(
+			Array.isArray(message.content)
+				? message.content.flatMap((block) => {
+						const id = getToolCallId(block)
+						return id && "name" in block && block.name === "wait_agent" ? [sanitizeToolUseId(id)] : []
+					})
+				: [],
+		)
+		if (waitCalls.size) {
+			for (let resultIndex = end - 1; resultIndex > index; resultIndex--) {
+				const result = history[resultIndex]!
+				if (
+					!Array.isArray(result.content) ||
+					!result.content.some((block) => block.type === "tool_result") ||
+					!result.content.some(
+						(block) =>
+							block.type === "text" && block.text.startsWith('{"source":"managed_agent_notification"'),
+					)
+				)
+					continue
+				const entriesForClaim = (getClaim ??= await lookup())
+				const records = separateWaitAgentNotifications(
+					result,
+					(callId, claimId) => (waitCalls.has(callId) ? entriesForClaim(claimId) : undefined),
+					present,
+				)
+				if (records.length > 1) {
+					if (recovered === history) recovered = [...history]
+					recovered.splice(resultIndex, 1, ...records)
+				}
+			}
+		}
+		if (hasSuccessfulInference(message)) break
+		end = index
+	}
+	return recovered
 }
 
 /** Body text alone is not a receipt: legacy wait delivery also needs its successful native tool result. */
@@ -71,22 +201,7 @@ export function getPersistedAgentNotificationIds(
 				!waitCallIds.has(sanitizeToolUseId(resultId))
 			)
 				return false
-			const texts =
-				typeof block.content === "string"
-					? [block.content]
-					: (block.content ?? []).flatMap((part) => (part.type === "text" ? [part.text] : []))
-			return texts.some((text) => {
-				try {
-					const receipt = JSON.parse(text) as { source?: unknown; claimId?: unknown }
-					return (
-						receipt.source === "managed_agent_mailbox" &&
-						typeof receipt.claimId === "string" &&
-						receipt.claimId.length > 0
-					)
-				} catch {
-					return false
-				}
-			})
+			return waitClaimIds(block).length > 0
 		})
 		if (!hasReceipt) continue
 		for (const block of message.content) {

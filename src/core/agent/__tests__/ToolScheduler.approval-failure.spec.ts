@@ -121,6 +121,30 @@ describe("ToolScheduler approval failure settlement", () => {
 		},
 	)
 
+	it("closes an outstanding approval on steering and ignores a late grant", async () => {
+		const admission = new AbortController()
+		const { scheduler, host, effect, events, call } = fixture({ admissionSignal: admission.signal })
+		let started!: () => void
+		const asked = new Promise<void>((resolve) => {
+			started = resolve
+		})
+		let grant!: (decision: ToolApprovalDecision) => void
+		host.requestToolApproval = async () => {
+			started()
+			return new Promise((resolve) => {
+				grant = resolve
+			})
+		}
+		const run = scheduler.run([call])
+		await asked
+		admission.abort()
+		const outcome = await run
+		grant({ decision: "approve_once" })
+		expect(effect).not.toHaveBeenCalled()
+		expect(outcome.results).toMatchObject([{ callId: call.id, status: "cancelled" }])
+		expect(events.filter((event) => event.type === "approval_result")).toMatchObject([{ decision: "cancelled" }])
+	})
+
 	it("closes native approval failure before a legacy tool handles the error", async () => {
 		const { scheduler, host, effect, events, call } = fixture({}, true)
 		host.requestToolApproval = async () => {

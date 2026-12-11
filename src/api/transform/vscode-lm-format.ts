@@ -1,9 +1,11 @@
 import { Anthropic } from "@anthropic-ai/sdk"
+import { createHash } from "node:crypto"
 import * as vscode from "vscode"
-import { snapshotVscodeLmThinking, type VscodeLmThinking } from "@alpha-code/types"
+import { snapshotProviderResponseItem, snapshotVscodeLmThinking, type VscodeLmThinking } from "@alpha-code/types"
 
 import { normalizeToolHistory, toFunctionToolInput } from "./tool-history"
 import { getLifecycleHookContextFallback } from "./lifecycle-hook-context"
+import { OPENAI_CALL_ID_MAX_LENGTH } from "../../utils/tool-id"
 
 /**
  * Safely converts a value into a plain object.
@@ -35,6 +37,13 @@ function asObjectSafe(value: any): object {
 export const VSCODE_LM_STATEFUL_MARKER_MIME_TYPE = "stateful_marker"
 
 type VsCodeLmModelIdentity = Pick<vscode.LanguageModelChat, "id" | "vendor" | "version">
+
+/** Other wire protocols and the journal use restricted identifiers. Preserve the original on its owning call. */
+export function getVsCodeLmCanonicalCallId(callId: string): string {
+	if (callId.length <= OPENAI_CALL_ID_MAX_LENGTH && !/[^a-zA-Z0-9_-]/.test(callId) && !callId.startsWith("vslm_"))
+		return callId
+	return "vslm_" + createHash("sha256").update(callId, "utf16le").digest("base64url")
+}
 
 type LanguageModelTextPartLike = vscode.LanguageModelTextPart | { value: string }
 type LanguageModelToolCallPartLike = vscode.LanguageModelToolCallPart | { callId: string; name: string; input: object }
@@ -156,6 +165,7 @@ export function convertToVsCodeLmMessages(
 	model?: VsCodeLmModelIdentity,
 ): vscode.LanguageModelChatMessage[] {
 	const vsCodeLmMessages: vscode.LanguageModelChatMessage[] = []
+	const hostCallIds = new Map<string, string>()
 
 	for (const anthropicMessage of normalizeToolHistory(anthropicMessages)) {
 		const hookContext = getLifecycleHookContextFallback(anthropicMessage)
@@ -200,7 +210,13 @@ export function convertToVsCodeLmMessages(
 											? convertAnthropicImagePart(content)
 											: new vscode.LanguageModelTextPart(content.text),
 									) ?? [new vscode.LanguageModelTextPart("")])
-						contentParts.push(new vscode.LanguageModelToolResultPart(part.tool_use_id, toolContentParts))
+						contentParts.push(
+							new vscode.LanguageModelToolResultPart(
+								hostCallIds.get(part.tool_use_id) ?? part.tool_use_id,
+								toolContentParts,
+							),
+						)
+						hostCallIds.delete(part.tool_use_id)
 					} else if (part.type === "image") {
 						contentParts.push(convertAnthropicImagePart(part))
 					} else if (part.type === "text") {
@@ -225,9 +241,24 @@ export function convertToVsCodeLmMessages(
 					if (thinking) {
 						contentParts.push(thinking)
 					} else if (part.type === "tool_use") {
+						const source =
+							"providerItem" in part ? snapshotProviderResponseItem(part.providerItem) : undefined
+						let callId = part.id
+						if (
+							source?.protocol === "vscode-lm" &&
+							model?.id === source.modelId &&
+							model.vendor === source.providerId &&
+							model.version === source.modelVersion
+						) {
+							if (getVsCodeLmCanonicalCallId(source.callId) !== part.id) {
+								throw new Error("VS Code LM call identity does not match the canonical tool history.")
+							}
+							callId = source.callId
+							hostCallIds.set(part.id, callId)
+						}
 						contentParts.push(
 							new vscode.LanguageModelToolCallPart(
-								part.id,
+								callId,
 								part.name,
 								asObjectSafe(toFunctionToolInput(part.name, part.input)),
 							),

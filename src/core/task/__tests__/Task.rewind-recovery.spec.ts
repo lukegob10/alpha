@@ -7,7 +7,7 @@ import type { AgentLifecycleSnapshot, AlphaMessage } from "@alpha-code/types"
 import { Task } from "../Task"
 import { AgentResponseAccumulator } from "../../agent/AgentResponseAccumulator"
 import { createAgentLifecycleSnapshot } from "../../agent/lifecycle/reducer"
-import { TaskRewindStore } from "../../task-persistence/TaskRewindStore"
+import { TASK_REWIND_FILE_NAME, TaskRewindStore } from "../../task-persistence/TaskRewindStore"
 import { buildCanonicalAssistantHistoryContent } from "../../task-persistence/canonicalAssistantHistory"
 import type { ApiMessage } from "../../task-persistence/apiMessages"
 import { invalidPersistedApiMessages } from "../../task-persistence/validatePersistedApiMessages"
@@ -106,6 +106,21 @@ function fixture() {
 }
 
 describe("Task rewind/reload consistency", () => {
+	it("keeps both transcripts intact when a pending receipt contains an unreadable UI target", async () => {
+		const { task, store } = fixture()
+		const record = await store.begin(retainedUi, retainedApi)
+		const receiptPath = path.join(directory, "tasks", task.taskId, TASK_REWIND_FILE_NAME)
+		const contents = JSON.stringify({
+			...record,
+			pending: { uiMessages: [{ ...retainedUi[0], partial: "false" }], apiHistory: retainedApi },
+		})
+		await fs.writeFile(receiptPath, contents)
+		await expect(task.recoverConversationRewind()).rejects.toThrow()
+		expect(task.overwriteAlphaMessages).not.toHaveBeenCalled()
+		expect(task.overwriteApiConversationHistory).not.toHaveBeenCalled()
+		expect(await fs.readFile(receiptPath, "utf8")).toBe(contents)
+	})
+
 	it("does not change either transcript if the write-ahead boundary fails", async () => {
 		const { task } = fixture()
 		vi.spyOn(TaskRewindStore.prototype, "begin").mockRejectedValueOnce(new Error("receipt disk failure"))

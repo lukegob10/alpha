@@ -1,6 +1,6 @@
 import React from "react"
-import { act, cleanup, render } from "@testing-library/react"
-import type { ProviderSettings } from "@alpha-code/types"
+import { act, cleanup, render, screen } from "@testing-library/react"
+import type { OpenAiModelDiscoveryResult, ProviderSettings } from "@alpha-code/types"
 
 const { openAiCompatible } = vi.hoisted(() => ({
 	openAiCompatible: vi.fn((_props: { models: Record<string, unknown> | null }) => null),
@@ -44,6 +44,13 @@ describe("ApiOptions model discovery", () => {
 			fromWelcomeView
 		/>
 	)
+	const receive = (requestId: string | undefined, openAiModelDiscovery: OpenAiModelDiscoveryResult) =>
+		act(() => {
+			window.dispatchEvent(
+				new MessageEvent("message", { data: { type: "openAiModels", requestId, openAiModelDiscovery } }),
+			)
+		})
+	const discoveryFailure = () => screen.queryByText("settings:providers.openAiModelDiscoveryFailed")
 
 	beforeEach(() => {
 		vi.clearAllMocks()
@@ -111,31 +118,49 @@ describe("ApiOptions model discovery", () => {
 		const second = { ...first, openAiBaseUrl: "https://second.example.com/v1" }
 		const view = render(options(first))
 		const models = () => openAiCompatible.mock.lastCall?.[0].models
-		const receive = (requestId: string | undefined, openAiModels: string[]) =>
-			act(() => {
-				window.dispatchEvent(
-					new MessageEvent("message", { data: { type: "openAiModels", requestId, openAiModels } }),
-				)
-			})
 		await act(() => vi.advanceTimersByTimeAsync(250))
 		const old = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
 		view.rerender(options(second))
-		receive(old, ["old-model"])
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "cancelOpenAiModelDiscovery", requestId: old })
+		receive(old, { status: "success", models: ["old-model"] })
 		expect(models()).toBeNull()
 
 		await act(() => vi.advanceTimersByTimeAsync(250))
 		const current = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
 		expect(current).toEqual(expect.any(String))
 		expect(current).not.toBe(old)
-		receive(current, ["current-model"])
-		receive(old, [])
+		receive(current, { status: "success", models: ["current-model"] })
+		receive(old, { status: "error" })
 		expect(Object.keys(models() ?? {})).toEqual(["current-model"])
+		expect(discoveryFailure()).not.toBeInTheDocument()
 
 		view.rerender(options({ ...second, openAiApiKey: "" }))
-		receive(current, ["current-model"])
+		receive(current, { status: "success", models: ["current-model"] })
 		expect(models()).toBeNull()
 		await act(() => vi.advanceTimersByTimeAsync(250))
-		expect(vscode.postMessage).toHaveBeenCalledTimes(2)
+		expect(vscode.postMessage).toHaveBeenCalledTimes(3)
+	})
+
+	it("shows the current discovery failure and treats a fetched empty catalog as a success", async () => {
+		const configuration: ProviderSettings = {
+			apiProvider: "openai",
+			openAiBaseUrl: "https://first.example.com/v1",
+			openAiApiKey: "saved-key",
+		}
+		const view = render(options(configuration))
+		await act(() => vi.advanceTimersByTimeAsync(250))
+		const first = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
+		receive(first, { status: "error" })
+		expect(discoveryFailure()).toBeInTheDocument()
+		expect(openAiCompatible.mock.lastCall?.[0].models).toBeNull()
+
+		view.rerender(options({ ...configuration, openAiBaseUrl: "https://second.example.com/v1" }))
+		expect(discoveryFailure()).not.toBeInTheDocument()
+		await act(() => vi.advanceTimersByTimeAsync(250))
+		const second = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
+		receive(second, { status: "success", models: [] })
+		expect(discoveryFailure()).not.toBeInTheDocument()
+		expect(openAiCompatible.mock.lastCall?.[0].models).toEqual({})
 	})
 
 	it("cancels pending OpenAI discovery when switching to the bundled Copilot catalog", async () => {
@@ -193,5 +218,20 @@ describe("ApiOptions model discovery", () => {
 		await act(() => vi.advanceTimersByTimeAsync(250))
 		expect(vscode.postMessage).not.toHaveBeenCalled()
 		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("cancels an admitted lookup by request ID when the settings editor unmounts", async () => {
+		const view = render(
+			options({
+				apiProvider: "openai",
+				openAiBaseUrl: "https://first.example.com/v1",
+				openAiApiKey: "saved-key",
+			}),
+		)
+		await act(() => vi.advanceTimersByTimeAsync(250))
+		const requestId = vi.mocked(vscode.postMessage).mock.lastCall?.[0].requestId
+		expect(requestId).toEqual(expect.any(String))
+		view.unmount()
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "cancelOpenAiModelDiscovery", requestId })
 	})
 })

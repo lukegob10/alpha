@@ -792,7 +792,8 @@ describe("AgentControlStore", () => {
 	it("purges a deleted root tree while preserving unrelated durable evidence", async () => {
 		const persistence = new InMemoryAgentControlPersistence()
 		const { store } = await setup(persistence)
-		await store.ensureRoot({ taskId: "root-10", status: "running" })
+		const otherRoot = "root-1:history"
+		await store.ensureRoot({ taskId: otherRoot, status: "running" })
 		await store.createAgent({
 			taskId: "worker-1",
 			parentTaskId: "root-1",
@@ -813,11 +814,11 @@ describe("AgentControlStore", () => {
 		await store.closeAgent("worker-1")
 		await store.appendEvent({
 			eventId: "other-root-event",
-			recipient: "root-10",
+			recipient: otherRoot,
 			kind: "lifecycle",
 			name: "still_retained",
 		})
-		await store.acknowledge("root-10", store.getSnapshot().nextSequence - 1)
+		const retainedCursor = await store.acknowledge(otherRoot, store.getSnapshot().nextSequence - 1)
 
 		await expect(store.purgeRoot("root-1")).resolves.toBe(true)
 		await expect(store.purgeRoot("root-1")).resolves.toBe(false)
@@ -825,16 +826,59 @@ describe("AgentControlStore", () => {
 		expect(snapshot.agents.filter(({ rootTaskId }) => rootTaskId === "root-1")).toEqual([])
 		expect(snapshot.tombstones.filter(({ rootTaskId }) => rootTaskId === "root-1")).toEqual([])
 		expect(snapshot.mailbox.filter(({ rootTaskId }) => rootTaskId === "root-1")).toEqual([])
-		expect(Object.keys(snapshot.mailboxCursors).filter((key) => key.startsWith("root-1:"))).toEqual([])
+		expect(Object.values(snapshot.mailboxCursors)).toEqual([retainedCursor])
 		expect(snapshot.verificationObligations.filter(({ rootTaskId }) => rootTaskId === "root-1")).toEqual([])
-		expect(snapshot.agents).toEqual([expect.objectContaining({ taskId: "root-10" })])
+		expect(snapshot.agents).toEqual([expect.objectContaining({ taskId: otherRoot })])
 		expect(snapshot.mailbox).toEqual([expect.objectContaining({ eventId: "other-root-event" })])
-		expect(Object.keys(snapshot.mailboxCursors)).toContain("root-10:root-10")
 
 		const reloaded = new AgentControlStore(persistence, clock(20_000))
 		await reloaded.initialize()
 		expect(reloaded.getAgent("root-1")).toBeUndefined()
-		expect(reloaded.getAgent("root-10")).toEqual(expect.objectContaining({ taskId: "root-10" }))
+		expect(reloaded.getAgent(otherRoot)).toEqual(expect.objectContaining({ taskId: otherRoot }))
+		expect(reloaded.readMailbox(otherRoot).entries).toEqual([])
+	})
+
+	it("keeps separate delivery cursors when two addresses share a legacy key", async () => {
+		const persistence = new InMemoryAgentControlPersistence()
+		const { store } = await setup(persistence)
+		await store.ensureRoot({ taskId: "root-1:history", status: "running" })
+		for (const [parentTaskId, taskId] of [
+			["root-1", "history:child"],
+			["root-1:history", "child"],
+		]) {
+			await store.createAgent({ taskId, parentTaskId, nickname: "Child", role: "review", objective: "Review" })
+		}
+		const first = await store.appendEvent({ recipient: "child", kind: "message", name: "first" })
+		const unread = await store.appendEvent({ recipient: "child", kind: "message", name: "unread" })
+		const last = await store.appendEvent({ recipient: "history:child", kind: "message", name: "last" })
+		await store.acknowledge("child", first.entry.sequence)
+		const otherCursor = await store.acknowledge("history:child", last.entry.sequence)
+		const otherUnread = await store.appendEvent({ recipient: "history:child", kind: "message", name: "pending" })
+
+		// An older writer could store only one cursor at this key. Both recipients' per-entry receipts survived.
+		const saved = store.getSnapshot()
+		saved.mailboxCursors = {
+			"root-1:history:child": {
+				...otherCursor,
+				lastDeliveredSequence: otherUnread.entry.sequence,
+				lastAcknowledgedSequence: otherUnread.entry.sequence,
+			},
+			"root-1:unknown-key": otherCursor,
+		}
+		await persistence.write(saved)
+		const reloaded = new AgentControlStore(persistence, clock())
+		await reloaded.initialize()
+		expect(reloaded.readMailbox("child").entries.map((entry) => entry.eventId)).toEqual([unread.entry.eventId])
+		expect(reloaded.getMailboxCursor("child")).toMatchObject({
+			recipientTaskId: "child",
+			lastAcknowledgedSequence: first.entry.sequence,
+		})
+		const claim = await reloaded.claimMailbox("child", { channel: "wait" })
+		await reloaded.acknowledgeMailboxClaim("child", claim.claimId)
+		expect(reloaded.getMailboxCursor("history:child")).toEqual(otherCursor)
+		await reloaded.purgeRoot("root-1")
+		expect(reloaded.readMailbox("child").entries).toEqual([])
+		expect(reloaded.getSnapshot().mailboxCursors["root-1:unknown-key"]).toEqual(otherCursor)
 	})
 
 	it("persists one atomic versioned snapshot under global storage", async () => {
@@ -1501,9 +1545,13 @@ describe("AgentControlStore", () => {
 			await expect(second.updateAgentStatus("claim-owned-root", "pending")).rejects.toThrow(
 				/mailbox claim owned by another live extension host/,
 			)
+			await expect(second.purgeRoot("claim-owned-root")).rejects.toThrow(
+				/mailbox claim owned by another live extension host/,
+			)
 			await first.releaseMailboxClaim("claim-owned-root", liveForeignClaim.claimId)
 			await second.updateAgentStatus("claim-owned-root", "pending")
 			await second.updateAgentStatus("claim-owned-root", "interrupted")
+			await expect(second.purgeRoot("claim-owned-root")).resolves.toBe(true)
 
 			await expect(second.ensureRoot({ taskId: "owned-root", status: "running" })).rejects.toThrow(
 				/owned by another live extension host/,

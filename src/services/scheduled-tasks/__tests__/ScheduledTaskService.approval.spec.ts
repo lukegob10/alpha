@@ -5,7 +5,21 @@ import type { AlphaProvider } from "../../../core/webview/AlphaProvider"
 import { ScheduledTaskService } from "../ScheduledTaskService"
 import { ScheduledTaskStore } from "../ScheduledTaskStore"
 
-afterEach(() => vi.restoreAllMocks())
+const workspace = process.cwd()
+let originalFolders: typeof vscode.workspace.workspaceFolders
+
+beforeEach(() => {
+	originalFolders = vscode.workspace.workspaceFolders
+	Object.assign(vscode.workspace, { workspaceFolders: [{ uri: vscode.Uri.file(workspace) }] })
+	vi.spyOn(ScheduledTaskStore.prototype, "initialize").mockResolvedValue(undefined)
+	vi.spyOn(ScheduledTaskStore.prototype, "acquireOwnerLease").mockResolvedValue(async () => undefined)
+	vi.spyOn(ScheduledTaskStore.prototype, "watchChanges").mockResolvedValue(() => undefined)
+})
+
+afterEach(() => {
+	Object.assign(vscode.workspace, { workspaceFolders: originalFolders })
+	vi.restoreAllMocks()
+})
 
 describe("scheduled task approval grants", () => {
 	it.each([
@@ -17,6 +31,7 @@ describe("scheduled task approval grants", () => {
 		vi.spyOn(ScheduledTaskStore.prototype, "getState").mockReturnValue({ tasks: [], runs: [] })
 		const provider = {
 			postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+			on: vi.fn(),
 			off: vi.fn(),
 		} as unknown as AlphaProvider
 		const service = new ScheduledTaskService(
@@ -30,13 +45,13 @@ describe("scheduled task approval grants", () => {
 				prompt: "Check repository",
 				execution: { type: "command", command: "pnpm test" },
 				autoApproval: { approvalMode },
-				workspace: "/workspace",
+				workspace,
 				schedule: { type: "once", startAt: Date.now() + 60_000, timezone: "UTC" },
 			})
 			expect(task.autoApproval).toEqual({ approvalMode })
 			expect(task.permissions).toMatchObject({ readFiles: true, runCommands: canMutate, editFiles: canMutate })
 		} finally {
-			service.dispose()
+			await service.dispose()
 		}
 	})
 
@@ -54,7 +69,7 @@ describe("scheduled task approval grants", () => {
 				name: "Review repository",
 				prompt: "Review repository work",
 				apiConfig: { id: "background", name: "Background" },
-				workspace: "/workspace",
+				workspace,
 				enabled: true,
 				schedule: { type: "daily", startAt: 1_000, timezone: "UTC", intervalDays: 1 },
 				permissions: {},
@@ -93,6 +108,7 @@ describe("scheduled task approval grants", () => {
 						.mockResolvedValue({ id: "background", name: "Background", apiProvider: "openai" }),
 				},
 				postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+				on: vi.fn(),
 				off: vi.fn(),
 			} as unknown as AlphaProvider
 			const service = new ScheduledTaskService(
@@ -126,7 +142,7 @@ describe("scheduled direct command approval", () => {
 			prompt: "Check repository",
 			execution: { type: "command", command },
 			autoApproval: { approvalMode },
-			workspace: process.cwd(),
+			workspace,
 			enabled: true,
 			schedule: { type: "daily", startAt: 1_000, timezone: "UTC", intervalDays: 1 },
 			permissions: {},
@@ -168,6 +184,7 @@ describe("scheduled direct command approval", () => {
 				deniedCommands: approvalMode === "bypass" ? ["pnpm"] : [],
 			}),
 			postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+			on: vi.fn(),
 			off: vi.fn(),
 		} as unknown as AlphaProvider
 		const service = new ScheduledTaskService(
@@ -175,8 +192,6 @@ describe("scheduled direct command approval", () => {
 			provider,
 			{ appendLine: vi.fn() } as unknown as vscode.OutputChannel,
 		)
-		const originalFolders = vscode.workspace.workspaceFolders
-		Object.assign(vscode.workspace, { workspaceFolders: [{ uri: vscode.Uri.file(process.cwd()) }] })
 		try {
 			await service.runNow(task.id)
 			if (approvalMode === "bypass") {
@@ -199,7 +214,6 @@ describe("scheduled direct command approval", () => {
 			await vi.waitFor(() => expect(currentRun?.status).toBe("canceled"))
 		} finally {
 			await service.dispose()
-			Object.assign(vscode.workspace, { workspaceFolders: originalFolders })
 		}
 	})
 })
@@ -211,7 +225,7 @@ it("fails a legacy prompt with private deny rules before starting an agent", asy
 		prompt: "Review the repository",
 		apiConfig: { id: "background", name: "Background" },
 		autoApproval: { autoApprovalEnabled: true, alwaysAllowReadOnly: true, deniedCommands: ["rm"] },
-		workspace: "/workspace",
+		workspace,
 		enabled: true,
 		schedule: { type: "daily", startAt: 1_000, timezone: "UTC", intervalDays: 1 },
 		permissions: {},
@@ -247,6 +261,7 @@ it("fails a legacy prompt with private deny rules before starting an agent", asy
 			getProfile: vi.fn().mockResolvedValue({ id: "background", name: "Background", apiProvider: "openai" }),
 		},
 		postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+		on: vi.fn(),
 		off: vi.fn(),
 	} as unknown as AlphaProvider
 	const service = new ScheduledTaskService(
@@ -260,6 +275,6 @@ it("fails a legacy prompt with private deny rules before starting an agent", asy
 		expect(currentRun?.error).toContain("legacy schedule")
 		expect(createTask).not.toHaveBeenCalled()
 	} finally {
-		service.dispose()
+		await service.dispose()
 	}
 })

@@ -34,6 +34,9 @@ export function mergeConsecutiveApiMessages(messages: ApiMessage[], options?: { 
 			prev &&
 			prev.role === msg.role &&
 			mergeRoles.has(msg.role) &&
+			// Hook authority is checked against its original text, including on reload.
+			prev.hook_prompt === undefined &&
+			msg.hook_prompt === undefined &&
 			// Allow merging regular messages into a summary (API-only shaping),
 			// but never merge a summary into something else.
 			!msg.isSummary &&

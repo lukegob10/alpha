@@ -1,9 +1,10 @@
 import * as crypto from "crypto"
 import * as path from "path"
+import { isDeepStrictEqual } from "node:util"
 
 import { digestContent, fileExists, readJson, writeAtomic, writeJsonAtomic } from "./artifacts"
 import { BudgetExceededError, CampaignBudget } from "./budget"
-import { assertCommandAllowed, resolveContainedPath } from "./schema"
+import { assertCommandAllowed, campaignStateSchema, resolveContainedPath } from "./schema"
 import { ExecaProcessRunner } from "./process"
 import type { CampaignAttempt, CampaignConfig, CampaignState, Clock, CommandArtifact, ProcessRunner } from "./types"
 
@@ -84,7 +85,7 @@ export class CampaignRunner {
 
 	async readState(): Promise<CampaignState> {
 		if (!(await fileExists(this.statePath))) throw new Error("Campaign is not initialized")
-		return readJson<CampaignState>(this.statePath)
+		return campaignStateSchema.parse(await readJson(this.statePath))
 	}
 
 	dryRun(): DryRunCommand[] {
@@ -111,8 +112,13 @@ export class CampaignRunner {
 		let startedAtMonotonic: number
 		if (runningAttempt) {
 			attempt = runningAttempt
-			if (attempt.commands.some((command) => command.status !== "passed")) {
+			if (attempt.commands.some((command) => command.status !== "passed" || command.exitCode !== 0)) {
 				throw new Error("Running attempt contains a non-passing command and cannot be resumed")
+			}
+			for (const [index, { id, command, args, cwd }] of attempt.commands.entries()) {
+				if (!isDeepStrictEqual({ id, command, args, cwd }, this.options.config.validationCommands[index])) {
+					throw new Error("Running attempt commands do not match the configured validation sequence")
+				}
 			}
 			const elapsedWallMs = Math.max(0, now.getTime() - Date.parse(attempt.startedAt))
 			startedAtMonotonic = nowMonotonic - elapsedWallMs

@@ -8,16 +8,18 @@ import { DIFF_VIEW_URI_SCHEME } from "./diffViewConstants"
 
 const DEFAULT_DIFF_TITLE = "Alpha Diff"
 
-function createVirtualContentUri(identity: string, content: string): vscode.Uri {
+function createVirtualContentUri(identity: string, query: string): vscode.Uri {
 	const normalizedIdentity = identity
 		.replace(/\\/g, "/")
 		.replace(/^\/+/, "")
 		.split("/")
 		.map((segment) => encodeURIComponent(segment))
 		.join("/")
-	return vscode.Uri.parse(`${DIFF_VIEW_URI_SCHEME}:/${normalizedIdentity}`).with({
-		query: Buffer.from(content, "utf8").toString("base64"),
-	})
+	return vscode.Uri.parse(`${DIFF_VIEW_URI_SCHEME}:/${normalizedIdentity}`).with({ query })
+}
+
+function encodeSnapshot(content: string): string {
+	return Buffer.from(content, "utf8").toString("base64")
 }
 
 /**
@@ -42,21 +44,20 @@ export async function openDiff(payload: OpenDiffPayload | OpenDiffPatchPayload):
 	}
 	const title = payload.title?.trim() || DEFAULT_DIFF_TITLE
 	if ("patch" in payload) {
-		const resource = createVirtualContentUri(`patch/${payload.patch.path}.diff`, payload.patch.content)
+		const resource = createVirtualContentUri(
+			`patch/${payload.patch.path}.diff`,
+			encodeSnapshot(payload.patch.content),
+		)
 		await vscode.commands.executeCommand("vscode.open", resource, { preserveFocus: false, preview: false }, title)
 		return
 	}
 	const changes = payload.files.map((file, index) => {
 		const identity = `conversation/${index}/${file.path}`
-		// `vscode.changes` uses the first URI as the resource identity shown in
-		// its file list. Keep that URI virtual as well: a historical diff must not
-		// cause VS Code to read the current workspace file when the entry is opened.
-		const display = createVirtualContentUri(file.path, file.finalContent)
 		// Equal paths preserve file labels/languages and avoid falsely marking every edit as a rename.
 		// The content query distinguishes immutable before/after documents.
-		const original = createVirtualContentUri(identity, file.originalContent)
-		const modified = createVirtualContentUri(identity, file.finalContent)
-		return { display, original, modified }
+		const original = createVirtualContentUri(identity, encodeSnapshot(file.originalContent))
+		const modified = createVirtualContentUri(identity, encodeSnapshot(file.finalContent))
+		return { path: file.path, original, modified }
 	})
 
 	if (changes.length === 1) {
@@ -71,6 +72,9 @@ export async function openDiff(payload: OpenDiffPayload | OpenDiffPatchPayload):
 	await vscode.commands.executeCommand(
 		"vscode.changes",
 		title,
-		changes.map(({ display, original, modified }) => [display, original, modified]),
+		changes.map(({ path, original, modified }) => {
+			// The virtual label URI opens the captured final content when an entry is opened.
+			return [createVirtualContentUri(path, modified.query), original, modified]
+		}),
 	)
 }

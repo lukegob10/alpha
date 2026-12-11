@@ -4,12 +4,19 @@ import { ICacheManager } from "./interfaces/cache"
 import debounce from "lodash.debounce"
 import { safeWriteJson } from "../../utils/safeWriteJson"
 
+type HashCache = {
+	version: 1
+	targetIdentity: string | null
+	fileHashes: Record<string, string>
+}
+
 /**
  * Manages the cache for code indexing
  */
 export class CacheManager implements ICacheManager {
 	private cachePath: vscode.Uri
 	private fileHashes: Record<string, string> = {}
+	private targetIdentity: string | null = null
 	private _debouncedSaveCache: ReturnType<typeof debounce<() => Promise<void>>>
 	private saveTail: Promise<void> = Promise.resolve()
 
@@ -37,19 +44,29 @@ export class CacheManager implements ICacheManager {
 	async initialize(): Promise<void> {
 		try {
 			const cacheData = await vscode.workspace.fs.readFile(this.cachePath)
-			const parsed: unknown = JSON.parse(Buffer.from(cacheData).toString("utf8"))
+			const parsed = JSON.parse(Buffer.from(cacheData).toString("utf8")) as Partial<HashCache> | null
+			// A legacy map cannot establish which vector store received its writes.
 			if (
-				!parsed ||
-				typeof parsed !== "object" ||
-				Array.isArray(parsed) ||
-				Object.values(parsed).some((hash) => typeof hash !== "string")
+				parsed?.version !== 1 ||
+				typeof parsed.targetIdentity !== "string" ||
+				!/^[a-f0-9]{64}$/.test(parsed.targetIdentity) ||
+				!parsed.fileHashes ||
+				typeof parsed.fileHashes !== "object" ||
+				Array.isArray(parsed.fileHashes) ||
+				Object.values(parsed.fileHashes).some((hash) => typeof hash !== "string")
 			) {
 				throw new Error("Invalid code index hash cache")
 			}
-			this.fileHashes = parsed as Record<string, string>
+			this.targetIdentity = parsed.targetIdentity
+			this.fileHashes = parsed.fileHashes
 		} catch {
+			this.targetIdentity = null
 			this.fileHashes = {}
 		}
+	}
+
+	matchesTarget(targetIdentity: string): boolean {
+		return this.targetIdentity === targetIdentity
 	}
 
 	/**
@@ -64,17 +81,19 @@ export class CacheManager implements ICacheManager {
 	}
 
 	private writeCache(snapshot: Record<string, string>): Promise<void> {
-		const result = this.saveTail.then(() => safeWriteJson(this.cachePath.fsPath, snapshot))
+		const state: HashCache = { version: 1, targetIdentity: this.targetIdentity, fileHashes: snapshot }
+		const result = this.saveTail.then(() => safeWriteJson(this.cachePath.fsPath, state))
 		this.saveTail = result.catch(() => {})
 		return result
 	}
 
 	/**
-	 * Clears the cache file by writing an empty object to it
+	 * Records an empty cache, optionally binding it to a freshly reset vector target.
 	 */
-	async clearCacheFile(): Promise<void> {
+	async clearCacheFile(targetIdentity = this.targetIdentity): Promise<void> {
 		this._debouncedSaveCache.cancel()
 		// A newly created collection must never be skipped using hashes from its retired predecessor.
+		this.targetIdentity = targetIdentity
 		this.fileHashes = {}
 		try {
 			await this.writeCache({})

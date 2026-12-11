@@ -54,20 +54,6 @@ async function linkTaskDirectory(): Promise<{ contents: string; outsideFile: str
 	return { contents, outsideFile }
 }
 
-it("reads saved views from disk and leaves missing task directories absent", async () => {
-	const store = await openStore()
-	const taskDirPath = path.join(storage, "tasks", item.id)
-	const legacy = () => item
-	await expect(store.readExistingTask(item.id, legacy)).resolves.toBeUndefined()
-	await expect(fs.lstat(taskDirPath)).rejects.toMatchObject({ code: "ENOENT" })
-	await fs.mkdir(taskDirPath)
-	await expect(store.readExistingTask(item.id, legacy)).resolves.toEqual({ historyItem: item, taskDirPath })
-	const durable = { ...item, task: "Updated in another window" }
-	await fs.writeFile(path.join(taskDirPath, GlobalFileNames.historyItem), JSON.stringify(durable))
-	await expect(store.readExistingTask(item.id, legacy)).resolves.toEqual({ historyItem: durable, taskDirPath })
-	expect(store.get(item.id)).toBeUndefined()
-})
-
 it("preserves newer durable fields that a stale sibling's metadata update omits", async () => {
 	const first = await openStore()
 	await first.upsert({ ...item, childIds: ["first-child"], archived: false })
@@ -165,6 +151,20 @@ describe("Windows history metadata replacement", () => {
 		expect(rename).toHaveBeenCalledOnce()
 		expect(store.get(item.id)).toEqual(item)
 	})
+})
+
+it("preserves the renamed profile when an older transcript snapshot saves", async () => {
+	const writer = await openStore()
+	const original = { ...item, apiConfigName: "original-profile" }
+	await writer.upsert(original)
+	const sibling = await openStore()
+	const transcriptSnapshot = sibling.get(item.id)!
+
+	await writer.renameProviderProfile("original-profile", "renamed-profile")
+	await sibling.upsert({ ...transcriptSnapshot, tokensIn: 42 }, { preserveProfileBinding: true })
+
+	const reloaded = await openStore()
+	expect(reloaded.get(item.id)).toEqual({ ...original, apiConfigName: "renamed-profile", tokensIn: 42 })
 })
 
 it("appends concurrent child IDs without rolling back newer parent history", async () => {

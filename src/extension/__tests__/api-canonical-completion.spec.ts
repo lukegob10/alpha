@@ -1,6 +1,13 @@
 import EventEmitter from "node:events"
+import fs from "node:fs/promises"
 import type * as vscode from "vscode"
-import { AlphaCodeEventName, IpcMessageType, type TokenUsage, type ToolUsage } from "@alpha-code/types"
+import {
+	AlphaCodeEventName,
+	IpcMessageType,
+	ipcMessageSchema,
+	type TokenUsage,
+	type ToolUsage,
+} from "@alpha-code/types"
 
 import { API } from "../api"
 import { AlphaProvider } from "../../core/webview/AlphaProvider"
@@ -24,10 +31,11 @@ function barrier() {
 	return { promise, resolve }
 }
 
-function harness(withIpc = true) {
+function harness(withIpc = true, enableLogging = false) {
 	const provider = Object.assign(new EventEmitter(), {
 		context: { subscriptions: [] as vscode.Disposable[] },
 		pendingManagedTaskCompletions: new Map<string, { tokenUsage: TokenUsage; toolUsage: ToolUsage }>(),
+		getLiveTask: vi.fn().mockReturnValue(undefined),
 		markTaskLifecycle: vi.fn(),
 		log: vi.fn(),
 	})
@@ -36,6 +44,7 @@ function harness(withIpc = true) {
 		{ appendLine } as unknown as vscode.OutputChannel,
 		provider as unknown as AlphaProvider,
 		withIpc ? "completion-test-socket" : undefined,
+		enableLogging,
 	)
 	const completed = vi.fn()
 	api.on(AlphaCodeEventName.TaskCompleted, completed)
@@ -49,12 +58,8 @@ function harness(withIpc = true) {
 	})
 	provider.emit(AlphaCodeEventName.TaskCreated, child)
 	ipc.broadcast.mockClear()
-	const publish = () =>
-		Reflect.get(AlphaProvider.prototype, "publishDurableManagedTaskCompletion").call(
-			provider,
-			child.taskId,
-			"completed",
-		)
+	const publish = (taskId = child.taskId) =>
+		Reflect.get(AlphaProvider.prototype, "publishDurableManagedTaskCompletion").call(provider, taskId, "completed")
 	return { provider, api, completed, child, publish, appendLine }
 }
 
@@ -64,7 +69,7 @@ describe("API canonical completion", () => {
 	it("forwards exactly one API and IPC child completion after the provider accepts its durable result", async () => {
 		const { provider, api, completed, child, publish } = harness()
 		const committed = barrier()
-		const accepting = committed.promise.then(publish)
+		const accepting = committed.promise.then(() => publish())
 		child.emit(AlphaCodeEventName.TaskCompleted, child.taskId, tokenUsage, toolUsage)
 		expect(completed).not.toHaveBeenCalled()
 		expect(ipc.broadcast).not.toHaveBeenCalled()
@@ -92,7 +97,7 @@ describe("API canonical completion", () => {
 			.then(() => {
 				throw new Error("result/mailbox commit failed")
 			})
-			.then(publish)
+			.then(() => publish())
 		const outcome = Promise.allSettled([accepting])
 		child.emit(AlphaCodeEventName.TaskCompleted, child.taskId, tokenUsage, toolUsage)
 		committing.resolve()
@@ -103,19 +108,85 @@ describe("API canonical completion", () => {
 		expect(ipc.broadcast).not.toHaveBeenCalled()
 	})
 
-	it("registers a provider once and preserves primary completion metadata", () => {
+	it("keeps managed completion classified after runtime detachment without observing its creation", () => {
+		const { provider, completed, publish } = harness()
+		const taskId = "detached-managed-child"
+		provider.pendingManagedTaskCompletions.set(taskId, { tokenUsage, toolUsage })
+
+		publish(taskId)
+
+		expect(provider.getLiveTask).not.toHaveBeenCalled()
+		expect(completed).toHaveBeenCalledExactlyOnceWith(taskId, tokenUsage, toolUsage, { isSubtask: true })
+		expect(ipc.broadcast).toHaveBeenCalledExactlyOnceWith({
+			type: IpcMessageType.TaskEvent,
+			origin: "server",
+			data: {
+				eventName: AlphaCodeEventName.TaskCompleted,
+				payload: [taskId, tokenUsage, toolUsage, { isSubtask: true }],
+			},
+		})
+	})
+
+	it("registers a provider once and classifies a fork's first real completion as primary", async () => {
 		const { provider, api, completed } = harness()
 		Reflect.get(API.prototype, "registerListeners").call(api, provider)
-		const primary = Object.assign(new EventEmitter(), { taskId: "primary" })
-		provider.emit(AlphaCodeEventName.TaskCreated, primary)
-		provider.emit(AlphaCodeEventName.TaskCompleted, primary.taskId, tokenUsage, toolUsage)
+		const taskId = "fork"
+		const idleFork = Object.assign(new EventEmitter(), { taskId })
+		provider.emit(AlphaCodeEventName.TaskCreated, idleFork)
+		idleFork.emit(AlphaCodeEventName.TaskIdle)
+		idleFork.removeAllListeners()
+		expect(completed).not.toHaveBeenCalled()
+		ipc.broadcast.mockClear()
 
-		expect(completed).toHaveBeenCalledExactlyOnceWith(primary.taskId, tokenUsage, toolUsage, { isSubtask: false })
+		await Reflect.get(AlphaProvider.prototype, "completeTaskLifecycle").call(
+			provider,
+			taskId,
+			tokenUsage,
+			toolUsage,
+			{
+				rootAlreadyPrepared: true,
+				isSubtask: false,
+			},
+		)
+
+		expect(provider.getLiveTask).not.toHaveBeenCalled()
+		expect(completed).toHaveBeenCalledExactlyOnceWith(taskId, tokenUsage, toolUsage, { isSubtask: false })
+		expect(ipc.broadcast).toHaveBeenCalledExactlyOnceWith({
+			type: IpcMessageType.TaskEvent,
+			origin: "server",
+			data: {
+				eventName: AlphaCodeEventName.TaskCompleted,
+				payload: [taskId, tokenUsage, toolUsage, { isSubtask: false }],
+			},
+		})
 	})
 })
 
 describe("API task event delivery", () => {
 	beforeEach(() => vi.clearAllMocks())
+
+	it.each([
+		{ event: AlphaCodeEventName.TaskDelegated, payload: ["parent", "child"] },
+		{ event: AlphaCodeEventName.TaskDelegationCompleted, payload: ["parent", "child", "Done"] },
+		{ event: AlphaCodeEventName.TaskDelegationResumed, payload: ["parent", "child"] },
+		{ event: AlphaCodeEventName.TaskUserMessage, payload: ["task"] },
+		{ event: AlphaCodeEventName.ModeChanged, payload: ["architect"] },
+		{ event: AlphaCodeEventName.ProviderProfileChanged, payload: [{ name: "Selected", provider: "openai" }] },
+	])("relays $event from its provider to API and IPC observers", ({ event, payload }) => {
+		const { provider, api } = harness()
+		const received = vi.fn()
+		api.on(event, received)
+		provider.emit(event, ...payload)
+
+		expect(received).toHaveBeenCalledExactlyOnceWith(...payload)
+		expect(ipc.broadcast).toHaveBeenCalledOnce()
+		const [message] = ipc.broadcast.mock.calls[0]
+		expect(ipcMessageSchema.parse(JSON.parse(JSON.stringify(message)))).toEqual({
+			type: IpcMessageType.TaskEvent,
+			origin: "server",
+			data: { eventName: event, payload },
+		})
+	})
 
 	it("keeps task creation and later observers running after a public listener throws", () => {
 		const { provider, api, appendLine } = harness()
@@ -173,8 +244,9 @@ describe("API task event delivery", () => {
 		expect(() => api.emit(AlphaCodeEventName.TaskCreated, "task-id")).toThrow("direct public emit failed")
 	})
 
-	it("delivers final messages without serializing them when file logging is disabled", () => {
-		const { api, child } = harness(false)
+	it("delivers final messages without serializing them into diagnostic logs", () => {
+		const { api, child, appendLine } = harness(false, true)
+		const appendFile = vi.spyOn(fs, "appendFile").mockResolvedValue(undefined)
 		const received = vi.fn()
 		api.on(AlphaCodeEventName.Message, received)
 		const toJSON = vi.fn(() => ({ ts: 1, type: "say", text: "Final message", partial: false }))
@@ -183,9 +255,15 @@ describe("API task event delivery", () => {
 			message: { ts: 1, type: "say" as const, text: "Final message", partial: false, toJSON },
 		}
 
-		child.emit(AlphaCodeEventName.Message, message)
+		try {
+			child.emit(AlphaCodeEventName.Message, message)
 
-		expect(toJSON).not.toHaveBeenCalled()
-		expect(received).toHaveBeenCalledExactlyOnceWith({ taskId: child.taskId, ...message })
+			expect(toJSON).not.toHaveBeenCalled()
+			expect(appendFile).not.toHaveBeenCalled()
+			expect(JSON.stringify(appendLine.mock.calls)).not.toContain("Final message")
+			expect(received).toHaveBeenCalledExactlyOnceWith({ taskId: child.taskId, ...message })
+		} finally {
+			appendFile.mockRestore()
+		}
 	})
 })

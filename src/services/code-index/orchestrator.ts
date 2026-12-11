@@ -125,8 +125,18 @@ export class CodeIndexOrchestrator {
 			await this.fileWatcher.whenIdle()
 			signal.throwIfAborted()
 			const collectionCreated = await this.vectorStore.initialize()
+			if (!collectionCreated) signal.throwIfAborted()
+			const targetIdentity = await this.vectorStore.getCacheIdentity().catch(async (error) => {
+				if (collectionCreated) await this.cacheManager.clearCacheFile(null)
+				throw error
+			})
+			if (!collectionCreated) signal.throwIfAborted()
+			if (collectionCreated || !this.cacheManager.matchesTarget(targetIdentity)) {
+				// Rebuild an unpaired target so rows for files deleted on another target are removed too.
+				if (!collectionCreated) await this.vectorStore.clearCollection()
+				await this.cacheManager.clearCacheFile(targetIdentity)
+			}
 			signal.throwIfAborted()
-			if (collectionCreated) await this.cacheManager.clearCacheFile()
 			await this.vectorStore.markIndexingIncomplete()
 			signal.throwIfAborted()
 			// Capture edits during discovery/parsing without racing the scan's replacements.
@@ -160,6 +170,7 @@ export class CodeIndexOrchestrator {
 			signal.throwIfAborted()
 			if (this._watcherError) throw this._watcherError
 			await this.cacheManager.flush()
+			signal.throwIfAborted()
 			await this.vectorStore.markIndexingComplete()
 			await this.fileWatcher.whenIdle()
 			signal.throwIfAborted()
@@ -237,17 +248,19 @@ export class CodeIndexOrchestrator {
 	public async whenIdle(): Promise<void> {
 		await this._activeRunCompletion
 		await this.fileWatcher.whenIdle()
+		// Clearing reports errors to its caller. Retirement only joins the effect.
+		await this._clearOperation?.catch(() => undefined)
 	}
 
 	/**
 	 * Clears all index data by stopping the watcher, clearing the vector store,
 	 * and resetting the cache file.
 	 */
-	public clearIndexData(): Promise<void> {
+	public clearIndexData(ownsClear: () => boolean = () => true): Promise<void> {
 		if (this._clearOperation) {
 			return this._clearOperation
 		}
-		const operation = this.clearIndexDataExclusive()
+		const operation = this.clearIndexDataExclusive(ownsClear)
 		this._clearOperation = operation
 		const clearOperation = () => {
 			if (this._clearOperation === operation) {
@@ -258,7 +271,7 @@ export class CodeIndexOrchestrator {
 		return operation
 	}
 
-	private async clearIndexDataExclusive(): Promise<void> {
+	private async clearIndexDataExclusive(ownsClear: () => boolean): Promise<void> {
 		this._isClearing = true
 		this._isProcessing = true
 
@@ -266,23 +279,23 @@ export class CodeIndexOrchestrator {
 			this.stopIndexing()
 			await this._activeRunCompletion
 			await this.fileWatcher.whenIdle()
-
-			try {
-				if (this.configManager.isFeatureConfigured) {
-					await this.vectorStore.deleteCollection()
-				} else {
-					console.warn("[CodeIndexOrchestrator] Service not configured, skipping vector collection clear.")
-				}
-			} catch (error: any) {
-				console.error("[CodeIndexOrchestrator] Failed to clear vector collection:", error)
-				this.stateManager.setSystemState("Error", `Failed to clear vector collection: ${error.message}`)
-			}
-
+			if (!ownsClear()) throw new Error(t("embeddings:orchestrator.clearTargetChanged"))
+			await this.vectorStore.deleteCollection()
+			// Once dispatched, complete the matching cache reset before releasing the backend.
 			await this.cacheManager.clearCacheFile()
-
-			if (this.stateManager.state !== "Error") {
-				this.stateManager.setSystemState("Standby", "Index data cleared successfully.")
+			if (ownsClear()) {
+				this.stateManager.setSystemState("Standby", t("embeddings:orchestrator.clearSucceeded"))
 			}
+		} catch (error) {
+			if (ownsClear()) {
+				this.stateManager.setSystemState(
+					"Error",
+					t("embeddings:orchestrator.clearFailed", {
+						errorMessage: error instanceof Error ? error.message : String(error),
+					}),
+				)
+			}
+			throw error
 		} finally {
 			this._isClearing = false
 			this._isProcessing = false

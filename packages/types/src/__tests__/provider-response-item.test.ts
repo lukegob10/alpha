@@ -21,7 +21,12 @@ describe("bounded provider response item metadata", () => {
 		const copy = snapshotProviderResponseItem(source)
 		expect(copy).toEqual(envelope)
 		source.content[0]!.length = 99
-		expect(copy?.content?.[0]).toEqual({ type: "output_text", length: 4, annotations: [], logprobs: [] })
+		expect(copy?.protocol === "openai-responses" && copy.content?.[0]).toEqual({
+			type: "output_text",
+			length: 4,
+			annotations: [],
+			logprobs: [],
+		})
 	})
 
 	it.each([
@@ -32,6 +37,19 @@ describe("bounded provider response item metadata", () => {
 		{ ...envelope, content: [{ type: "output_text", length: 1, annotations: [() => "invalid"] }] },
 	])("ignores invalid optional metadata: %j", (value) => {
 		expect(snapshotProviderResponseItem(value)).toBeUndefined()
+	})
+
+	it("retains bounded VS Code call identity without importing tool arguments", () => {
+		const source = {
+			protocol: "vscode-lm",
+			providerId: "copilot",
+			modelId: "model",
+			modelVersion: "1",
+			callId: "read/7",
+		}
+		expect(snapshotProviderResponseItem({ ...source, arguments: { path: "untrusted" } })).toEqual(source)
+		expect(snapshotProviderResponseItem({ ...source, callId: "" })).toBeUndefined()
+		expect(snapshotProviderResponseItem({ ...source, callId: "/".repeat(32_768) })).toBeUndefined()
 	})
 
 	it("rejects cyclic and deeply nested provider metadata", () => {

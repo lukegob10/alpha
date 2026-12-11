@@ -33,6 +33,7 @@ interface CommandPattern {
 const parsedStatusByEvent = new WeakMap<MessageEvent, ReturnType<typeof commandExecutionStatusSchema.safeParse>>()
 
 interface CommandExecutionProps {
+	taskId?: string
 	executionId: string
 	executionStatus?: CommandExecutionStatus
 	executionOutput?: string
@@ -47,6 +48,7 @@ interface CommandExecutionProps {
 }
 
 export const CommandExecution = ({
+	taskId,
 	executionId,
 	executionStatus,
 	executionOutput,
@@ -59,13 +61,7 @@ export const CommandExecution = ({
 	workingDirectory,
 	pathApproval,
 }: CommandExecutionProps) => {
-	const {
-		currentTaskId,
-		allowedCommands = [],
-		deniedCommands = [],
-		setAllowedCommands,
-		setDeniedCommands,
-	} = useShellState()
+	const { allowedCommands = [], deniedCommands = [], setAllowedCommands, setDeniedCommands } = useShellState()
 
 	const { command, output: parsedOutput } = useMemo(() => parseCommandAndOutput(text), [text])
 
@@ -78,6 +74,10 @@ export const CommandExecution = ({
 	const [streamedStatus, setStatus] = useState<CommandExecutionStatus | null>(null)
 	// The host transcript owns status across folding, navigation, task switches and reload.
 	const status = executionStatus ?? streamedStatus
+	const stopExecutionId =
+		status?.status === "started" && (!status.taskId || status.taskId === taskId)
+			? status.processExecutionId
+			: undefined
 
 	// The command's output can either come from the text associated with the
 	// task message (this is the case for completed commands) or from the
@@ -155,7 +155,7 @@ export const CommandExecution = ({
 				if (result.success) {
 					const data = result.data
 
-					if (data.executionId !== executionId || (data.taskId && data.taskId !== currentTaskId)) {
+					if (data.executionId !== executionId || (data.taskId && data.taskId !== taskId)) {
 						return
 					}
 
@@ -173,7 +173,7 @@ export const CommandExecution = ({
 				}
 			}
 		},
-		[executionId, currentTaskId],
+		[executionId, taskId],
 	)
 
 	useEvent("message", onMessage)
@@ -273,21 +273,24 @@ export const CommandExecution = ({
 										{t("chat:commandExecution.pid", { pid: status.pid })}
 									</div>
 								)}
-								<StandardTooltip content={t("chat:commandExecution.abort")}>
-									<Button
-										variant="ghost"
-										size="icon"
-										aria-label={t("chat:commandExecution.abortCommand")}
-										onClick={() =>
-											vscode.postMessage({
-												type: "terminalOperation",
-												terminalOperation: "abort",
-												...(currentTaskId ? { taskId: currentTaskId } : {}),
-											})
-										}>
-										<OctagonX className="size-4" />
-									</Button>
-								</StandardTooltip>
+								{taskId && stopExecutionId && (
+									<StandardTooltip content={t("chat:commandExecution.abort")}>
+										<Button
+											variant="ghost"
+											size="icon"
+											aria-label={t("chat:commandExecution.abortCommand")}
+											onClick={() =>
+												vscode.postMessage({
+													type: "terminalOperation",
+													terminalOperation: "abort",
+													taskId,
+													terminalOperationExecutionId: stopExecutionId,
+												})
+											}>
+											<OctagonX className="size-4" />
+										</Button>
+									</StandardTooltip>
+								)}
 							</div>
 						)}
 					</div>

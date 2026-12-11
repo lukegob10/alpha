@@ -122,6 +122,28 @@ describe("terminal output receipts", () => {
 		retry.commit()
 	})
 
+	it("retains the rendered tail of a split escape across trim and an uncommitted receipt", () => {
+		const process = makeVscodeProcess()
+		Reflect.set(process, "fullOutput", "abc\x1b[31m")
+		setVscodeStreamClosed(process, true)
+		process.emit("completed")
+		for (const page of ["abc", "\x1b[31"]) {
+			const receipt = process.captureUnretrievedOutput(4, true)
+			expect(receipt.output).toBe(page)
+			expect(receipt.hasMoreOutput).toBe(true)
+			receipt.commit()
+		}
+
+		process.trimRetrievedOutput()
+		expect(process.hasUnretrievedOutput()).toBe(true)
+		const tail = process.captureUnretrievedOutput(4, true)
+		expect(tail.output).toBe("m")
+		expect(tail.hasMoreOutput).toBe(false)
+		tail.release()
+		expect(process.getUnretrievedOutput()).toBe("m")
+		expect(process.hasUnretrievedOutput()).toBe(false)
+	})
+
 	it("returns an empty non-reserving receipt for a zero character budget", () => {
 		const process = makeExecaProcess()
 		;(process as any).fullOutput = "output"

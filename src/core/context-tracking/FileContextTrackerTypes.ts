@@ -11,8 +11,8 @@ export const fileMetadataEntrySchema = z.object({
 	path: z.string(),
 	record_state: z.enum(["active", "stale"]),
 	record_source: recordSourceSchema,
-	alpha_read_date: z.number().nullable(),
-	alpha_edit_date: z.number().nullable(),
+	alpha_read_date: z.number().nullish(),
+	alpha_edit_date: z.number().nullish(),
 	user_edit_date: z.number().nullable().optional(),
 })
 

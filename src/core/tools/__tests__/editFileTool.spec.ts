@@ -433,6 +433,8 @@ describe("editFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: rawBaseline },
+				undefined,
+				undefined,
 			)
 			expect(mockedFsReadFile).toHaveBeenCalledOnce()
 			expect(mockHandleError).toHaveBeenCalledWith("edit_file", staleError)
@@ -620,6 +622,8 @@ describe("editFileTool", () => {
 					true,
 					1000,
 					{ exists: true, content: testFileContent },
+					undefined,
+					undefined,
 				)
 				expect(mockTask.diffViewProvider.saveChanges).not.toHaveBeenCalled()
 				expect(mockTask.diffViewProvider.reset).toHaveBeenCalledOnce()
@@ -790,6 +794,8 @@ describe("editFileTool", () => {
 			true,
 			1000,
 			{ exists: true, content: `\uFEFFLine 1${eol}Line 2${eol}Line 3` },
+			undefined,
+			undefined,
 		)
 	})
 
@@ -824,6 +830,8 @@ describe("editFileTool", () => {
 				false,
 				0,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		},
 	)
@@ -846,6 +854,8 @@ describe("editFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: contentWithCRLF },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -871,6 +881,8 @@ describe("editFileTool", () => {
 				false,
 				0,
 				{ exists: true, content: contentWithCRLF },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -892,6 +904,8 @@ describe("editFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: "Line 1\nLine 2\nLine 3" },
+				undefined,
+				undefined,
 			)
 		})
 	})
@@ -915,6 +929,8 @@ describe("editFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: "start\nif (true) {\n\treturn 1\n}\nend" },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -936,6 +952,8 @@ describe("editFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: "Line 1\n\tLine 2\nLine 3" },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -957,6 +975,8 @@ describe("editFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: "Line 1\nLine 2\nLine 3" },
+				undefined,
+				undefined,
 			)
 		})
 	})

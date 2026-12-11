@@ -8,6 +8,12 @@ import { TicketStore } from "../TicketStore"
 
 const notifications = vi.hoisted(() => new Map<string, (event: "rename" | "change", filename: string | null) => void>())
 
+function deferred() {
+	let resolve!: () => void
+	const promise = new Promise<void>((done) => (resolve = done))
+	return { promise, resolve }
+}
+
 vi.mock("fs/promises", async (importOriginal) => {
 	const original = await importOriginal<typeof import("fs/promises")>()
 	return { ...original, readFile: vi.fn(original.readFile) }
@@ -42,6 +48,21 @@ describe("ticket mention search", () => {
 		notifications.clear()
 		vi.restoreAllMocks()
 		await fs.rm(home, { recursive: true, force: true })
+	})
+
+	it("resolves an exact padded Markdown reference across mentions, lists and filtered exports", async () => {
+		const ticket = await store.create({ name: "Padded reference" })
+		const file = await store.markdownPath(ticket.id)
+		const raw = (await fs.readFile(file, "utf8")).replace("reference: PRO-01", "reference: PRO-0001")
+		await fs.writeFile(file, raw)
+		const query = "pro number 1"
+		expect((await store.read(query)).id).toBe(ticket.id)
+		expect((await store.search(query)).map((entry) => entry.id)).toEqual([ticket.id])
+		expect((await store.list({ query })).tickets.map((entry) => entry.id)).toEqual([ticket.id])
+		expect((await store.exportTickets({ filter: { query } })).map((entry) => entry.path)).toEqual([
+			`backlog/${ticket.id}.md`,
+		])
+		expect(await fs.readFile(file, "utf8")).toBe(raw)
 	})
 
 	async function seed(count: number, status: TicketStatus = "backlog") {
@@ -117,6 +138,44 @@ describe("ticket mention search", () => {
 		expect(await store.search("backend")).toHaveLength(3)
 		expect(await store.search("cleanup")).toHaveLength(3)
 		expect(reads).not.toHaveBeenCalled()
+	})
+
+	it("checks notifications received before a second warm search joins an earlier check", async () => {
+		await seed(2)
+		const [first, second] = await store.search("backend")
+		vi.mocked(watch).mock.results.at(-1)!.value.close()
+		const ticketFile = (id: string) => path.join(store.directory, "backlog", `${id}.md`)
+		const firstFile = ticketFile(first.id)
+		const secondFile = ticketFile(second.id)
+		const checkingFirst = deferred()
+		const releaseFirst = deferred()
+		const lstat = fs.lstat
+		vi.spyOn(fs, "lstat").mockImplementation(async (file, options) => {
+			if (file === firstFile) {
+				checkingFirst.resolve()
+				await releaseFirst.promise
+			}
+			return lstat(file, options)
+		})
+
+		notify(firstFile)
+		const firstSearch = store.search(first.reference!)
+		await checkingFirst.promise
+		await fs.writeFile(secondFile, (await fs.readFile(secondFile, "utf8")).replace(second.name, "Second revision"))
+		notify(secondFile)
+		const admitted = deferred()
+		const { signal } = new AbortController()
+		const addEventListener = signal.addEventListener.bind(signal)
+		vi.spyOn(signal, "addEventListener").mockImplementation((...args) => {
+			addEventListener(...args)
+			admitted.resolve()
+		})
+		const secondSearch = store.search(second.reference!, signal)
+		await admitted.promise
+		releaseFirst.resolve()
+		const [firstResults, secondResults] = await Promise.all([firstSearch, secondSearch])
+		expect(firstResults).toMatchObject([{ id: first.id, name: first.name }])
+		expect(secondResults).toMatchObject([{ id: second.id, name: "Second revision" }])
 	})
 
 	it("checks status moves and deletions before delayed native notifications arrive", async () => {

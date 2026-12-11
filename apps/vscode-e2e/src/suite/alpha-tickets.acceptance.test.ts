@@ -408,6 +408,7 @@ suite("Alpha Tickets eager tool acceptance", function () {
 		type LinkedTask = {
 			taskId: string
 			taskAsk?: { ask?: string; partial?: boolean }
+			getTaskApiConfigName(): Promise<string | undefined>
 			abortTask(): Promise<void>
 			approveAsk(): void
 			waitForTermination(): Promise<void>
@@ -441,6 +442,7 @@ suite("Alpha Tickets eager tool acceptance", function () {
 		const directory = await fs.mkdtemp(path.join(workspace, "ticket-workflow-"))
 		const relative = path.relative(workspace, directory).replaceAll("\\", "/")
 		const skillName = featureSkillName(directory)
+		const profileName = `Owned Ticket repair ${skillName}`
 		const skillDirectory = path.join(workspace, ".alpha", "skills", skillName)
 		const before = "module.exports.total = (values) => values.reduce((sum, value) => sum + value)\n"
 		const after = "module.exports.total = (values) => values.reduce((sum, value) => sum + value, 0)\n"
@@ -452,6 +454,7 @@ suite("Alpha Tickets eager tool acceptance", function () {
 		const linkedTasks: string[] = []
 		const original = api.getConfiguration()
 		let registration: LinkedTask | undefined
+		let profileId: string | undefined
 		const model: FeatureScriptedAI = new FeatureScriptedAI(async (request) => {
 			assert.ok(activeTicket && store)
 			if (request.ordinal === 1) return { name: "read_ticket", arguments: { id: activeTicket.id } }
@@ -559,6 +562,12 @@ suite("Alpha Tickets eager tool acceptance", function () {
 					writeDelayMs: 0,
 				},
 			)
+			// The Ticket action starts its own task with the active saved profile.
+			profileId = await api.createProfile(profileName, {
+				apiProvider: "fake-ai",
+				fakeAi: model,
+			})
+			assert.ok(profileId)
 			await internals.sidebarProvider.getSkillsManager().refreshSkills()
 			await panel.open()
 			await panel.receive({ type: "ticketsReady" })
@@ -583,6 +592,9 @@ suite("Alpha Tickets eager tool acceptance", function () {
 			const taskId = linked.linkedTaskIds.at(-1)
 			assert.ok(taskId, "The real work action must persist linkage before the first model request")
 			linkedTasks.push(taskId)
+			const task = internals.sidebarProvider.getLiveTask(taskId)
+			assert.ok(task)
+			assert.equal(await task.getTaskApiConfigName(), profileName)
 			await waitFor(
 				() => {
 					model.assertHealthy()
@@ -593,8 +605,6 @@ suite("Alpha Tickets eager tool acceptance", function () {
 					description: "the linked Ticket repair and stale-write recovery",
 				},
 			)
-			const task = internals.sidebarProvider.getLiveTask(taskId)
-			assert.ok(task)
 			if (task.taskAsk?.ask === "completion_result") task.approveAsk()
 			await task.waitForTermination()
 			await task.flushApiConversationHistoryPersistence()
@@ -678,6 +688,7 @@ suite("Alpha Tickets eager tool acceptance", function () {
 				}
 			panel.panel?.dispose()
 			await api.clearCurrentTask()
+			if (profileId) await api.deleteProfile(profileName)
 			await api.setConfiguration(original)
 			model.dispose()
 			await fs.rm(skillDirectory, { recursive: true, force: true })

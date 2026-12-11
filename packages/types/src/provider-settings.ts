@@ -9,6 +9,7 @@ import {
 } from "./model.js"
 import { codebaseIndexProviderSchema } from "./codebase-index.js"
 import {
+	vertexDefaultModelId,
 	vertexModels,
 	vscodeLlmModels,
 	openAiNativeModels,
@@ -446,11 +447,12 @@ export const getApiProtocol = (provider: ProviderName | undefined, modelId?: str
 		const route = getBedrockModelRoute(modelId === undefined ? bedrockDefaultModelId : modelId.trim())
 		return route === "anthropic-messages" ? "anthropic" : "openai"
 	}
-	if (provider === "anthropic" || (provider === "vertex" && modelId && modelId.toLowerCase().includes("claude"))) {
-		return "anthropic"
+	if (provider === "vertex") {
+		const routeModelId = modelId?.trim() || vertexDefaultModelId
+		return routeModelId.toLowerCase().includes("claude") ? "anthropic" : "openai"
 	}
 
-	return "openai"
+	return provider === "anthropic" ? "anthropic" : "openai"
 }
 
 export const MODELS_BY_PROVIDER: Record<

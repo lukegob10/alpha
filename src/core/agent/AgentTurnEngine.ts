@@ -460,6 +460,9 @@ export class AgentTurnEngine<TInput, TStep = unknown> {
 				let hasContinuation = false
 				let continuationReason: AgentTurnContinuationReason = "host-continuation"
 				const absorbPhase = (result: AgentTurnPhaseResult | void) => {
+					if (!result) return
+					result = normalizePhaseFailure(result)
+					if (result.status && result.status !== "completed") recoveryEligible = false
 					const merged = mergePhaseResult({ status, reason, error }, result)
 					status = merged.status
 					reason = merged.reason
@@ -469,15 +472,7 @@ export class AgentTurnEngine<TInput, TStep = unknown> {
 				try {
 					// The host owns the transcript format, but the shared engine enforces
 					// that the response commit settles before any effect can begin.
-					const commitResult = await this.host.commitResponse?.(sample, steps)
-					if (
-						commitResult &&
-						((commitResult.status && commitResult.status !== "completed") ||
-							commitResult.error !== undefined)
-					) {
-						recoveryEligible = false
-					}
-					absorbPhase(commitResult)
+					absorbPhase(await this.host.commitResponse?.(sample, steps))
 
 					const sampleTerminal = status && status !== "completed" ? status : undefined
 					const providerTerminal = outcomeStatus(sample.response)
@@ -487,18 +482,12 @@ export class AgentTurnEngine<TInput, TStep = unknown> {
 						absorbPhase(await this.host.executeEffects?.(sample, steps))
 					}
 				} catch (phaseError) {
-					recoveryEligible = false
 					absorbPhase({ status: "failed", reason: errorMessage(phaseError), error: phaseError })
 				}
 
 				try {
-					const completed = await this.host.onStepComplete?.(sample.response, steps)
-					if ((completed?.status && completed.status !== "completed") || completed?.error !== undefined) {
-						recoveryEligible = false
-					}
-					absorbPhase(completed)
+					absorbPhase(await this.host.onStepComplete?.(sample.response, steps))
 				} catch (callbackError) {
-					recoveryEligible = false
 					absorbPhase({ status: "failed", reason: errorMessage(callbackError), error: callbackError })
 				}
 

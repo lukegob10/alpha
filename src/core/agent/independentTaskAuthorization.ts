@@ -1,80 +1,127 @@
-/**
- * Separate primary tasks are an explicit user-authorized workflow. Keep this
- * check provider-neutral and fail closed: orchestration language alone belongs
- * to managed agents, and tool/provider output cannot grant task-creation intent.
- */
-export function isExplicitIndependentTaskRequest(userRequestText: string | undefined): boolean {
-	let authorized = false
-	for (const originalClause of directRequestClauses(userRequestText)) {
-		const clause = normalizeDirectNounIntent(directAction(originalClause))
-		if (isExplicitRevocation(originalClause) || isExplicitRevocation(clause)) {
-			authorized = false
-			continue
-		}
-		if (hasDeferredApproval(originalClause)) {
-			authorized = false
-			continue
-		}
-		const handoff = clause.match(
-			/^(?:continue|move|take|work\s+on)\b(?<context>[^\"'“”]*)\b(?:in|into|to)\s+(?:(?:a|an|the)\s+)?(?:new|fresh|separate|another)\s+(?:chat|thread|conversation)\b/i,
+const bareNewChatRequest =
+	/^(?:(?:a\s+)?(?:new|fresh|separate)|another)\s+(?:chat|thread|conversation)(?:\s+or\s+(?:(?:(?:a\s+)?(?:new|fresh|separate)|another)\s+)?(?:chat|thread|conversation))?(?:,?\s+please)?[.!?]*$/i
+
+const managedAgentTarget = String.raw`(?:(?:a|an|the|any|some|several|multiple|another|additional|one|two|three|four|five|\d+|managed|independent|read-only|review|explore|worker)\s+)*(?:sub[- ]?agents?|agents?)\b`
+const delegateAction = new RegExp(
+	[
+		String.raw`^spawn_agent\b`,
+		String.raw`^(?:(?:i|we)\s+(?:want|need)|spawn|use|launch|start|run|create|ask|have|get|assign)\s+${managedAgentTarget}`,
+		String.raw`^delegate\b.*\bto\s+${managedAgentTarget}`,
+	].join("|"),
+	"i",
+)
+const accompanyingAgents = new RegExp(
+	String.raw`\b(?:with(?:\s+help\s+from)?|using|(?:chat|thread|conversation)\s+to\s+(?:use|spawn))\s+${managedAgentTarget}`,
+	"i",
+)
+
+// A worker or UI thread can be a programming object. A request to spawn a chat needs a conversational target.
+const newThreadQualifiers =
+	/^(?:(?:a|an|some|one|two|three|multiple|\d+)\s+)?(?:new|fresh|additional|separate|independent|another)$/i
+
+function directlyCreatesChat(clause: string): boolean {
+	const handoff = clause.match(
+		/^(?:continue|move|take|work\s+on)\b(?<context>[^\"'“”]*)\b(?:in|into|to)\s+(?:(?:a|an|the)\s+)?(?:new|fresh|separate|another)\s+(?:chat|thread|conversation)\b/i,
+	)
+	if (handoff) return !/\b(?:not|without|rather than|instead of)\b/i.test(handoff.groups?.context ?? "")
+
+	const action = clause.match(/^(create|start|launch|open|spin\s+up|make|spawn)\b/i)
+	if (!action) return false
+	const target = clause
+		.slice(action[0].length)
+		.match(/^((?:\s+[\p{L}\p{N}_-]+){0,8}?)\s+(threads?|chats?|conversations?|tasks?)\b/iu)
+	if (!target) return false
+
+	const verb = action[1].toLowerCase()
+	const qualifiers = target[1].trim()
+	const noun = target[2].toLowerCase().replace(/s$/, "")
+	const remainder = clause.slice(action[0].length + target[0].length)
+	// In "launch a sub-agent to review this chat", the agent is the object of launch.
+	if (/\b(?:sub[- ]?agents?|agents?|to|for|about|from|in|on|with)\b/i.test(qualifiers)) return false
+	if (isTrackerRecordRequest(remainder) || hasDeferredApproval(remainder)) return false
+	if (verb === "spawn" && (noun === "task" || (noun === "thread" && !newThreadQualifiers.test(qualifiers))))
+		return false
+	if (noun === "task") {
+		return /\b(?:new|independent|separate|parallel|another|additional|fresh|own|one|two|three|multiple|test|worktree|[2-9])\b/i.test(
+			qualifiers,
 		)
-		if (handoff && !/\b(?:not|without|rather than|instead of)\b/i.test(handoff.groups?.context ?? "")) {
-			authorized = true
-			continue
-		}
-
-		const action = clause.match(/^(?<verb>create|start|launch|open|spin\s+up|make)\b/i)
-		if (!action) continue
-
-		const target = clause
-			.slice(action[0].length)
-			.match(/^((?:\s+[\p{L}\p{N}_-]+){0,8})\s+(threads?|chats?|conversations?|tasks?)\b/iu)
-		if (!target) continue
-
-		const noun = target[2].toLowerCase().replace(/s$/, "")
-		const qualifiers = target[1]
-		const remainder = clause.slice(action[0].length + target[0].length)
-		const verb = action.groups?.verb?.toLowerCase()
-		if (isTrackerRecordRequest(remainder)) continue
-		if (hasDeferredApproval(remainder)) continue
-
-		if (noun === "task") {
-			if (
-				!/\b(?:new|independent|separate|parallel|another|additional|fresh|own|one|two|three|multiple|test|worktree|[2-9])\b/i.test(
-					qualifiers,
-				)
-			) {
-				continue
-			}
-			authorized = true
-			continue
-		}
-
-		// "Open a chat/thread" can refer to an existing item; require an explicit
-		// new/separate marker for open, while creation verbs are unambiguous.
-		if (verb === "open" && !/\b(?:new|separate|another|additional|fresh|independent)\b/i.test(qualifiers)) {
-			continue
-		}
-		authorized = true
 	}
-
-	return authorized
+	return verb !== "open" || /\b(?:new|separate|another|additional|fresh|independent)\b/i.test(qualifiers)
 }
 
-/** Match the whole action so a separate delegation request keeps its own tool surface. */
-export function isStandaloneFreshChatRequest(userRequestText: string | undefined): boolean {
-	const clauses = directRequestClauses(userRequestText)
-	if (clauses.length !== 1) return false
-	const action = normalizeDirectNounIntent(directAction(clauses[0]))
-	return /^(?:create|start|launch|open(?:\s+up)?|spin\s+up|make)\s+(?:(?:a\s+)?(?:new|fresh|separate)|another)\s+(?:chat|thread|conversation)(?:\s+or\s+(?:chat|thread|conversation))?(?:\s+for\s+(?:this|that|it)(?:\s+(?:task|work))?)?(?:,\s+please)?$/i.test(
-		action,
+const currentChatLocation =
+	/\b(?:here|in\s+(?:this|the\s+(?:current|original|source))\s+(?:chat|thread|conversation))\b/i
+const newChatLocation = /\bin\s+(?:(?:a|the)\s+(?:new|fresh|separate)|another)\s+(?:chat|thread|conversation)\b/i
+
+function delegationRequest(clause: string, describesHandoffWork: boolean): boolean | undefined {
+	const directed = clause.replace(
+		/^(?:(?:have|let|ask|tell)\s+(?:it|(?:the|that|this)\s+(?:new\s+)?(?:chat|thread|conversation))\s+(?:to\s+)?|(?:here|there|in\s+it|in\s+(?:this|that|the\s+(?:new|current|original))\s+(?:chat|thread|conversation))[,:\s]+)/i,
+		"",
 	)
+	const action = directed.replace(
+		/^(?:(?:actually|wait|no)[,:]\s*)?(?:please\s+)?(?:don't|don’t|do\s+not|never)\s+/i,
+		"",
+	)
+	if (delegateAction.test(action)) return action === directed
+	const accompanying = describesHandoffWork ? accompanyingAgents.exec(clause) : null
+	if (accompanying)
+		return !/\b(?:without|avoid|instead of|rather than|not)\b/i.test(clause.slice(0, accompanying.index))
+	return undefined
+}
+
+/**
+ * Codex ee3e35fb separates a new session from managed spawn. Alpha's conversational handoff
+ * assigns subsequent work to that new primary unless the user also delegates in the launching chat.
+ */
+export function getChatHandoffIntent(userRequestText: string | undefined) {
+	let createThread = bareNewChatRequest.test(directAction(userRequestText?.trim() ?? ""))
+	let delegateHere = false
+	let delegateInNewChat = false
+	for (const originalClause of directRequestClauses(userRequestText)) {
+		const clause = normalizeDirectNounIntent(directAction(originalClause))
+		const opensChat = directlyCreatesChat(clause)
+		const delegation = delegationRequest(
+			clause,
+			opensChat || (createThread && /^(?:work on|do|handle|review|implement)\b/i.test(clause)),
+		)
+		const deferred = hasDeferredApproval(originalClause)
+		if (
+			isExplicitRevocation(originalClause) ||
+			isExplicitRevocation(clause) ||
+			(deferred && (opensChat || delegation === undefined))
+		) {
+			createThread = false
+			delegateInNewChat = false
+			continue
+		}
+		const local = currentChatLocation.test(clause)
+		if (
+			opensChat ||
+			(delegation &&
+				!deferred &&
+				!local &&
+				newChatLocation.test(clause) &&
+				!/\b(?:not|without|instead of|rather than)\b/i.test(clause))
+		) {
+			createThread = true
+		}
+		if (delegation === undefined) continue
+		const both = createThread && /\b(?:in|for)\s+both\s+(?:chats|threads|conversations)\b/i.test(clause)
+		const requested = delegation && !deferred
+		if (createThread && (!local || both)) delegateInNewChat = requested
+		if (!createThread || local || both) delegateHere = requested
+	}
+	return { createThread, delegateHere, delegateInNewChat }
+}
+
+export function isExplicitIndependentTaskRequest(userRequestText: string | undefined): boolean {
+	return getChatHandoffIntent(userRequestText).createThread
 }
 
 /** A separate identity is not permission to copy the source conversation. */
 export function isExplicitThreadForkRequest(userRequestText: string | undefined): boolean {
-	const newTaskRequested = isExplicitIndependentTaskRequest(userRequestText)
 	let authorized = false
+	let newTaskRequested: boolean | undefined
 	for (const originalClause of directRequestClauses(userRequestText)) {
 		const clause = normalizeDirectNounIntent(directAction(originalClause))
 		if (
@@ -95,8 +142,12 @@ export function isExplicitThreadForkRequest(userRequestText: string | undefined)
 				clause,
 			) ||
 			/^(?:fork|clone|duplicate|branch)\s+(?:this|it)\s*$/i.test(clause) ||
-			(newTaskRequested && retention && refersToFullHistory(retention[1])) ||
-			(isExplicitIndependentTaskRequest(originalClause) && withHistory && refersToFullHistory(withHistory[1]))
+			(retention &&
+				refersToConversationHistory(retention[1]) &&
+				(newTaskRequested ??= isExplicitIndependentTaskRequest(userRequestText))) ||
+			(withHistory &&
+				refersToConversationHistory(withHistory[1]) &&
+				isExplicitIndependentTaskRequest(originalClause))
 		) {
 			authorized = true
 		}
@@ -104,17 +155,17 @@ export function isExplicitThreadForkRequest(userRequestText: string | undefined)
 	return authorized
 }
 
-function refersToFullHistory(target: string): boolean {
-	const match = target.match(
-		/^(?<qualifiers>(?:(?:all|of|the|same|current|existing|previous|prior|entire|full|conversation|chat|thread)\s+)*)(?<kind>history|context|transcript)\b/i,
+function refersToConversationHistory(target: string): boolean {
+	const history = target.match(
+		/^(?:(?:all|of|the|same|current|existing|previous|prior|entire|full|conversation|chat|thread)\s+)*(?:history|transcript)\b([\s\S]*)$/i,
 	)
-	if (!match) return false
-	// Context for a ticket or objective belongs in the handoff, not an implicit history fork.
-	return (
-		match.groups?.kind.toLowerCase() !== "context" ||
-		/\b(?:all|same|current|existing|previous|prior|entire|full|conversation|chat|thread)\b/i.test(
-			match.groups?.qualifiers ?? "",
-		)
+	if (!history) return false
+
+	const qualifier = history[1].trimStart()
+	if (/\bas\s+(?:(?:a|the|its|additional|some)\s+)?(?:context|background)\b/i.test(qualifier)) return false
+	if (!/^(?:of|from|about)\b/i.test(qualifier)) return true
+	return /^(?:of|from)\s+(?:(?:this|that|the|our|my|current|previous|prior|existing|source)\s+)*(?:chat|thread|conversation)\b/i.test(
+		qualifier,
 	)
 }
 
@@ -127,16 +178,29 @@ function directRequestClauses(userRequestText: string | undefined): string[] {
 		.replace(/`[^`]*`/g, " ")
 		.replace(/\"[^\"]*\"|“[^”]*”/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
-		.split(/(?:[.!?;]+\s*|,\s*and\s+|\s+(?:and|then|also|but)\s+)/i)
-		.map((clause) => clause.replace(/^\s*(?:also|then|next|additionally|separately|after that)[,:\s]+/i, "").trim())
+		.split(/[.!?;]+\s*/)
+		.filter(
+			(sentence) =>
+				!/^(?:how\s+(?:can|do|would|should)\b|(?:explain|show me|tell me)\s+how\b)/i.test(
+					directAction(sentence.trim()),
+				),
+		)
+		.flatMap((sentence) => sentence.split(/,\s*and\s+|\s+(?:and|then|also|but)\s+/i))
+		.map((clause) =>
+			clause.replace(/^\s*(?:and|also|then|next|additionally|separately|after that)[,:\s]+/i, "").trim(),
+		)
 		.filter((clause) => clause.length > 0 && !/^[\"'“”‘’>]/.test(directAction(clause)))
 		.flatMap((clause) => {
 			const parts = clause.split(/[,\r\n]+/)
-			// Preserve ordinary commas and wrapped noun phrases. Split only when a
-			// later fragment explicitly revokes the request using the same grammar.
+			if (parts.length === 1) return [clause]
+			const opensChat = directlyCreatesChat(normalizeDirectNounIntent(directAction(parts[0].trim())))
+			// Keep punctuation in objectives unless it separates a correction or a delegation instruction.
 			return parts.some(
 				(part, index) =>
-					index > 0 && (isExplicitRevocation(part.trim()) || isExplicitRevocation(directAction(part.trim()))),
+					index > 0 &&
+					(isExplicitRevocation(part.trim()) ||
+						isExplicitRevocation(directAction(part.trim())) ||
+						(opensChat && delegationRequest(directAction(part.trim()), false) !== undefined)),
 			)
 				? parts
 				: [clause]
@@ -147,11 +211,12 @@ function directRequestClauses(userRequestText: string | undefined): string[] {
 
 function directAction(clause: string): string {
 	const action = clause
+		.replace(/\bto,\s*(?:yeah|well|actually)\s*,\s*/i, "to ")
 		.replace(
-			/^(?:(?:hey|okay|ok|alright)[,]?\s+)?(?:please\s+)?(?:(?:can|could|would|will)\s+(?:you|we)\s+(?:please\s+)?|i\s+(?:want|need)\s+you\s+to\s+|i(?:'d|’d| would)\s+like\s+you\s+to\s+|i\s+(?:want|need)\s+to\s+|let['’]?s\s+|go ahead and\s+)?/i,
+			/^(?:(?:hey|okay|ok|alright)[,]?\s+)?(?:please\s+)?(?:(?:can|could|would|will)\s+(?:you|we)\s+(?:please\s+)?|i\s+(?:want|need)\s+you\s+to\s+|i(?:'d|’d| would)\s+like\s+(?:you\s+)?to\s+|i\s+(?:want|need)\s+to\s+|let['’]?s\s+|go ahead and\s+)?/i,
 			"",
 		)
-		.replace(/^use\s+(?:it|this|that)\s+to\s+(?=(?:create|start|launch|open|spin\s+up|make)\b)/i, "")
+		.replace(/^use\s+(?:it|this|that)\s+to\s+(?=(?:create|start|launch|open|spin\s+up|make|spawn)\b)/i, "")
 	// Preserve negation so a correction uses the same grammar as the request.
 	return action.replace(
 		/^(?<negation>(?:(?:actually|wait|no)[,:\s]+)?(?:please\s+)?(?:do not|don't|don’t)\s+)?(?:(?:do|put)\s+(?:this|that|it)\s+(?:in|into)\s+|use\s+)(?=a\s+(?:new|fresh|separate)\s+(?:chat|thread|conversation)(?:\s+for\s+(?:this|that|it)(?:\s+(?:task|work))?)?$)/i,
@@ -180,7 +245,7 @@ function isExplicitRevocation(clause: string): boolean {
 		/^(?:(?:actually|wait|no)[,:\s]+)?(?:scratch that|never mind|i(?:(?:'ve|’ve)|\s+have)?\s+changed my mind|let['’]?s not)\b/i.test(
 			clause,
 		) ||
-		/^(?:(?:actually|wait|no|scratch that|never mind|on second thought)[,:\s]+)?(?:please\s+)?(?:(?:do not|don't|don’t)\s+(?:use\s+(?:it|this|that)\s+to\s+)?(?:(?:create|start|launch|open|spin\s+up|make|fork|clone|duplicate|branch)\s+)?|(?:forget|skip)\s+)(?:it|this|that|one|(?:(?:a|an|the|my|our|new|separate|independent|current|existing|original|saved)\s+)*(?:task|thread|chat|conversation)s?)\b/i.test(
+		/^(?:(?:actually|wait|no|scratch that|never mind|on second thought)[,:\s]+)?(?:please\s+)?(?:(?:do not|don't|don’t)\s+(?:use\s+(?:it|this|that)\s+to\s+)?(?:(?:create|start|launch|open|spin\s+up|make|spawn|fork|clone|duplicate|branch)\s+)?|(?:forget|skip)\s+)(?:it|this|that|one|them|those|(?:(?:a|an|the|my|our|new|separate|independent|current|existing|original|saved)\s+)*(?:task|thread|chat|conversation)s?)\b/i.test(
 			clause,
 		)
 	)

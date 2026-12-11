@@ -3,7 +3,7 @@ import * as path from "path"
 
 import { z } from "zod"
 
-import type { CampaignConfig } from "./types"
+import type { CampaignConfig, CampaignState } from "./types"
 
 const commandSchema = z.object({
 	id: z
@@ -50,9 +50,58 @@ export const campaignConfigSchema = z.object({
 	model: z.object({ enabled: z.literal(false) }),
 })
 
+const digest = z.string().regex(/^[a-f0-9]{64}$/)
+const timestamp = z.iso.datetime({ offset: true })
+const commandArtifactSchema = z.looseObject({
+	id: commandSchema.shape.id,
+	command: commandSchema.shape.command,
+	args: z.array(z.string()),
+	cwd: z.string().min(1),
+	startedAt: timestamp,
+	finishedAt: timestamp,
+	durationMs: z.number().nonnegative(),
+	exitCode: z.int().nullable(),
+	status: z.enum(["passed", "failed", "timed_out", "infrastructure_error"]),
+	stdoutArtifact: z.string().min(1),
+	stderrArtifact: z.string().min(1),
+	stdoutDigest: digest,
+	stderrDigest: digest,
+	stdoutBytes: z.int().nonnegative(),
+	stderrBytes: z.int().nonnegative(),
+	outputTruncated: z.boolean(),
+	error: z.string().optional(),
+})
+
+export const campaignStateSchema = z.looseObject({
+	version: z.literal(1),
+	id: campaignConfigSchema.shape.id,
+	configDigest: digest,
+	status: z.enum(["created", "running", "paused", "completed", "budget_exhausted", "failed", "cancelled"]),
+	createdAt: timestamp,
+	updatedAt: timestamp,
+	attempts: z.array(
+		z.looseObject({
+			id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+			status: z.enum([
+				"running",
+				"passed",
+				"validation_failed",
+				"budget_exhausted",
+				"infrastructure_error",
+				"cancelled",
+			]),
+			startedAt: timestamp,
+			finishedAt: timestamp.optional(),
+			durationMs: z.number().nonnegative().optional(),
+			commands: z.array(commandArtifactSchema),
+			reason: z.string().optional(),
+		}),
+	),
+}) satisfies z.ZodType<CampaignState>
+
 export async function loadCampaignConfig(configPath: string): Promise<CampaignConfig> {
 	const raw = await fs.readFile(configPath, "utf8")
-	return campaignConfigSchema.parse(JSON.parse(raw)) as CampaignConfig
+	return campaignConfigSchema.parse(JSON.parse(raw))
 }
 
 export function resolveContainedPath(root: string, candidate: string): string {

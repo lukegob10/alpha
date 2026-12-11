@@ -1,15 +1,22 @@
 {
 	"navigateCode": {
 		"definition": "Find the symbol definition in this workspace",
-		"references": "Find symbol references in this workspace"
+		"references": "Find symbol references in this workspace",
+		"invalidArguments": "Supply an operation of definition or references, a file path, and a one-based line and column."
 	},
 	"mcpElicitation": {
 		"question": "MCP server {{serverName}} requests information: {{message}}\nReply with a JSON object matching this form, or cancel to withhold the information:\n{{schema}}"
 	},
 	"approvalDetails": "{{toolName}}: review the complete action in the tool details ({{length}} characters).",
 	"customToolMissingMode": "Custom tools require a captured task mode.",
+	"customToolInvalidResult": "Custom tools must return a string.",
 	"requestUserInput": {
 		"headerRequired": "request_user_input question {{id}} requires a non-empty header."
+	},
+	"commandSession": {
+		"launcherExited": "Command launcher exited with code {{code}}. Output remains open in session {{sessionId}}. Use write_stdin to collect the final result.",
+		"launcherSignalled": "Command launcher exited on signal {{signal}}. Output remains open in session {{sessionId}}. Use write_stdin to collect the final result.",
+		"unconfirmedStop": "Cannot confirm descendant termination because the command launcher exited while output remains open."
 	},
 	"commandOutputSearch": {
 		"artifactNotFound": "Artifact not found in this task: {{artifactId}}. Use the exact ID from a retained command result in this task. If another subagent reported the ID, ask that subagent for the relevant output.",
@@ -75,6 +82,11 @@
 		"missingExpectedFileState": "Missing expected file state before opening the diff preview"
 	},
 	"applyPatch": {
+		"removalRecovery": "The file being removed is preserved at '{{path}}'. Review it alongside the current workspace file before retrying.",
+		"noOperations": "No file operations found in patch.",
+		"previewBusy": "Patch preview workers are busy. Retry after the current previews finish.",
+		"previewTimeout": "Patch preview timed out. Try applying the changes in smaller patches.",
+		"previewUnavailable": "Patch preview could not be generated.",
 		"deleteCancelled": "Delete operation was cancelled.",
 		"moveCancelledSourcePreserved": "Updated '{{destination}}', but the move was cancelled before original '{{source}}' could be removed; the source was preserved."
 	},

@@ -8,6 +8,7 @@ import { setImmediate as nextTurn } from "node:timers/promises"
 
 import { prepareEvidenceRun } from "../evidence/paths"
 import {
+	supportsDevelopmentSidecarProvider,
 	validateLiveHostReceipt,
 	readLiveHostReceipt,
 	writeLiveHostReceipt,
@@ -30,6 +31,16 @@ const receipt: LiveHostReceipt = {
 	ppid: 45,
 	status: "passed",
 }
+
+test("sidecar launch accepts the language-model fixture only with an installed extension", () => {
+	const installed = path.resolve("test-installed-extension")
+	assert.equal(supportsDevelopmentSidecarProvider("scripted"), true)
+	assert.equal(supportsDevelopmentSidecarProvider("live-copilot"), true)
+	assert.equal(supportsDevelopmentSidecarProvider("vscode-lm-fixture", installed), true)
+	assert.equal(supportsDevelopmentSidecarProvider("vscode-lm-fixture"), false)
+	assert.equal(supportsDevelopmentSidecarProvider("vscode-lm-fixture", "relative"), false)
+	assert.equal(supportsDevelopmentSidecarProvider("live", installed), false)
+})
 
 test("terminal receipts reject extra fields rather than retain arbitrary provider metadata", () => {
 	assert.throws(() => validateLiveHostReceipt({ ...receipt, secret: "must-not-retain" }, expected, "terminal"), {

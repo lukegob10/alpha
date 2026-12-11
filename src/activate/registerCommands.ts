@@ -4,6 +4,7 @@ import delay from "delay"
 import { editorChatStateSchema, type CommandId, type EditorChatState } from "@alpha-code/types"
 
 import { Package } from "../shared/package"
+import { findLast } from "../shared/array"
 import { getCommand } from "../utils/commands"
 import { AlphaProvider } from "../core/webview/AlphaProvider"
 import { ContextProxy } from "../core/config/ContextProxy"
@@ -14,6 +15,7 @@ import { showDiffReviewActions } from "../integrations/editor/diffReviewActions"
 import { manageTaskGoal } from "./goalCommands"
 import { recoverTaskHistory } from "./recoverTaskHistory"
 import { generateErrorDiagnostics } from "../core/webview/diagnosticsHandler"
+import type { ScheduledTaskService } from "../services/scheduled-tasks"
 
 /**
  * Helper to get the visible AlphaProvider instance or log if not found.
@@ -30,35 +32,47 @@ export function getVisibleProviderOrLog(
 	return visibleProvider
 }
 
-// Store panel references in both modes
-let sidebarPanel: vscode.WebviewView | undefined = undefined
-let tabPanel: vscode.WebviewPanel | undefined = undefined
+let sidebarPanel: vscode.WebviewView | undefined
+const editorPanels = new Set<vscode.WebviewPanel>()
 
-/**
- * Get the currently active panel
- * @returns WebviewPanel或WebviewView
- */
 export function getPanel(): vscode.WebviewPanel | vscode.WebviewView | undefined {
-	return tabPanel || sidebarPanel
+	const editors = [...editorPanels]
+	return findLast(editors, (panel) => panel.active) ?? editors.at(-1) ?? sidebarPanel
 }
 
-/**
- * Set panel references
- */
 export function setPanel(
 	newPanel: vscode.WebviewPanel | vscode.WebviewView | undefined,
 	type: "sidebar" | "tab",
-): void {
+): vscode.Disposable {
 	if (type === "sidebar") {
 		sidebarPanel = newPanel as vscode.WebviewView
+		return {
+			dispose: () => {
+				if (sidebarPanel === newPanel) sidebarPanel = undefined
+			},
+		}
+	}
+	const panel = newPanel as vscode.WebviewPanel | undefined
+	if (panel) {
+		editorPanels.delete(panel)
+		editorPanels.add(panel)
 	} else {
-		tabPanel = newPanel as vscode.WebviewPanel
+		editorPanels.clear()
+	}
+	return {
+		dispose: () => {
+			if (panel) editorPanels.delete(panel)
+		},
 	}
 }
 
-export type RegisterCommandOptions = {
+type EditorPanelOptions = {
 	context: vscode.ExtensionContext
 	outputChannel: vscode.OutputChannel
+	scheduledTaskService?: ScheduledTaskService
+}
+
+export type RegisterCommandOptions = EditorPanelOptions & {
 	provider: AlphaProvider
 }
 
@@ -71,7 +85,18 @@ export const registerCommands = (options: RegisterCommandOptions) => {
 	}
 }
 
-const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOptions): Record<CommandId, any> => ({
+async function showScheduledTasks(provider: AlphaProvider): Promise<void> {
+	if (await provider.waitForWebviewLaunch(5_000, { requireVisible: true })) {
+		await provider.postMessageToWebview({ type: "action", action: "switchTab", tab: "scheduledTasks" })
+	}
+}
+
+const getCommandsMap = ({
+	context,
+	outputChannel,
+	provider,
+	scheduledTaskService,
+}: RegisterCommandOptions): Record<CommandId, any> => ({
 	activationCompleted: () => {},
 	diffReviewActions: showDiffReviewActions,
 	// Native media-preview commands are supported on VS Code 1.125.0 and 1.138.0 (verified 2026-10-26).
@@ -88,9 +113,7 @@ const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOpt
 		provider.postMessageToWebview({ type: "action", action: "settingsButtonClicked" })
 		provider.postMessageToWebview({ type: "action", action: "didBecomeVisible" })
 	},
-	sidebarScheduledTasks: () => {
-		provider.postMessageToWebview({ type: "action", action: "switchTab", tab: "scheduledTasks" })
-	},
+	sidebarScheduledTasks: () => showScheduledTasks(provider),
 	plusButtonClicked: async (surface?: string) => {
 		const visibleProvider =
 			(surface === "sidebar" ? provider : AlphaProvider.getVisibleInstance()) ??
@@ -113,10 +136,8 @@ const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOpt
 			action: "newChatButtonClicked",
 		})
 	},
-	popoutButtonClicked: () => {
-		return openAlphaInNewTab({ context, outputChannel })
-	},
-	openInNewTab: () => openAlphaInNewTab({ context, outputChannel }),
+	popoutButtonClicked: () => openAlphaInNewTab({ context, outputChannel, scheduledTaskService }),
+	openInNewTab: () => openAlphaInNewTab({ context, outputChannel, scheduledTaskService }),
 	settingsButtonClicked: () => {
 		const visibleProvider = getVisibleProviderOrLog(outputChannel)
 
@@ -144,7 +165,7 @@ const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOpt
 			return
 		}
 
-		visibleProvider.postMessageToWebview({ type: "action", action: "switchTab", tab: "scheduledTasks" })
+		return showScheduledTasks(visibleProvider)
 	},
 	newTask: handleNewTask,
 	exportDiagnostics: async () => {
@@ -190,26 +211,29 @@ const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOpt
 	},
 	focusPanel: async () => {
 		try {
-			await focusPanel(tabPanel, sidebarPanel)
+			await focusPanel(getPanel())
 		} catch (error) {
 			outputChannel.appendLine(`Error focusing panel: ${error}`)
 		}
 	},
-	acceptInput: () => {
+	acceptInput: async () => {
 		const visibleProvider = getVisibleProviderOrLog(outputChannel)
-
-		if (!visibleProvider) {
-			return
-		}
-
-		visibleProvider.postMessageToWebview({ type: "acceptInput" })
+		const target = visibleProvider?.captureNativeChatInputTarget()
+		if (!visibleProvider || !target) return
+		await visibleProvider.postMessageToWebview({ type: "acceptInput", nativeChatInputTarget: target })
 	},
 	sendAndSteer: async (surface?: string) => {
 		const visibleProvider = getVisibleProviderOrLog(outputChannel, surface === "sidebar" ? provider : undefined)
 		if (!visibleProvider) return
+		const task = visibleProvider.getActiveTask()
+		if (!task) return
+		const expectedTurnId =
+			task.captureMessageTurn()?.turnId ?? visibleProvider.getAgentLifecycleSnapshot(task.taskId)?.turnId
+		if (!expectedTurnId) return
 		await visibleProvider.postMessageToWebview({
 			type: "steerNextQueuedMessage",
-			taskId: visibleProvider.getActiveTaskId(),
+			taskId: task.taskId,
+			expectedTurnId,
 		})
 	},
 	decreaseReasoningEffort: async (surface?: string) => {
@@ -249,23 +273,25 @@ const getCommandsMap = ({ context, outputChannel, provider }: RegisterCommandOpt
 class EditorPanelClosedError extends Error {}
 
 async function attachAlphaEditorPanel(
-	{ context, outputChannel }: Omit<RegisterCommandOptions, "provider">,
+	{ context, outputChannel, scheduledTaskService }: EditorPanelOptions,
 	panel: vscode.WebviewPanel,
 	state?: EditorChatState,
 ): Promise<{ provider: AlphaProvider; isOpen: () => boolean }> {
 	let closed = false
 	let provider: AlphaProvider | undefined
-	context.subscriptions.push(
-		panel.onDidDispose(() => {
-			closed = true
-			if (getPanel() === panel) setPanel(undefined, "tab")
-			void provider?.dispose().catch(() => outputChannel.appendLine("Failed to dispose editor chat provider"))
-		}),
-	)
+	let focusRegistration: vscode.Disposable | undefined
+	// VS Code clears the panel's emitter when it closes. An extension-wide
+	// registration would keep this callback and the closed provider alive.
+	const closeListener = panel.onDidDispose(() => {
+		closed = true
+		focusRegistration?.dispose()
+		void provider?.dispose().catch(() => outputChannel.appendLine("Failed to dispose editor chat provider"))
+	})
 	try {
 		const contextProxy = await ContextProxy.getInstance(context)
 		if (closed) throw new EditorPanelClosedError()
 		provider = new AlphaProvider(context, outputChannel, "editor", contextProxy)
+		if (scheduledTaskService) provider.setScheduledTaskService(scheduledTaskService)
 		panel.iconPath = {
 			light: vscode.Uri.joinPath(context.extensionUri, "assets", "icons", "panel-light.svg"),
 			dark: vscode.Uri.joinPath(context.extensionUri, "assets", "icons", "panel-dark.svg"),
@@ -274,12 +300,17 @@ async function attachAlphaEditorPanel(
 			await provider.restoreEditorTask(state.currentView.taskId, () => !closed)
 		}
 		if (closed) throw new EditorPanelClosedError()
-		setPanel(panel, "tab")
+		focusRegistration = setPanel(panel, "tab")
 		await provider.resolveWebviewView(panel)
 		if (closed) throw new EditorPanelClosedError()
 		return { provider, isOpen: () => !closed }
 	} catch (error) {
-		await provider?.dispose()
+		try {
+			await provider?.dispose()
+		} finally {
+			closeListener.dispose()
+			focusRegistration?.dispose()
+		}
 		if (closed) throw new EditorPanelClosedError()
 		throw error
 	}
@@ -295,7 +326,7 @@ function showEditorRestoreError(panel: vscode.WebviewPanel, key: "missing" | "in
 }
 
 /** retainContextWhenHidden covers tab hiding; a serializer owns restart restoration. */
-export function registerEditorChatSerializer(options: Omit<RegisterCommandOptions, "provider">): void {
+export function registerEditorChatSerializer(options: EditorPanelOptions): void {
 	options.context.subscriptions.push(
 		vscode.window.registerWebviewPanelSerializer(AlphaProvider.tabPanelId, {
 			async deserializeWebviewPanel(panel, savedState: unknown) {
@@ -320,7 +351,8 @@ export function registerEditorChatSerializer(options: Omit<RegisterCommandOption
 	)
 }
 
-export const openAlphaInNewTab = async ({ context, outputChannel }: Omit<RegisterCommandOptions, "provider">) => {
+export const openAlphaInNewTab = async (options: EditorPanelOptions) => {
+	const { context } = options
 	const groups = vscode.window.tabGroups.all
 	const targetCol = Math.max(vscode.ViewColumn.One, ...groups.map((group) => group.viewColumn)) + 1
 	if (groups.length <= 1 && !groups[0]?.tabs.length) {
@@ -333,20 +365,26 @@ export const openAlphaInNewTab = async ({ context, outputChannel }: Omit<Registe
 		localResourceRoots: [context.extensionUri],
 	})
 
-	const { provider, isOpen } = await attachAlphaEditorPanel({ context, outputChannel }, newPanel).catch((error) => {
+	const { provider, isOpen } = await attachAlphaEditorPanel(options, newPanel).catch((error) => {
+		if (error instanceof EditorPanelClosedError) throw new vscode.CancellationError()
 		newPanel.dispose()
 		throw error
 	})
 
 	// Lock the editor group so clicking on files doesn't open them over the panel.
 	await delay(100)
+	if (!isOpen()) throw new vscode.CancellationError()
 	if (
-		isOpen() &&
 		newPanel.visible &&
 		newPanel.active &&
 		vscode.window.tabGroups.activeTabGroup.viewColumn === newPanel.viewColumn
 	) {
-		await vscode.commands.executeCommand("workbench.action.lockEditorGroup")
+		try {
+			await vscode.commands.executeCommand("workbench.action.lockEditorGroup")
+		} catch {
+			if (isOpen()) options.outputChannel.appendLine("Could not lock the editor group for the new chat")
+		}
+		if (!isOpen()) throw new vscode.CancellationError()
 	}
 
 	return provider

@@ -364,7 +364,7 @@ export interface PreparedSubagentGroup {
 
 export interface SubagentToolResult {
 	groupId: string
-	status: "completed" | "partial" | "failed" | "cancelled" | "timed_out"
+	status: "completed" | "partial" | "failed" | "cancelled" | "timed_out" | "interrupted"
 	agents: Array<{
 		taskId: string
 		nickname: string

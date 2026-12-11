@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import fs from "node:fs/promises"
+import { once } from "node:events"
+import { createServer, type Socket } from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -79,6 +81,112 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
 // The implementation relies on taskkill on Windows and ps on POSIX. Other
 // Node platforms are gated because neither process-tree primitive is defined.
 describe.skipIf(!supportedPlatform)("ExecaTerminalProcess process-tree integration", () => {
+	it("yields an exited launcher while inherited pipes remain owned until the descendant releases them", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-open-output-"))
+		const server = createServer()
+		let socket: Socket | undefined
+		const connected = new Promise<void>((resolve) =>
+			server.once("connection", (connection) => {
+				socket = connection
+				resolve()
+			}),
+		)
+		const taskId = `open-output-${process.pid}`
+		const exitObserved = vitest.fn()
+		const task = {
+			taskId,
+			cwd,
+			taskKind: "subagent",
+			subagentRole: "worker",
+			providerRef: { deref: () => ({ postMessageToWebview: () => undefined }) },
+			getTaskLifetimeCancellationSignal: () => new AbortController().signal,
+			markCommandExecutionExitObserved: exitObserved,
+			supersedePendingAsk: () => undefined,
+			say: async () => undefined,
+			ask: async () => ({ response: "yesButtonClicked" }),
+		} as unknown as Task
+		let result: CommandToolResult | undefined
+		let original: AlphaTerminal["process"]
+		try {
+			server.listen(0, "127.0.0.1")
+			await once(server, "listening")
+			const address = server.address()
+			if (!address || typeof address === "string") throw new Error("Fixture listener unavailable")
+			await fs.writeFile(
+				path.join(cwd, "worker.cjs"),
+				[
+					`const socket = require("node:net").connect(${address.port}, "127.0.0.1")`,
+					'socket.on("end", () => console.log("descendant finished"))',
+					"socket.resume()",
+					"setTimeout(() => process.exit(2), 15000).unref()",
+				].join("\n"),
+			)
+			const windows = process.platform === "win32"
+			const launcher = windows ? "launcher.cmd" : "launcher.sh"
+			await fs.writeFile(
+				path.join(cwd, launcher),
+				windows
+					? '@start "" /b "%TEST_NODE%" worker.cjs\r\n@exit /b 7\r\n'
+					: '"$TEST_NODE" worker.cjs &\nexit 7\n',
+			)
+			const foreground = executeCommandInTerminal(task, {
+				executionId: taskId,
+				toolCallId: "launcher",
+				command: "controlled launcher",
+				terminalShellIntegrationDisabled: true,
+				directCommand: {
+					executable: windows ? path.win32.join(process.env.SystemRoot!, "System32", "cmd.exe") : "/bin/sh",
+					args: windows ? ["/d", "/c", launcher] : [launcher],
+					env: { TEST_NODE: process.execPath, ...(windows ? { SystemRoot: process.env.SystemRoot! } : {}) },
+				},
+				onProcessCreated: (process) => {
+					original = process
+				},
+				onCommandResult: (value) => {
+					result = value
+				},
+			})
+			// No ordinary yield deadline is configured. Only the launcher's exit can return this session.
+			const [[, message]] = await withTimeout(
+				Promise.all([foreground, connected]),
+				10_000,
+				"Launcher did not yield",
+			)
+			expect(message).toContain("commandSession.launcherExited")
+			expect(result).toMatchObject({ leader_exit: { exit_code: 7 }, session_id: expect.any(Number) })
+			expect(result).not.toHaveProperty("exit_code")
+			expect(exitObserved).not.toHaveBeenCalled()
+			if (!original?.waitForOutputFinalization || !result?.session_id) throw new Error("Missing output owner")
+			expect(commandSessionRegistry.resolve(task, result.session_id)?.process).toBe(original)
+			expect(original.isSettled).toBe(false)
+			expect(original.isOutputFinalized).toBe(false)
+			await expect(original.interrupt?.()).rejects.toThrow("commandSession.unconfirmedStop")
+			await expect(original.abort()).rejects.toThrow("commandSession.unconfirmedStop")
+			socket!.end()
+			await withTimeout(original.waitForOutputFinalization(), 5_000, "Released output did not finalize")
+			expect(exitObserved).toHaveBeenCalledOnce()
+			expect(original.isSettled).toBe(true)
+			expect(original.pendingOutputLeaderExit).toBeUndefined()
+			const receipt = original.captureUnretrievedOutput()
+			try {
+				expect(receipt.output).toContain("descendant finished")
+			} finally {
+				receipt.release()
+			}
+		} finally {
+			socket?.end()
+			server.close()
+			if (original?.waitForOutputFinalization) {
+				await withTimeout(original.waitForOutputFinalization(), 5_000, "Fixture cleanup timed out").catch(
+					() => undefined,
+				)
+			}
+			commandSessionRegistry.releaseForTask(task)
+			TerminalRegistry.releaseTerminalsForTask(taskId)
+			await fs.rm(cwd, { recursive: true, force: true })
+		}
+	})
+
 	it("retains a real direct-argv process past a short yield and joins its archive before the final native poll", async () => {
 		const storage = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-direct-argv-live-"))
 		const taskId = `direct-argv-live-${process.pid}-${Date.now()}`

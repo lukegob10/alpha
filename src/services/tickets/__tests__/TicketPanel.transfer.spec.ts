@@ -7,15 +7,21 @@ import type { TicketTransferEntry } from "@alpha-code/types"
 import type { AlphaProvider } from "../../../core/webview/AlphaProvider"
 import { TicketPanel } from "../TicketPanel"
 import { TicketStore } from "../TicketStore"
-import { decodeTicketArchive, decodeTicketMarkdown, encodeTicketArchive } from "../TicketArchive"
 import { readTicketTransferFile, writeTicketExport } from "../TicketTransferFiles"
 
-vi.mock("../TicketTaskLink", () => ({ workOnTicket: vi.fn() }))
-vi.mock("../TicketArchive", () => ({
+const { archiveLoads, decodeTicketArchive, decodeTicketMarkdown, encodeTicketArchive } = vi.hoisted(() => ({
+	archiveLoads: { count: 0 },
 	decodeTicketArchive: vi.fn(),
 	decodeTicketMarkdown: vi.fn(),
 	encodeTicketArchive: vi.fn(),
 }))
+
+vi.mock("../TicketTaskLink", () => ({ workOnTicket: vi.fn() }))
+vi.mock("../TicketArchive", () => {
+	archiveLoads.count++
+	return { decodeTicketArchive, decodeTicketMarkdown, encodeTicketArchive }
+})
+const loadedBeforeTests = archiveLoads.count
 vi.mock("../TicketTransferFiles", () => ({ readTicketTransferFile: vi.fn(), writeTicketExport: vi.fn() }))
 vi.mock("../../../core/webview/webviewHtml", () => ({ resolveWebviewHtml: vi.fn(async () => "<tickets>") }))
 vi.mock("../../../i18n", () => ({ t: (key: string) => key }))
@@ -181,6 +187,26 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("TicketPanel transfer boundary", () => {
+	it("loads the archive only after an accepted transfer reaches its codec", async () => {
+		expect(loadedBeforeTests).toBe(0)
+		const alreadyLoaded = archiveLoads.count
+		vi.mocked(vscode.window.showOpenDialog).mockResolvedValueOnce(undefined)
+		vi.mocked(vscode.window.showSaveDialog).mockResolvedValueOnce(undefined)
+		const task = await setup()
+		expect(archiveLoads.count).toBe(alreadyLoaded)
+
+		task.send("cancelImport", { action: "previewImport" })
+		expect(await task.reply("cancelImport")).toMatchObject({ result: { kind: "cancelled" } })
+		task.send("cancelExport", { action: "export", input: {} })
+		expect(await task.reply("cancelExport")).toMatchObject({ result: { kind: "cancelled" } })
+		expect(archiveLoads.count).toBe(alreadyLoaded)
+
+		await task.preview()
+		expect(archiveLoads.count).toBe(1)
+		expect(decodeTicketArchive).toHaveBeenCalledExactlyOnceWith(bytes, expect.any(AbortSignal))
+		task.panel.dispose()
+	})
+
 	it.each([
 		{ ids: [id], includeDescendants: false },
 		{ filter: { query: "sharing", type: "feature", offset: 0, limit: 50 }, includeDescendants: true },
@@ -297,6 +323,39 @@ describe("TicketPanel transfer boundary", () => {
 		expect(readTicketTransferFile).not.toHaveBeenCalled()
 		expect(task.store.previewImport).not.toHaveBeenCalled()
 		task.panel.dispose()
+	})
+
+	it("rejects a removed project's late native selection during a sibling refresh", async () => {
+		const dialog = deferred<vscode.Uri[]>()
+		const showing = deferred<void>()
+		vi.mocked(vscode.window.showOpenDialog).mockImplementationOnce(() => {
+			showing.resolve()
+			return dialog.promise
+		})
+		const task = await setup(true)
+		const refresh = deferred<void>()
+		const refreshing = deferred<void>()
+		task.other.prepareReferences.mockImplementationOnce(() => {
+			refreshing.resolve()
+			return refresh.promise
+		})
+		try {
+			task.send("removed-preview", { action: "previewImport" })
+			await showing.promise
+			const [removed, sibling] = vscode.workspace.workspaceFolders!
+			vi.spyOn(vscode.workspace, "workspaceFolders", "get").mockReturnValue([sibling])
+			const listener = vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.calls.at(-1)![0]
+			listener({ added: [], removed: [removed] })
+			await refreshing.promise
+			dialog.resolve([vscode.Uri.file(path.resolve("late.zip"))])
+
+			expect(await task.reply("removed-preview")).toMatchObject({ error: "common:ticketTransfer.projectChanged" })
+			expect(readTicketTransferFile).not.toHaveBeenCalled()
+			expect(task.store.previewImport).not.toHaveBeenCalled()
+		} finally {
+			refresh.resolve()
+			task.panel.dispose()
+		}
 	})
 
 	it("serializes native transfers and ignores a late dialog after the panel reopens", async () => {

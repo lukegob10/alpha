@@ -1,6 +1,35 @@
-import { ackSchema, TaskCommandName, taskCommandSchema } from "../ipc.js"
+import { AlphaCodeEventName } from "../events.js"
+import { ackSchema, IpcMessageType, IpcOrigin, ipcMessageSchema, TaskCommandName, taskCommandSchema } from "../ipc.js"
+import { vertexModels } from "../providers/vertex.js"
 
 describe("IPC Types", () => {
+	it("preserves both Vertex Gemini Pro pricing tiers across a models response round trip", () => {
+		const response = {
+			type: IpcMessageType.TaskEvent,
+			origin: IpcOrigin.Server,
+			data: { eventName: AlphaCodeEventName.ModelsResponse, payload: [vertexModels] },
+		}
+		const received = ipcMessageSchema.parse(JSON.parse(JSON.stringify(response)))
+		if (
+			received.type !== IpcMessageType.TaskEvent ||
+			received.data.eventName !== AlphaCodeEventName.ModelsResponse
+		) {
+			throw new Error("Expected a models response")
+		}
+		const [models] = received.data.payload
+		expect(Object.keys(models)).toEqual(Object.keys(vertexModels))
+		for (const id of ["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"]) {
+			expect(models[id]).toMatchObject({
+				contextWindow: 1_048_576,
+				maxTokens: 65_536,
+				tiers: [
+					{ contextWindow: 200_000, inputPrice: 2, outputPrice: 12, cacheReadsPrice: 0.2 },
+					{ contextWindow: 1_048_576, inputPrice: 4, outputPrice: 18, cacheReadsPrice: 0.4 },
+				],
+			})
+		}
+	})
+
 	describe("ackSchema capabilities", () => {
 		const acknowledgement = { clientId: "client", pid: 101, ppid: 100 }
 

@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { AlphaCodeEventName } from "./events.js"
+import { AlphaCodeEventName, type AlphaCodeEvents } from "./events.js"
 import type { AlphaCodeSettings } from "./global-settings.js"
 import type { AlphaMessage, QueuedMessage, TokenUsage } from "./message.js"
 import type { ProviderSettings } from "./provider-settings.js"
@@ -65,7 +65,7 @@ export interface TaskProviderLike {
 export type TaskProviderEvents = {
 	[AlphaCodeEventName.TaskCreated]: [task: TaskLike]
 	[AlphaCodeEventName.TaskStarted]: [taskId: string]
-	[AlphaCodeEventName.TaskCompleted]: [taskId: string, tokenUsage: TokenUsage, toolUsage: ToolUsage]
+	[AlphaCodeEventName.TaskCompleted]: AlphaCodeEvents[AlphaCodeEventName.TaskCompleted]
 	[AlphaCodeEventName.TaskAborted]: [taskId: string]
 	[AlphaCodeEventName.TaskFocused]: [taskId: string]
 	[AlphaCodeEventName.TaskUnfocused]: [taskId: string]
@@ -218,6 +218,8 @@ export enum TaskLifecycleState {
 export type CurrentTaskView =
 	| {
 			type: "newTaskDraft"
+			/** Volatile identity of the draft in the attached webview. */
+			draftId?: string
 	  }
 	| {
 			type: "task"
@@ -226,6 +228,8 @@ export type CurrentTaskView =
 
 export interface LiveTaskMetadata {
 	id: string
+	/** Runtime identity changes when saved history is reopened under the same task ID. */
+	instanceId?: string
 	orchestrationParentTaskId?: string
 	orchestrationNotifyCompletion?: boolean
 	orchestrationWorkspaceMode?: "shared" | "worktree"
@@ -253,6 +257,8 @@ export interface LiveTaskMetadata {
 	hasPendingToolCalls?: boolean
 	/** A durable steering message has been accepted and is awaiting consumption. */
 	hasPendingSteer?: boolean
+	/** Timestamp of the live, unanswered ask. Null means the host owns no ask, absent on older hosts. */
+	activeAskTs?: number | null
 	isWaitingForInput: boolean
 	lastUpdatedAt: number
 	waitingReason?: string

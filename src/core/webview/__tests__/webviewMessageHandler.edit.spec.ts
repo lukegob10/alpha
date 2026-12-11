@@ -67,7 +67,6 @@ describe("webviewMessageHandler - Edit Message with Timestamp Fallback", () => {
 				return true
 			})
 			mockAlphaProvider.postStateToWebview = vi.fn()
-			mockAlphaProvider.getLiveTask = vi.fn().mockReturnValue(mockCurrentTask)
 			const otherTask = { taskId: "different-task", alphaMessages: [], apiConversationHistory: [] }
 			;(mockAlphaProvider.getCurrentTask as Mock).mockReturnValue(otherTask)
 			await webviewMessageHandler(mockAlphaProvider, {
@@ -146,12 +145,18 @@ describe("webviewMessageHandler - Edit Message with Timestamp Fallback", () => {
 		}
 		mockCurrentTask.messageManager = new MessageManager(mockCurrentTask)
 
-		// Create mock provider
+		let liveTask = mockCurrentTask
+		// Reopening a rewound conversation replaces the live instance under the same ID.
 		mockAlphaProvider = {
 			getCurrentTask: vi.fn().mockReturnValue(mockCurrentTask),
-			getLiveTask: vi.fn().mockImplementation(() => mockCurrentTask),
+			getLiveTask: vi.fn((id) => (id === mockCurrentTask.taskId ? liveTask : undefined)),
+			getTaskOwner: vi.fn(),
+			getTaskNavigationGeneration: vi.fn().mockReturnValue(0),
 			getTaskWithId: vi.fn().mockResolvedValue({ historyItem: { id: "test-task-id" } }),
-			createTaskWithHistoryItem: vi.fn().mockResolvedValue({ resumeWithEditedMessage: vi.fn() }),
+			createTaskWithHistoryItem: vi.fn(async () => {
+				liveTask = { taskId: mockCurrentTask.taskId, resumeWithEditedMessage: vi.fn() }
+				return liveTask
+			}),
 			postMessageToWebview: vi.fn(),
 			contextProxy: {
 				getValue: vi.fn(),

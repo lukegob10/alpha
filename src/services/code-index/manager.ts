@@ -5,7 +5,7 @@ import { IndexingState } from "./interfaces/manager"
 import { CodeIndexConfigManager, type CodeIndexConfigurationLoadOptions } from "./config-manager"
 import { CodeIndexStateManager } from "./state-manager"
 import { CodeIndexServiceFactory } from "./service-factory"
-import { CodeIndexSearchService } from "./search-service"
+import { CodeIndexSearchService, isCodeIndexSearchReady } from "./search-service"
 import { CodeIndexOrchestrator } from "./orchestrator"
 import { CacheManager } from "./cache-manager"
 import { AlphaIgnoreController } from "../../core/ignore/AlphaIgnoreController"
@@ -13,10 +13,16 @@ import fs from "fs/promises"
 import ignore from "ignore"
 import path from "path"
 import { t } from "../../i18n"
+import { arePathsEqual, getNativeWorkspaceFolder } from "../../utils/path"
+import { withIndexingCancellation } from "./shared/file-indexing"
+
+const WORKSPACE_BOOTSTRAP_CONCURRENCY = 2
 
 export class CodeIndexManager {
 	// --- Singleton Implementation ---
 	private static instances = new Map<string, CodeIndexManager>() // Map workspace path to instance
+	private static workspaceRetirements = new Map<string, Promise<void>>()
+	private static stoppedContexts = new WeakSet<vscode.ExtensionContext>()
 
 	// Specialized class instances
 	private _configManager: CodeIndexConfigManager | undefined
@@ -27,57 +33,125 @@ export class CodeIndexManager {
 	private _cacheManager: CacheManager | undefined
 
 	private _serviceLifecycleTail: Promise<void> = Promise.resolve()
+	private readonly settingsOperations = new Set<Promise<unknown>>()
+	private readonly lifetime = new AbortController()
+	private disposal?: Promise<void>
 	private _disposed = false
 	private _pendingServiceDisposal?: () => void
 
 	public static getInstance(context: vscode.ExtensionContext, workspacePath?: string): CodeIndexManager | undefined {
-		// Resolve the workspace folder to get both fsPath and the real URI
-		let folder: vscode.WorkspaceFolder | undefined
-
-		if (workspacePath) {
-			folder = vscode.workspace.workspaceFolders?.find((f) => f.uri.fsPath === workspacePath)
-		} else {
-			const activeEditor = vscode.window.activeTextEditor
-			if (activeEditor) {
-				folder = vscode.workspace.getWorkspaceFolder(activeEditor.document.uri)
-			}
-			if (!folder) {
-				const workspaceFolders = vscode.workspace.workspaceFolders
-				if (!workspaceFolders || workspaceFolders.length === 0) {
-					return undefined
-				}
-				folder = workspaceFolders[0]
-			}
-			workspacePath = folder.uri.fsPath
-		}
+		if (CodeIndexManager.stoppedContexts.has(context)) return undefined
+		const folder = workspacePath
+			? vscode.workspace.workspaceFolders?.find(
+					({ uri }) => uri.scheme === "file" && arePathsEqual(uri.fsPath, workspacePath),
+				)
+			: getNativeWorkspaceFolder()
+		if (!folder) return undefined
+		workspacePath = folder.uri.fsPath
 
 		const existing = CodeIndexManager.instances.get(workspacePath)
 		if (!existing || existing._disposed) {
-			// folder may be undefined when workspacePath was provided but doesn't match
-			// any workspace folder (e.g. cwd passed from a tool). Fall back to file:// URI.
-			const folderUri =
-				folder?.uri ??
-				({
-					fsPath: workspacePath,
-					scheme: "file",
-					authority: "",
-					path: workspacePath,
-					toString: () => `file://${workspacePath}`,
-				} as unknown as vscode.Uri)
-			CodeIndexManager.instances.set(workspacePath, new CodeIndexManager(workspacePath, folderUri, context))
+			const predecessor = CodeIndexManager.workspaceRetirements.get(workspacePath)
+			const manager = new CodeIndexManager(workspacePath, folder.uri, context, predecessor)
+			CodeIndexManager.instances.set(workspacePath, manager)
+			return manager
 		}
-		return CodeIndexManager.instances.get(workspacePath)!
+		return existing
 	}
 
 	public static getAllInstances(): CodeIndexManager[] {
-		return Array.from(CodeIndexManager.instances.values())
+		return Array.from(CodeIndexManager.instances.values()).filter((instance) => !instance._disposed)
 	}
 
 	public static disposeAll(): void {
 		for (const instance of CodeIndexManager.instances.values()) {
-			instance.dispose()
+			void instance.dispose()
 		}
 		CodeIndexManager.instances.clear()
+	}
+
+	/** Owns native roots and asynchronous teardown for one extension activation. */
+	public static startWorkspaceLifecycle(
+		context: vscode.ExtensionContext,
+		contextProxy: ContextProxy,
+		log: (message: string) => void,
+	) {
+		CodeIndexManager.stoppedContexts.delete(context)
+		const initialized = new Set<CodeIndexManager>()
+		const waiting = new Set<CodeIndexManager>()
+		const retirements = new Set<Promise<void>>()
+		let active = 0
+		let shutdown: Promise<void> | undefined
+		const pump = () => {
+			for (const manager of waiting) {
+				if (shutdown || active >= WORKSPACE_BOOTSTRAP_CONCURRENCY) break
+				waiting.delete(manager)
+				active++
+				void manager
+					.initialize(contextProxy, { refreshSecrets: false })
+					.then(() => manager._orchestrator?.whenIdle())
+					.catch((error: unknown) => {
+						if (!manager._disposed) {
+							log(
+								`[CodeIndexManager] Workspace initialization failed for ${manager.workspacePath}: ${String(error)}`,
+							)
+						}
+					})
+					.finally(() => {
+						active--
+						pump()
+					})
+			}
+		}
+		const retire = (manager: CodeIndexManager) => {
+			const { workspacePath } = manager
+			initialized.delete(manager)
+			waiting.delete(manager)
+			CodeIndexManager.instances.delete(workspacePath)
+			const disposal = manager.dispose()
+			CodeIndexManager.workspaceRetirements.set(workspacePath, disposal)
+			retirements.add(disposal)
+			const forget = () => {
+				retirements.delete(disposal)
+				if (CodeIndexManager.workspaceRetirements.get(workspacePath) === disposal) {
+					CodeIndexManager.workspaceRetirements.delete(workspacePath)
+				}
+			}
+			void disposal.then(forget, (error: unknown) => {
+				forget()
+				log(`[CodeIndexManager] Workspace index did not stop: ${String(error)}`)
+			})
+		}
+		const reconcile = () => {
+			if (shutdown) return
+			const folders = vscode.workspace.workspaceFolders ?? []
+			const paths = new Set(folders.filter(({ uri }) => uri.scheme === "file").map(({ uri }) => uri.fsPath))
+			for (const manager of CodeIndexManager.instances.values()) {
+				if (manager.context === context && !paths.has(manager.workspacePath)) retire(manager)
+			}
+			for (const workspacePath of paths) {
+				const manager = CodeIndexManager.getInstance(context, workspacePath)
+				if (!manager || initialized.has(manager)) continue
+				initialized.add(manager)
+				waiting.add(manager)
+			}
+			pump()
+		}
+		// VS Code restarts the extension host when the first root changes. Folder events cover the other roots.
+		const subscription = vscode.workspace.onDidChangeWorkspaceFolders(reconcile)
+		reconcile()
+		return {
+			dispose: () => {
+				if (shutdown) return shutdown
+				CodeIndexManager.stoppedContexts.add(context)
+				subscription.dispose()
+				for (const manager of CodeIndexManager.instances.values()) {
+					if (manager.context === context) retire(manager)
+				}
+				shutdown = Promise.all(retirements).then(() => undefined)
+				return shutdown
+			},
+		}
 	}
 
 	private readonly workspacePath: string
@@ -85,7 +159,12 @@ export class CodeIndexManager {
 	private readonly context: vscode.ExtensionContext
 
 	// Private constructor for singleton pattern
-	private constructor(workspacePath: string, folderUri: vscode.Uri, context: vscode.ExtensionContext) {
+	private constructor(
+		workspacePath: string,
+		folderUri: vscode.Uri,
+		context: vscode.ExtensionContext,
+		private readonly predecessor?: Promise<void>,
+	) {
 		this.workspacePath = workspacePath
 		this._folderUri = folderUri
 		this.context = context
@@ -161,15 +240,33 @@ export class CodeIndexManager {
 		}
 	}
 
+	public get isSearchAvailable(): boolean {
+		return (
+			this.isFeatureEnabled &&
+			this.isWorkspaceEnabled &&
+			this.isFeatureConfigured &&
+			this.isInitialized &&
+			isCodeIndexSearchReady(this._stateManager.state)
+		)
+	}
+
 	/**
 	 * Initializes the manager with configuration and dependent services.
 	 * Must be called before using any other methods.
 	 * @returns Object indicating if a restart is needed
 	 */
-	public async initialize(
+	public initialize(
 		contextProxy: ContextProxy,
 		options?: CodeIndexConfigurationLoadOptions,
 	): Promise<{ requiresRestart: boolean }> {
+		return this.trackSettingsOperation(this.initializeConfiguration(contextProxy, options))
+	}
+
+	private async initializeConfiguration(
+		contextProxy: ContextProxy,
+		options?: CodeIndexConfigurationLoadOptions,
+	): Promise<{ requiresRestart: boolean }> {
+		if (this.predecessor) await this.predecessor
 		if (this._disposed) return { requiresRestart: false }
 		// 1. ConfigManager Initialization and Configuration Loading
 		if (!this._configManager) {
@@ -182,11 +279,7 @@ export class CodeIndexManager {
 
 		// 2. Check if feature is enabled
 		if (!this.isFeatureEnabled) {
-			this._searchService?.cancelPending()
-			if (this._orchestrator) {
-				this._orchestrator.stopIndexing()
-				await this._orchestrator.whenIdle()
-			}
+			await this.stopDisabledIndexing(configManager, serviceRevision)
 			return { requiresRestart }
 		}
 
@@ -355,29 +448,56 @@ export class CodeIndexManager {
 	/**
 	 * Cleans up the manager instance.
 	 */
-	public dispose(): void {
-		if (this._disposed) return
+	public dispose(): Promise<void> {
+		if (this.disposal) return this.disposal
+		let resolve!: () => void
+		let reject!: (error: unknown) => void
+		this.disposal = new Promise<void>((complete, fail) => {
+			resolve = complete
+			reject = fail
+		})
+		void this.disposeResources().then(resolve, reject)
+		return this.disposal
+	}
+
+	private async disposeResources(): Promise<void> {
 		this._disposed = true
+		this.lifetime.abort()
+		const orchestrator = this._orchestrator
 		this.stopIndexing()
-		this._orchestrator?.dispose()
+		orchestrator?.dispose()
 		this._orchestrator = undefined
 		this._searchService = undefined
 		this._pendingServiceDisposal?.()
 		this._stateManager.dispose()
+		await Promise.allSettled([
+			this.predecessor,
+			this._serviceLifecycleTail,
+			...this.settingsOperations,
+			orchestrator?.whenIdle(),
+		])
 	}
 
 	/**
-	 * Clears all index data by stopping the watcher, clearing the Qdrant collection,
-	 * and deleting the cache file.
+	 * Clears the admitted backend and its hashes before lifecycle changes can replace it.
 	 */
 	public async clearIndexData(): Promise<void> {
-		if (!this.isFeatureEnabled) {
-			return
+		const config = this._configManager
+		const orchestrator = this._orchestrator
+		const isEnabled = () => this.isFeatureEnabled && this.isFeatureConfigured && this.isWorkspaceEnabled
+		if (!config || !orchestrator || this._disposed || !isEnabled()) {
+			throw new Error(t("embeddings:orchestrator.clearUnavailable"))
 		}
-		this.assertInitialized()
-		this._searchService?.cancelPending()
-		await this._orchestrator!.clearIndexData()
-		await this._cacheManager!.clearCacheFile()
+		const revision = config.serviceRevision
+		const ownsClear = () =>
+			this._orchestrator === orchestrator && this.isCurrentServiceConfiguration(config, revision) && isEnabled()
+		const completed = await this.enqueueServiceLifecycle(async () => {
+			if (!ownsClear()) throw new Error(t("embeddings:orchestrator.clearTargetChanged"))
+			this._searchService?.cancelPending()
+			await orchestrator.clearIndexData(ownsClear)
+			return true
+		})
+		if (!completed) throw new Error(t("embeddings:orchestrator.clearTargetChanged"))
 	}
 
 	// --- Private Helpers ---
@@ -401,7 +521,7 @@ export class CodeIndexManager {
 			return []
 		}
 		this.assertInitialized()
-		return this._searchService!.searchIndex(query, directoryPrefix, signal)
+		return (await this.searchIndexWithDiagnostics(query, directoryPrefix, signal)).results
 	}
 
 	public async searchIndexWithDiagnostics(
@@ -409,7 +529,14 @@ export class CodeIndexManager {
 		directoryPrefix?: string,
 		signal?: AbortSignal,
 	): Promise<CodeIndexSearchResponse> {
-		this.assertInitialized()
+		signal?.throwIfAborted()
+		if (!this.isSearchAvailable) {
+			if (!this.isFeatureEnabled) throw new Error(t("embeddings:searchDisabled"))
+			if (!this.isWorkspaceEnabled) throw new Error(t("embeddings:searchWorkspaceDisabled"))
+			if (!this.isFeatureConfigured) throw new Error(t("embeddings:searchNotConfigured"))
+			this.assertInitialized()
+			throw new Error(t("embeddings:searchNotReady", { state: this._stateManager.state }))
+		}
 		return this._searchService!.searchIndexWithDiagnostics(query, directoryPrefix, signal)
 	}
 
@@ -432,7 +559,14 @@ export class CodeIndexManager {
 		)
 	}
 
-	private enqueueServiceLifecycle(operation: () => Promise<void>): Promise<void> {
+	private trackSettingsOperation<T>(operation: Promise<T>): Promise<T> {
+		this.settingsOperations.add(operation)
+		const forget = () => this.settingsOperations.delete(operation)
+		void operation.then(forget, forget)
+		return operation
+	}
+
+	private enqueueServiceLifecycle<T>(operation: () => Promise<T>): Promise<T | undefined> {
 		const run = () => (this._disposed ? undefined : operation())
 		const result = this._serviceLifecycleTail.then(run, run)
 		this._serviceLifecycleTail = result.then(
@@ -447,6 +581,25 @@ export class CodeIndexManager {
 		orchestrator.stopIndexing()
 		await orchestrator.whenIdle()
 		orchestrator.dispose()
+	}
+
+	private async stopDisabledIndexing(configManager: CodeIndexConfigManager, serviceRevision: number): Promise<void> {
+		this.stopIndexing()
+		const publishStandby = () => {
+			if (this.isCurrentServiceConfiguration(configManager, serviceRevision) && !this.isFeatureEnabled) {
+				this._stateManager.setSystemState("Standby", "Code indexing is disabled")
+			}
+		}
+		if (!this._orchestrator) {
+			// Pending validation observes the disabled revision before publishing a replacement.
+			publishStandby()
+			return
+		}
+		await this.enqueueServiceLifecycle(async () => {
+			if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
+			await this._orchestrator?.whenIdle()
+			publishStandby()
+		})
 	}
 
 	private async recreateServicesExclusive(
@@ -514,7 +667,11 @@ export class CodeIndexManager {
 			)
 			// The factory's watcher takes ownership of the shared ignore controller.
 			disposeResources = () => fileWatcher.dispose()
-			const validationResult = await this._serviceFactory.validateEmbedder(embedder)
+			const signal = this.lifetime.signal
+			const validationResult = await withIndexingCancellation(
+				this._serviceFactory.validateEmbedder(embedder, signal),
+				signal,
+			)
 			if (!isCurrent()) return
 			if (!validationResult.valid) {
 				const errorMessage = validationResult.error || "Embedder configuration validation failed"
@@ -543,6 +700,8 @@ export class CodeIndexManager {
 			this._searchService = searchService
 			published = true
 			this._stateManager.setSystemState("Standby", "")
+		} catch (error) {
+			if (!this._disposed) throw error
 		} finally {
 			this._pendingServiceDisposal = undefined
 			if (!published) disposePending()
@@ -555,72 +714,68 @@ export class CodeIndexManager {
 	 * to ensure the CodeIndexConfigManager picks up the new configuration.
 	 * If the configuration changes require a restart, the service will be restarted.
 	 */
-	public async handleSettingsChange(): Promise<void> {
+	public handleSettingsChange(
+		contextProxy?: ContextProxy,
+		options?: CodeIndexConfigurationLoadOptions,
+	): Promise<void> {
+		return this.trackSettingsOperation(this.applySettingsChange(contextProxy, options))
+	}
+
+	private async applySettingsChange(
+		contextProxy?: ContextProxy,
+		options?: CodeIndexConfigurationLoadOptions,
+	): Promise<void> {
 		if (this._disposed) return
 		const configManager = this._configManager
-		if (configManager) {
-			const { requiresRestart, serviceRevision } = await configManager.loadConfiguration()
-			if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
+		if (!configManager) {
+			if (contextProxy) await this.initializeConfiguration(contextProxy, options)
+			return
+		}
+		const { requiresRestart, serviceRevision } = await configManager.loadConfiguration(options)
+		if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
 
-			const isFeatureEnabled = this.isFeatureEnabled
-			const isFeatureConfigured = this.isFeatureConfigured
+		if (!this.isFeatureEnabled) {
+			await this.stopDisabledIndexing(configManager, serviceRevision)
+			return
+		}
 
-			// If feature is disabled, stop the service (including any active scan)
-			if (!isFeatureEnabled) {
+		if (!this.isFeatureConfigured) {
+			await this.enqueueServiceLifecycle(async () => {
+				if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
+				const currentOrchestrator = this._orchestrator
 				this._searchService?.cancelPending()
-				if (this._orchestrator) {
-					this._orchestrator.stopIndexing()
-					await this._orchestrator.whenIdle()
+				this._orchestrator = undefined
+				this._searchService = undefined
+				this._serviceFactory = undefined
+
+				if (currentOrchestrator) {
+					await this.retireOrchestrator(currentOrchestrator)
 				}
-				if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
-				this._stateManager.setSystemState("Standby", "Code indexing is disabled")
-				return
-			}
+			})
+			if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
+			this._stateManager.setSystemState(
+				"Error",
+				configManager.configurationError ?? t("embeddings:serviceFactory.codeIndexingNotConfigured"),
+			)
+			return
+		}
 
-			if (!isFeatureConfigured) {
-				await this.enqueueServiceLifecycle(async () => {
+		if (requiresRestart || (this.isWorkspaceEnabled && !this.isInitialized)) {
+			try {
+				if (!this._cacheManager) {
+					this._cacheManager = new CacheManager(this.context, this.workspacePath)
+					await this._cacheManager.initialize()
 					if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
-					const currentOrchestrator = this._orchestrator
-					this._searchService?.cancelPending()
-					this._orchestrator = undefined
-					this._searchService = undefined
-					this._serviceFactory = undefined
-
-					if (currentOrchestrator) {
-						await this.retireOrchestrator(currentOrchestrator)
-					}
-				})
-				if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
-				this._stateManager.setSystemState(
-					"Error",
-					configManager.configurationError ?? t("embeddings:serviceFactory.codeIndexingNotConfigured"),
-				)
-				return
-			}
-
-			if (requiresRestart && isFeatureEnabled && isFeatureConfigured) {
-				try {
-					// Ensure cacheManager is initialized before recreating services
-					if (!this._cacheManager) {
-						this._cacheManager = new CacheManager(this.context, this.workspacePath)
-						await this._cacheManager.initialize()
-						if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
-					}
-
-					// Recreate services with new configuration
-					await this._recreateServices()
-					if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
-					// The save handler sees the replacement services as initialized, so it will not call
-					// initialize() again. Start the replacement scan and watcher with the selected provider.
-					if (this.isFeatureEnabled && this.isFeatureConfigured && this.isWorkspaceEnabled) {
-						void this._orchestrator?.startIndexing()
-					}
-				} catch (error) {
-					// Error state already set in _recreateServices
-					console.error("Failed to recreate services:", error)
-					// Re-throw the error so the caller knows validation failed
-					throw error
 				}
+
+				await this._recreateServices()
+				if (!this.isCurrentServiceConfiguration(configManager, serviceRevision)) return
+				if (this.isFeatureEnabled && this.isFeatureConfigured && this.isWorkspaceEnabled) {
+					void this._orchestrator?.startIndexing()
+				}
+			} catch (error) {
+				console.error("Failed to recreate services:", error)
+				throw error
 			}
 		}
 	}

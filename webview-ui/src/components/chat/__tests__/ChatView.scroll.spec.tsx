@@ -277,6 +277,26 @@ function readForwardFromBookmark(scroller: HTMLElement, selector: string, naviga
 }
 
 describe("ChatView native scroll behavior", () => {
+	it("keeps following when an inner scroll area consumes an upward wheel gesture", async () => {
+		await hydrate()
+		const scroller = getScrollable()
+		const inner = scroller.querySelector<HTMLElement>("[data-chat-message-ts]")!
+		inner.style.overflowY = "auto"
+		setScrollGeometry(inner, { scrollTop: 30, clientHeight: 60, scrollHeight: 200 })
+		fireEvent.wheel(inner, { deltaY: -20 })
+		expect(scroller).toHaveStyle({ overflowAnchor: "none" })
+		expect(document.querySelector("button[aria-label='chat:scrollToBottom']")).toBeNull()
+	})
+
+	it("releases follow for an upward key on the transcript and enables native reading-position anchoring", async () => {
+		await hydrate()
+		const scroller = getScrollable()
+		expect(scroller).toHaveStyle({ overflowAnchor: "none" })
+		fireEvent.keyDown(scroller, { key: "ArrowUp" })
+		expect(getScrollToBottomButton()).toBeVisible()
+		expect(scroller).toHaveStyle({ overflowAnchor: "auto" })
+	})
+
 	it("streams transcript updates without scheduling periodic cache cleanup", async () => {
 		const schedule = vi.spyOn(globalThis, "setInterval")
 		const messages = buildMessages(1000)

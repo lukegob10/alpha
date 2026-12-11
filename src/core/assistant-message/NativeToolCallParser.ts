@@ -1117,6 +1117,7 @@ export class NativeToolCallParser {
 				}
 				break
 
+			case "read_diagnostic_evidence":
 			case "list_tasks":
 				if (this.hasOnlyKeys(partialArgs, [])) nativeArgs = {}
 				break
@@ -1758,6 +1759,10 @@ export class NativeToolCallParser {
 					}
 					break
 
+				case "read_diagnostic_evidence":
+					if (!this.hasOnlyKeys(args, [])) return null
+					nativeArgs = {} as NativeArgsFor<TName>
+					break
 				case "list_tasks":
 					if (this.hasOnlyKeys(args, [])) nativeArgs = {} as NativeArgsFor<TName>
 					break

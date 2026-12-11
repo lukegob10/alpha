@@ -171,6 +171,10 @@ describe("getApiProtocol", () => {
 		expect(getApiProtocol("bedrock")).toBe("anthropic")
 	})
 
+	it.each([undefined, "", "  "])("uses Anthropic usage semantics for the Vertex default model (%j)", (modelId) => {
+		expect(getApiProtocol("vertex", modelId)).toBe("anthropic")
+	})
+
 	it.each([
 		["global.anthropic.claude-opus-5-5", "anthropic"],
 		["global.anthropic.claude-sonnet-5-5", "anthropic"],

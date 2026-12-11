@@ -163,9 +163,6 @@ class HeldOwnerProcess extends BaseTerminalProcess {
 		if (this.scenario.abortSucceeds) return this.physicalObserved.promise
 		return Promise.reject(this.abortReason)
 	}
-	hasUnretrievedOutput(): boolean {
-		return this.lastRetrievedIndex < this.fullOutput.length
-	}
 	protected getUnretrievedOutputRange(maxCharacters: number): { endIndex: number; output: string } {
 		const endIndex = this.safeOutputRangeEnd(
 			Math.min(this.fullOutput.length, this.lastRetrievedIndex + maxCharacters),

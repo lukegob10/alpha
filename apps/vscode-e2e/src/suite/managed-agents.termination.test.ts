@@ -35,10 +35,17 @@ interface PreparedGroup {
 
 interface TerminationProvider {
 	agentControlStore: { getSnapshot(): unknown }
+	createTask(
+		text: undefined,
+		images: undefined,
+		parent: undefined,
+		options: { startTask: false; background: true; apiConfiguration: AlphaCodeSettings },
+	): Promise<LiveTask>
+	removeTaskFromStack(options: { taskId: string; expectedTask: LiveTask; requireAbortSuccess: true }): Promise<void>
 	getLiveTask(taskId: string): LiveTask | undefined
 	getTaskWithId(taskId: string): Promise<{ taskDirPath: string }>
 	getStateToPostToWebview(): Promise<{ managedAgentTree?: unknown }>
-	showTaskWithId(taskId: string): Promise<void>
+	showTaskWithId(taskId: string): Promise<boolean>
 	prepareSubagentGroup(parent: LiveTask, drafts: unknown[]): Promise<PreparedGroup>
 	launchPreparedSubagentGroup(
 		parent: LiveTask,
@@ -82,6 +89,17 @@ const readJson = async (filePath: string): Promise<Record<string, unknown>> => {
 	return value as Record<string, unknown>
 }
 
+class TerminationAI extends CancellationStreamAI {
+	override readonly id = "managed-agent-orderly-termination"
+}
+
+function createTerminationModel(): TerminationAI {
+	const streamUrl = process.env.ALPHA_E2E_TERMINATION_STREAM_URL
+	const processCommand = process.env.ALPHA_E2E_TERMINATION_PROCESS_COMMAND
+	assert.ok(streamUrl && processCommand)
+	return new TerminationAI(streamUrl, processCommand)
+}
+
 suite("Managed-agent orderly host termination", function () {
 	this.timeout(120_000)
 
@@ -94,23 +112,22 @@ suite("Managed-agent orderly host termination", function () {
 		assert.ok(phase === "prepare" || phase === "recover")
 		assert.equal(vscode.version, "1.141.0")
 		assert.equal(process.env.ALPHA_E2E_PROVIDER_MODE, "scripted")
+		assert.equal(process.env.ALPHA_E2E_LAUNCH_KIND, "development-sidecar")
 		if (phase === "prepare") await prepareTermination()
 		else await recoverTermination()
 	})
 })
 
 async function prepareTermination(): Promise<void> {
-	const streamUrl = process.env.ALPHA_E2E_TERMINATION_STREAM_URL
-	const processCommand = process.env.ALPHA_E2E_TERMINATION_PROCESS_COMMAND
 	const processStatePath = process.env.ALPHA_E2E_TERMINATION_PROCESS_STATE
 	const readyPath = process.env.ALPHA_E2E_TERMINATION_READY_PATH
 	const runId = process.env.ALPHA_E2E_RUN_ID
-	assert.ok(streamUrl && processCommand && processStatePath && readyPath && runId)
+	assert.ok(processStatePath && readyPath && runId)
 	const api = globalThis.api
 	const backend = provider()
 	const previousConfiguration = api.getConfiguration()
 	const previousProcessStatePath = process.env[CANCELLATION_PROCESS_STATE_ENV]
-	const model = new CancellationStreamAI(streamUrl, processCommand)
+	const model = createTerminationModel()
 	const configuration: AlphaCodeSettings = {
 		...previousConfiguration,
 		apiProvider: "fake-ai",
@@ -140,7 +157,6 @@ async function prepareTermination(): Promise<void> {
 		subagentRootCostBudget: null,
 		commandExecutionTimeout: 30,
 	}
-	let ready = false
 	let processObservation: ProcessTreeObservation = {}
 	try {
 		process.env[CANCELLATION_PROCESS_STATE_ENV] = processStatePath
@@ -208,20 +224,17 @@ async function prepareTermination(): Promise<void> {
 			{ encoding: "utf8", flag: "wx", mode: 0o600 },
 		)
 		await writeCaptureTaskIds(runId, [rootId, streamWorker.taskId, processWorker.taskId])
-		ready = true
-		// The campaign owns the external observer. Closing this window exercises
-		// normal host deactivation while leaving the stream/process alive until it
-		// has observed cancellation; no fixture cleanup runs on the success path.
-		await vscode.commands.executeCommand("workbench.action.closeWindow")
+		// Keep both workers live through suite completion. The sidecar closes the
+		// window after recording its receipt; the campaign observes physical cleanup.
+	} catch (error) {
+		model.dispose()
+		await terminateProcessTree(processObservation)
+		await api.clearCurrentTask().catch(() => undefined)
+		await api.setConfiguration(previousConfiguration).catch(() => undefined)
+		throw error
 	} finally {
 		if (previousProcessStatePath === undefined) delete process.env[CANCELLATION_PROCESS_STATE_ENV]
 		else process.env[CANCELLATION_PROCESS_STATE_ENV] = previousProcessStatePath
-		if (!ready) {
-			model.dispose()
-			await terminateProcessTree(processObservation)
-			await api.clearCurrentTask().catch(() => undefined)
-			await api.setConfiguration(previousConfiguration).catch(() => undefined)
-		}
 	}
 }
 
@@ -261,9 +274,7 @@ async function recoverTermination(): Promise<void> {
 		assert.equal(results.length, 1)
 		assert.equal(results[0]?.recipientTaskId, rootTaskId)
 	}
-	// A newly opened window has no selected task; select the recovered root before
-	// asking the UI adapter for its root-scoped capacity projection.
-	await backend.showTaskWithId(rootTaskId)
+	await openRecoveredRoot(backend, rootTaskId)
 	const projection = managedAgentTreeProjectionSchema.parse(
 		(await backend.getStateToPostToWebview()).managedAgentTree,
 	)
@@ -303,6 +314,33 @@ async function recoverTermination(): Promise<void> {
 		),
 		{ encoding: "utf8", flag: "wx", mode: 0o600 },
 	)
+}
+
+async function openRecoveredRoot(backend: TerminationProvider, rootTaskId: string): Promise<void> {
+	const model = createTerminationModel()
+	const saved = globalThis.api.getConfiguration()
+	assert.equal(saved.apiProvider, "fake-ai")
+	assert.ok(saved.fakeAi && typeof saved.fakeAi === "object" && "id" in saved.fakeAi)
+	assert.equal(saved.fakeAi.id, model.id)
+	try {
+		// FakeAI callbacks live in each host. Register the saved ID in an unstarted
+		// task with a task-local configuration so the saved profile is untouched.
+		const registration = await backend.createTask(undefined, undefined, undefined, {
+			startTask: false,
+			background: true,
+			apiConfiguration: { apiProvider: "fake-ai", fakeAi: model },
+		})
+		await backend.removeTaskFromStack({
+			taskId: registration.taskId,
+			expectedTask: registration,
+			requireAbortSuccess: true,
+		})
+		assert.equal(typeof model.removeFromCache, "function")
+		assert.equal(await backend.showTaskWithId(rootTaskId), true)
+	} finally {
+		model.removeFromCache?.()
+		model.dispose()
+	}
 }
 
 async function writeCaptureTaskIds(runId: string, taskIds: string[]): Promise<void> {

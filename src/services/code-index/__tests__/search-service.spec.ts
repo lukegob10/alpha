@@ -9,6 +9,7 @@ import type { ICodeParser, IEmbedder, IVectorStore, VectorStoreSearchResult } fr
 import { countCodeTokens } from "../processors/chunking"
 import { packSearchResults, SEARCH_CONTEXT_TOKEN_BUDGET } from "../shared/retrieval"
 import { chunkSource } from "../processors/chunking"
+import { CurrentSource } from "../shared/current-source"
 
 vi.mock("fs/promises", async () => vi.importActual("fs/promises"))
 
@@ -108,6 +109,54 @@ describe("hybrid code search", () => {
 			expect(store.search).not.toHaveBeenCalled()
 			expect(vi.getTimerCount()).toBe(0)
 		} finally {
+			vi.useRealTimers()
+		}
+	})
+	it("cancels partial retrieval while its final source validation is pending", async () => {
+		const source = { workspacePath: process.cwd(), validateAccess: () => true }
+		const currentSource = await CurrentSource.open(source)
+		const open = vi.spyOn(CurrentSource, "open").mockResolvedValue(currentSource)
+		let validating!: () => void
+		let releaseValidation!: () => void
+		const entered = new Promise<void>((resolve) => {
+			validating = resolve
+		})
+		const validation = new Promise<void>((resolve) => {
+			releaseValidation = resolve
+		})
+		const accept = vi.spyOn(currentSource, "accept").mockImplementation(async () => {
+			validating()
+			await validation
+			return true
+		})
+		vi.useFakeTimers()
+		try {
+			vi.mocked(embedder.createEmbeddings).mockImplementation(
+				(_texts, _model, _purpose, signal) =>
+					new Promise((_resolve, reject) => {
+						signal!.addEventListener("abort", () => reject(signal!.reason), { once: true })
+					}),
+			)
+			vi.mocked(store.searchLexical!).mockResolvedValue([result("local")])
+			const service = new CodeIndexSearchService(config, state, embedder, store, source)
+			const search = service.searchIndexWithDiagnostics("local")
+			await vi.advanceTimersByTimeAsync(1500)
+			await entered
+			expect(vi.mocked(embedder.createEmbeddings).mock.calls[0][3]?.reason).toMatchObject({
+				name: "TimeoutError",
+			})
+
+			const canceled = expect(search).rejects.toMatchObject({
+				name: "AbortError",
+				message: "Code search stopped",
+			})
+			service.cancelPending()
+			await canceled
+			expect(vi.getTimerCount()).toBe(0)
+		} finally {
+			releaseValidation()
+			accept.mockRestore()
+			open.mockRestore()
 			vi.useRealTimers()
 		}
 	})

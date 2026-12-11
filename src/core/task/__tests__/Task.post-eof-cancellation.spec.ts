@@ -9,6 +9,7 @@ import type { ApiHandler } from "../../../api"
 import type { ApiStreamChunk } from "../../../api/transform/stream"
 import { AgentStepContextBuilder } from "../../agent/AgentStepContextBuilder"
 import { AgentResponseAccumulator } from "../../agent/AgentResponseAccumulator"
+import { AsyncLifecycleHooks } from "../../agent/AsyncLifecycleHooks"
 import { digestValue } from "../../agent/StepContext"
 import { AgentLifecycleJournal, type AgentLifecycleEventInput } from "../../agent/lifecycle/AgentLifecycleJournal"
 import { captureEnvironmentDetails } from "../../environment/getEnvironmentDetails"
@@ -615,6 +616,77 @@ it("closes the durable turn when stopped while preparing the next request", asyn
 })
 
 describe("Task cancellation after accepted output reaches EOF", () => {
+	it("persists one completed tool receipt and queued reply when Stop interrupts hook context delivery", async () => {
+		const fixture = await harness("EOF", {
+			approvedRead: true,
+			holdReceipt: true,
+			isolationReady: false,
+			throughEngine: true,
+		})
+		const { task, taskId, storage } = fixture
+		const savedHistory = () => readApiMessages({ taskId, globalStoragePath: storage })
+		const reply = "Queued guidance for this tool"
+		fixture.releaseProvider()
+		try {
+			await Promise.race([
+				fixture.effectEntered,
+				fixture.run.then(() => {
+					throw new Error("Task finished before executing the tool")
+				}),
+			])
+			const queued = await task.messageQueueService.addMessageDurably(reply)
+			expect(queued).toBeDefined()
+			const claimed = task.messageQueueService.claimMessage(queued!.id)
+			expect(claimed).toEqual(queued)
+			task.retainQueuedMessageToolReply(callId, claimed!)
+			task["asyncLifecycleHooks"] = new AsyncLifecycleHooks()
+			task["queueLifecycleHookContext"]("PostToolUse", [
+				{ hook_run_id: "completed-hook", text: "Waiting context" },
+			])
+			fixture.releaseEffect()
+
+			await Promise.race([
+				fixture.receiptEntered,
+				fixture.run.then(() => {
+					throw new Error("Task finished before its tool receipt was written")
+				}),
+			])
+			const receipt = (await savedHistory()).at(-1)
+			expect(receipt).toMatchObject({
+				queued_message_ids: [queued!.id],
+				content: [
+					{ type: "tool_result", tool_use_id: callId, content: "effect ran" },
+					{ type: "text", text: expect.stringContaining(reply) },
+				],
+			})
+			const stop = task.beginTaskCancellation()
+			fixture.releaseReceipt()
+			await Promise.all([fixture.run, stop.termination])
+
+			const history = await savedHistory()
+			const replyEnvelopes = history.filter(
+				({ content }) =>
+					Array.isArray(content) &&
+					content.some(
+						(block) =>
+							block.type === "tool_result" || (block.type === "text" && block.text.includes(reply)),
+					),
+			)
+			expect(replyEnvelopes).toEqual([receipt])
+			expect(history.some((message) => message.hook_prompt !== undefined)).toBe(false)
+			expect((await new ProviderTranscriptStore(taskId, storage).read()).messages).toEqual(history)
+			expect(task.messageQueueService.getClaimedMessageIds()).toEqual([])
+			expect(fixture.effect).toHaveBeenCalledOnce()
+			expect(await fixture.journal.replay()).toMatchObject({
+				status: "interrupted",
+				terminalToolCallIds: [callId],
+			})
+		} finally {
+			fixture.releaseEffect()
+			fixture.releaseReceipt()
+		}
+	})
+
 	it("defers an unavailable isolated read until EOF, then executes its ordinary handler exactly once", async () => {
 		const fixture = await harness("EOF", { isolationReady: false })
 		await fixture.readinessChecked

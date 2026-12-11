@@ -1,4 +1,4 @@
-import { forwardRef, useContext, useImperativeHandle, useMemo, useRef, useState, type RefObject } from "react"
+import { forwardRef, useImperativeHandle, useRef, useState, type RefObject } from "react"
 import { Copy, Download, GitFork, MoreHorizontal, Pencil, Trash2 } from "lucide-react"
 import { getTaskDisplayName, isIndependentChat, type HistoryItem } from "@alpha-code/types"
 import {
@@ -14,8 +14,6 @@ import { copyToClipboard } from "@/utils/clipboard"
 import { vscode } from "@/utils/vscode"
 import { RenameTaskDialog } from "./RenameTaskDialog"
 import { DeleteTaskDialog } from "./DeleteTaskDialog"
-import { ExtensionStateContext } from "@/context/ExtensionStateContext"
-import { countTaskDescendants } from "./types"
 
 type TaskItemActionsMenuProps = {
 	item: HistoryItem
@@ -34,11 +32,6 @@ const TaskItemActionsMenu = forwardRef<TaskItemActionsMenuHandle, TaskItemAction
 		const [open, setOpen] = useState(false)
 		const [renameOpen, setRenameOpen] = useState(false)
 		const [deleteOpen, setDeleteOpen] = useState(false)
-		const taskHistory = useContext(ExtensionStateContext)?.taskHistory
-		const subtaskCount = useMemo(
-			() => (deleteOpen && taskHistory ? countTaskDescendants(taskHistory, item.id) : 0),
-			[deleteOpen, taskHistory, item.id],
-		)
 		useImperativeHandle(ref, () => ({ openMenu: () => setOpen(true) }), [])
 		const restoreFocus = (event: Event) => {
 			event.preventDefault()
@@ -119,7 +112,6 @@ const TaskItemActionsMenu = forwardRef<TaskItemActionsMenuHandle, TaskItemAction
 				{deleteOpen && (
 					<DeleteTaskDialog
 						taskId={item.id}
-						subtaskCount={subtaskCount}
 						open
 						onOpenChange={setDeleteOpen}
 						onCloseAutoFocus={restoreFocus}

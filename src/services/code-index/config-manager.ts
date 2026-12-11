@@ -195,7 +195,8 @@ export class CodeIndexConfigManager {
 		}
 	}
 	get isFeatureEnabled(): boolean {
-		return this.enabled
+		// A persisted disable takes effect for every root before its service reconciliation runs.
+		return this.enabled && this.contextProxy.getGlobalState("codebaseIndexConfig")?.codebaseIndexEnabled === true
 	}
 	get isFeatureConfigured(): boolean {
 		return this.isConfigured()

@@ -40,6 +40,11 @@
 	},
 	"emptyHelp": "Create a task to run a prompt, skill, or command on a schedule.",
 	"everyInterval": "Every {{interval}}",
+	"editTimeout": "The save was not acknowledged. Select the schedule again to check the saved version.",
+	"editErrors": {
+		"conflict": "This schedule changed while you were editing. Select it again to load the latest version.",
+		"save_failed": "The schedule could not be saved. Your edits are still in the form."
+	},
 	"creationTimeout": "Creation has not been acknowledged. Retry to check the same request, or choose New to start another draft.",
 	"creationErrors": {
 		"invalid_request": "This creation request is invalid. Choose New to start another draft.",

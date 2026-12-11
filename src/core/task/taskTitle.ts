@@ -122,7 +122,12 @@ export async function generateTaskTitle(
 		for await (const chunk of iterateApiStreamWithAbort(stream, signal)) {
 			if (chunk.type === "error") throw new Error("Title provider returned an error")
 			if (chunk.type === "outcome") {
-				completed = chunk.status === "completed" && (!requiresTerminalOutcome || chunk.terminal)
+				// Codex responses.rs (2026-11-21) reports interrupted sampling as completed with end_turn=false.
+				// This single-request title job uses its first-message fallback when the sample needs follow-up.
+				completed =
+					chunk.status === "completed" &&
+					!chunk.requiresContinuation &&
+					(!requiresTerminalOutcome || chunk.terminal)
 				continue
 			}
 			if (chunk.type === "text") {

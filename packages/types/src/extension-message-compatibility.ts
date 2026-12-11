@@ -1,4 +1,4 @@
-import type { AlphaMessage } from "./message.js"
+import { subagentGroupStateSchema, type AlphaMessage } from "./message.js"
 import type { ExtensionMessage, ExtensionState } from "./vscode-extension-host.js"
 
 interface LegacyTranscriptFields {
@@ -23,12 +23,41 @@ function isTranscriptMessage(value: unknown): value is AlphaMessage {
 	)
 }
 
-function isTranscript(value: unknown): value is AlphaMessage[] {
-	if (!Array.isArray(value)) return false
-	for (const message of value) {
-		if (!isTranscriptMessage(message)) return false
+function isString(value: unknown): value is string {
+	return typeof value === "string"
+}
+
+function normalizeTranscriptMessage(value: unknown): AlphaMessage | undefined {
+	if (!isTranscriptMessage(value)) return undefined
+	let message = value
+	if (message.subagentGroup !== undefined && !subagentGroupStateSchema.safeParse(message.subagentGroup).success) {
+		// Old hosts can send an incomplete group alongside otherwise usable transcript text.
+		const { subagentGroup: _invalid, ...rest } = message
+		message = rest
 	}
-	return true
+	const images: unknown = message.images
+	if (images === undefined) return message
+	if (Array.isArray(images)) {
+		return images.every(isString) ? message : { ...message, images: images.filter(isString) }
+	}
+	const { images: _invalid, ...rest } = message
+	return rest
+}
+
+function normalizeTranscript(value: unknown): AlphaMessage[] | undefined {
+	if (!Array.isArray(value)) return undefined
+	let normalized: AlphaMessage[] | undefined
+	for (let index = 0; index < value.length; index++) {
+		const candidate: unknown = value[index]
+		const message = normalizeTranscriptMessage(candidate)
+		if (!message) return undefined
+		// Keep existing snapshot and message identities for ordinary, well-formed publications.
+		if (message !== candidate) {
+			normalized ??= value.slice()
+			normalized[index] = message
+		}
+	}
+	return normalized ?? value
 }
 
 function isOptionalSequence(value: number | undefined): boolean {
@@ -88,11 +117,13 @@ export function normalizeExtensionMessageTranscript(message: CompatibleExtension
 			: undefined
 	}
 	if (message.type === "messageCreated" || message.type === "messageUpdated") {
-		const alphaMessage = Object.hasOwn(incoming, "alphaMessage") ? incoming.alphaMessage : incoming.clineMessage
+		const alphaMessage = normalizeTranscriptMessage(
+			Object.hasOwn(incoming, "alphaMessage") ? incoming.alphaMessage : incoming.clineMessage,
+		)
 		const alphaMessagesSeq = Object.hasOwn(incoming, "alphaMessagesSeq")
 			? incoming.alphaMessagesSeq
 			: incoming.clineMessagesSeq
-		if (!isTranscriptMessage(alphaMessage)) return undefined
+		if (!alphaMessage) return undefined
 		if (!isOptionalSequence(alphaMessagesSeq) || !isOptionalSequence(incoming.previousTranscriptRevision)) {
 			return undefined
 		}
@@ -104,9 +135,11 @@ export function normalizeExtensionMessageTranscript(message: CompatibleExtension
 	if (message.type !== "state" || !message.state || typeof message.state !== "object") return message
 	const state = message.state
 	const hasTranscript = Object.hasOwn(state, "alphaMessages") || Object.hasOwn(state, "clineMessages")
-	const alphaMessages = Object.hasOwn(state, "alphaMessages") ? state.alphaMessages : state.clineMessages
+	const alphaMessages = hasTranscript
+		? normalizeTranscript(Object.hasOwn(state, "alphaMessages") ? state.alphaMessages : state.clineMessages)
+		: undefined
 	const alphaMessagesSeq = Object.hasOwn(state, "alphaMessagesSeq") ? state.alphaMessagesSeq : state.clineMessagesSeq
-	const validTranscript = !hasTranscript || isTranscript(alphaMessages)
+	const validTranscript = !hasTranscript || alphaMessages !== undefined
 	// Reject the whole publication so task identity cannot outrun its transcript.
 	if (
 		!validTranscript ||

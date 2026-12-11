@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as vscode from "vscode"
 import { TicketPanel } from "../TicketPanel"
 import type { AlphaProvider } from "../../../core/webview/AlphaProvider"
+import { t } from "../../../i18n"
 import { TicketStore } from "../TicketStore"
 vi.mock("../TicketTaskLink", () => ({ workOnTicket: vi.fn() }))
 vi.mock("vscode", () => ({
@@ -18,6 +19,7 @@ vi.mock("vscode", () => ({
 	},
 	window: { registerWebviewPanelSerializer: vi.fn(() => ({ dispose: vi.fn() })), createWebviewPanel: vi.fn() },
 	ExtensionMode: { Production: 1, Development: 2, Test: 3 },
+	CancellationError: class CancellationError extends Error {},
 	ViewColumn: { Beside: 2 },
 	env: { language: "en" },
 	Uri: { joinPath: vi.fn(() => "asset"), file: vi.fn((fsPath) => ({ scheme: "file", fsPath })) },
@@ -98,11 +100,14 @@ const listRequest = (requestId: string, project = "project") => ({
 	project,
 	operation: { action: "list", input: {} },
 })
+const ticketTarget = { project: "project", id: "a97392fe-59bf-4f80-8a10-51b2cb62a38f" }
+const otherTicketTarget = { project: "project", id: "04ccd42a-0cbd-4d7a-aa23-b9762253a897" }
 
 describe("ticket panel navigation", () => {
-	it("passes the selected status to the editor create transaction", async () => {
+	it("passes the selected status and creation ID to the editor create transaction", async () => {
 		const { store } = setupProject()
 		const input = { name: "New ticket" }
+		const creationId = ticketTarget.id
 		const result = { ...input, status: "complete" }
 		store.create.mockResolvedValue(result)
 		const { panel, webview, receive } = createPanel()
@@ -121,10 +126,10 @@ describe("ticket panel navigation", () => {
 				type: "ticketRequest",
 				requestId: "create",
 				project: "project",
-				operation: { action: "create", input, initialStatus: "complete" },
+				operation: { action: "create", input, initialStatus: "complete", creationId },
 			})
 			await expect(response.promise).resolves.toEqual({ type: "ticketResponse", requestId: "create", result })
-			expect(store.create).toHaveBeenCalledExactlyOnceWith(input, undefined, "complete")
+			expect(store.create).toHaveBeenCalledExactlyOnceWith(input, undefined, "complete", creationId)
 		} finally {
 			panel.dispose()
 		}
@@ -410,6 +415,53 @@ describe("ticket panel navigation", () => {
 		)
 		panel.dispose()
 	})
+	it.each(["opening", "preparing"] as const)(
+		"keeps a healthy project usable when %s a sibling fails",
+		async (failure) => {
+			const { store, result } = setupProject()
+			const damaged = { name: "Damaged", index: 0, uri: vscode.Uri.file("/damaged") }
+			const healthy = { name: "Healthy", index: 1, uri: vscode.Uri.file("/project") }
+			vi.spyOn(vscode.workspace, "workspaceFolders", "get").mockReturnValue([damaged, healthy])
+			const error = new Error("damaged ticket storage")
+			vi.mocked(TicketStore.initializeWorkspace).mockRejectedValueOnce(error)
+			vi.spyOn(console, "error").mockImplementation(() => {})
+			vi.mocked(TicketStore.forWorkspace).mockImplementation(async (workspace) => {
+				if (workspace === healthy.uri.fsPath) return store as unknown as TicketStore
+				if (failure === "opening") throw error
+				return { prepareReferences: vi.fn().mockRejectedValue(error) } as unknown as TicketStore
+			})
+			const { panel, webview, receive } = createPanel()
+			const projects = deferred<unknown>()
+			const response = deferred<unknown>()
+			webview.postMessage.mockImplementation((message) => {
+				if (message.type === "ticketProjects") projects.resolve(message)
+				if (message.type === "ticketResponse") response.resolve(message)
+			})
+			try {
+				await panel.open()
+				receive({ type: "ticketsReady" })
+				receive(listRequest("healthy"))
+				await expect(projects.promise).resolves.toEqual({
+					type: "ticketProjects",
+					language: "en",
+					projects: [{ id: store.projectId, name: "project" }],
+					error: t("common:ticketNavigation.unavailableProjects", { projects: "Damaged" }),
+				})
+				await expect(response.promise).resolves.toEqual({
+					type: "ticketResponse",
+					requestId: "healthy",
+					result,
+				})
+				expect(TicketStore.initializeWorkspace).toHaveBeenCalledWith(
+					healthy.uri.fsPath,
+					expect.any(AbortSignal),
+				)
+			} finally {
+				panel.dispose()
+			}
+		},
+	)
+
 	it("waits for workspace refresh and rejects projects actually removed from the workspace", async () => {
 		const { store, result } = setupProject()
 		const { panel, webview, receive } = createPanel()
@@ -439,39 +491,109 @@ describe("ticket panel navigation", () => {
 		)
 		panel.dispose()
 	})
-	it("delivers a selected ticket after initial loading and immediately when already open", async () => {
-		let receive: (message: unknown) => void = () => {}
-		const webview = {
-			options: {},
-			html: "",
-			cspSource: "test",
-			asWebviewUri: vi.fn(),
-			postMessage: vi.fn(),
-			onDidReceiveMessage: vi.fn((callback) => {
-				receive = callback
-				return { dispose: vi.fn() }
-			}),
+	it("finishes a targeted open only after project discovery and renderer acceptance", async () => {
+		const { store } = setupProject()
+		const preparing = deferred()
+		const prepared = deferred()
+		store.prepareReferences.mockImplementation(() => {
+			preparing.resolve()
+			return prepared.promise
+		})
+		const { panel, webview, receive } = createPanel()
+		const posted = deferred<string>()
+		webview.postMessage.mockImplementation((message) => {
+			if (message.type === "ticketOpen") posted.resolve(message.requestId)
+			return Promise.resolve(true)
+		})
+
+		try {
+			const result = vi.fn()
+			const opening = panel.open(ticketTarget)
+			void opening.then(result, result)
+			await panel.open()
+			receive({ type: "ticketsReady" })
+			await preparing.promise
+			expect(webview.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "ticketOpen" }))
+			expect(result).not.toHaveBeenCalled()
+
+			prepared.resolve()
+			const requestId = await posted.promise
+			expect(webview.postMessage).toHaveBeenCalledWith({ type: "ticketOpen", requestId, target: ticketTarget })
+			receive({ type: "ticketOpenAccepted", requestId: otherTicketTarget.id })
+			await Promise.resolve()
+			expect(result).not.toHaveBeenCalled()
+			receive({ type: "ticketOpenAccepted", requestId })
+			await opening
+			expect(result).toHaveBeenCalledOnce()
+		} finally {
+			panel.dispose()
 		}
-		const nativePanel = {
-			webview,
-			reveal: vi.fn(),
-			dispose: vi.fn(),
-			onDidDispose: vi.fn(() => ({ dispose: vi.fn() })),
+	})
+
+	it("cancels superseded and closed requests without reusing an older receipt", async () => {
+		const { panel, webview, receive, nativePanel } = createPanel()
+		await panel.open()
+		const firstPost = deferred<string>()
+		webview.postMessage.mockImplementation((message) => {
+			if (message.type === "ticketOpen" && message.target.id === ticketTarget.id) {
+				firstPost.resolve(message.requestId)
+			}
+			return Promise.resolve(true)
+		})
+
+		try {
+			const before = panel.open(ticketTarget)
+			const superseded = expect(before).rejects.toBeInstanceOf(vscode.CancellationError)
+			receive({ type: "ticketsReady" })
+			const firstRequestId = await firstPost.promise
+			const next = panel.open(otherTicketTarget)
+			const closed = expect(next).rejects.toBeInstanceOf(vscode.CancellationError)
+			await superseded
+			expect(webview.postMessage).toHaveBeenLastCalledWith(
+				expect.objectContaining({ type: "ticketOpen", target: otherTicketTarget }),
+			)
+			receive({ type: "ticketOpenAccepted", requestId: firstRequestId })
+			nativePanel.dispose()
+			await closed
+		} finally {
+			panel.dispose()
 		}
-		vi.mocked(vscode.window.createWebviewPanel).mockReturnValue(nativePanel as unknown as vscode.WebviewPanel)
-		const panel = new TicketPanel(
-			{ subscriptions: [], extensionUri: "extension" } as unknown as vscode.ExtensionContext,
-			{} as AlphaProvider,
+	})
+
+	it.each([
+		["drops", () => Promise.resolve(false)],
+		["rejects", () => Promise.reject(new Error("Ticket transport failed"))],
+	])("rejects a targeted open when VS Code %s its message", async (_label, postTarget) => {
+		const { panel, webview, receive } = createPanel()
+		webview.postMessage.mockImplementation((message) =>
+			message.type === "ticketOpen" ? postTarget() : Promise.resolve(true),
 		)
-		const target = { project: "project", id: "a97392fe-59bf-4f80-8a10-51b2cb62a38f" }
-		await panel.open(target)
-		expect(webview.postMessage).not.toHaveBeenCalled()
-		receive({ type: "ticketsReady" })
-		await vi.waitFor(() => expect(webview.postMessage).toHaveBeenCalledWith({ type: "ticketOpen", target }))
-		webview.postMessage.mockClear()
-		await panel.open(target)
-		expect(nativePanel.reveal).toHaveBeenCalledOnce()
-		expect(webview.postMessage).toHaveBeenCalledExactlyOnceWith({ type: "ticketOpen", target })
-		panel.dispose()
+		try {
+			const opening = expect(panel.open(ticketTarget)).rejects.toThrow(t("common:ticketNavigation.undelivered"))
+			receive({ type: "ticketsReady" })
+			await opening
+		} finally {
+			panel.dispose()
+		}
+	})
+
+	it("times out when a live webview does not accept the delivered request", async () => {
+		vi.useFakeTimers()
+		const { panel, webview, receive } = createPanel()
+		const posted = deferred()
+		webview.postMessage.mockImplementation((message) => {
+			if (message.type === "ticketOpen") posted.resolve()
+			return Promise.resolve(true)
+		})
+		try {
+			const opening = expect(panel.open(ticketTarget)).rejects.toThrow(t("common:ticketNavigation.timeout"))
+			receive({ type: "ticketsReady" })
+			await posted.promise
+			await vi.advanceTimersByTimeAsync(30_000)
+			await opening
+		} finally {
+			panel.dispose()
+			vi.useRealTimers()
+		}
 	})
 })

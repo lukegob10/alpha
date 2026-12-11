@@ -14,6 +14,7 @@ import {
 import { Task } from "../task/Task"
 
 import { ToolUse, ToolResponse } from "../../shared/tools"
+import { findLast } from "../../shared/array"
 import { formatResponse } from "../prompts/responses"
 import { defaultModeSlug, planModeSlug } from "../../shared/modes"
 import {
@@ -37,6 +38,7 @@ import {
 	BaseTool,
 	boundCommandToolResult,
 	formatCommandToolResult,
+	formatPendingCommandOutput,
 	getCommandToolResultLimit,
 	TOOL_OUTPUT_TRUNCATION_SUFFIX,
 	ToolCallbacks,
@@ -45,6 +47,7 @@ import {
 import { createToolFailure, type ToolFailureMetadata } from "./ToolFailure"
 import { isToolAllowedForMode } from "./validateToolUse"
 import { redactTaskPrivatePaths } from "./taskPathPresentation"
+import { getPathRelativeToRoot } from "./pathSafety"
 import {
 	captureWorkspaceMutationState,
 	captureWorkspaceMutationDiffBaseline,
@@ -708,6 +711,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 		let commandResult: CommandToolResult | undefined
 		let unpublishedSessionId: number | undefined
 		let commandEvidenceId: string | undefined
+		let commandProcessId: string | undefined
 		let effectsStarted: ToolFailureMetadata["effectsStarted"] = "no"
 		let failure: ToolFailureMetadata | undefined
 		const sessionHeader = (sessionId: number) => `Process running with session ID ${sessionId}`
@@ -973,12 +977,15 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 							directCommand: host.directCommand,
 							beforeLaunch: host.beforeLaunch,
 							presentation: host.presentation,
-							onProcessCreated: host.onProcessCreated,
 							onCreationHookFailure: host.onCreationHookFailure,
 							capturedExecutionMode: executionMode,
 							capturedProvider: provider,
 						}
 					: {}),
+				onProcessCreated: (process, isArchiveClosed) => {
+					commandProcessId = process.executionId
+					host?.onProcessCreated(process, isArchiveClosed)
+				},
 				onExecutionState: (state) => {
 					effectsStarted = state
 				},
@@ -1022,6 +1029,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 				// f7167ac, tools/orchestrator.rs returns ordinary execution failures; an
 				// alternate transport is safe only with positive pre-submission proof.
 				if (tty === true || !error.commandNotSubmitted) throw error
+				commandProcessId = undefined
 
 				const status: CommandExecutionStatus = {
 					executionId: approvedExecutionId,
@@ -1090,7 +1098,11 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 			if (commandEvidenceId) {
 				const evidenceId = commandEvidenceId
 				const fail = () => {
-					task.failCommandExecution?.(evidenceId, error instanceof ToolReadDeniedError ? "denied" : "failed")
+					task.failCommandExecution?.(
+						evidenceId,
+						error instanceof ToolReadDeniedError ? "denied" : "failed",
+						commandProcessId,
+					)
 				}
 				if (host?.isRunAdmitted()) await host.presentation.publish("evidence", fail)
 				else fail()
@@ -1102,9 +1114,12 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 			return
 		} finally {
 			const publishMetadata = async (assertOwnership?: () => void) => {
-				const evidence = task
-					.getCommandExecutionEvidence?.()
-					.find((item) => item.toolCallId === commandEvidenceId)
+				const evidence = findLast(
+					task.getCommandExecutionEvidence?.() ?? [],
+					(item) =>
+						item.toolCallId === commandEvidenceId &&
+						(!commandProcessId || item.executionId === commandProcessId),
+				)
 				if (evidence) {
 					const completedProcessFailure =
 						!failure &&
@@ -1330,8 +1345,7 @@ export async function executeCommandInTerminal(
 		await fs.access(workingDir)
 		if (restrictCommandCwdToWorkspace) {
 			const [realWorkspace, realWorkingDir] = await Promise.all([fs.realpath(task.cwd), fs.realpath(workingDir)])
-			const relative = path.relative(realWorkspace, realWorkingDir)
-			if (relative.startsWith("..") || path.isAbsolute(relative)) {
+			if (getPathRelativeToRoot(realWorkspace, realWorkingDir) === undefined) {
 				outsideWorkspaceDirectory = realWorkingDir
 			}
 		}
@@ -1366,6 +1380,7 @@ export async function executeCommandInTerminal(
 	let result: string = ""
 	let persistedResult: PersistedCommandOutput | undefined
 	let exitDetails: ExitCodeDetails | undefined
+	let scheduleAgentYield: (() => void) | undefined
 	let shellIntegrationError: string | undefined
 	let terminalProcessFailure: CommandExecutionLifecycleError | undefined
 	let terminalProcessFailureHandling: Promise<void> | undefined
@@ -1446,7 +1461,12 @@ export async function executeCommandInTerminal(
 			}
 
 			await project("failure", () => {
-				if (toolCallId) task.failCommandExecution?.(toolCallId, "failed", physicalExecutionId)
+				if (toolCallId)
+					task.failCommandExecution?.(
+						toolCallId,
+						commandStopRequested() ? "cancelled" : "failed",
+						physicalExecutionId,
+					)
 				markCommandTurnFailed(
 					task,
 					commandTurn,
@@ -1670,6 +1690,8 @@ export async function executeCommandInTerminal(
 	}
 
 	let createdProcess: AlphaTerminalProcess | undefined
+	const commandStopRequested = () =>
+		createdProcess !== undefined && task.isCommandStopRequested?.(createdProcess, physicalExecutionId)
 	let creationHookFailure: { cause: unknown } | undefined
 	let backgroundPreviewTimer: NodeJS.Timeout | undefined
 	let backgroundPreviewPublication: Promise<void> | undefined
@@ -1832,15 +1854,24 @@ export async function executeCommandInTerminal(
 			}
 		},
 		onShellExecutionStarted: (pid: number | undefined) => {
-			const status: CommandExecutionStatus = { executionId, status: "started", pid, command }
+			scheduleAgentYield?.()
+			const status: CommandExecutionStatus = {
+				executionId,
+				processExecutionId: physicalExecutionId,
+				status: "started",
+				pid,
+				command,
+			}
 			postStatus(status)
 		},
 		onShellExecutionComplete: (details: ExitCodeDetails) => {
-			const status: CommandExecutionStatus = taskWasCancelled()
-				? { executionId, status: "cancelled" }
-				: details.signalName
-					? { executionId, status: "error", error: `Command terminated by ${details.signalName}` }
-					: { executionId, status: "exited", exitCode: details.exitCode }
+			const stoppedByUser = commandStopRequested()
+			const status: CommandExecutionStatus =
+				taskWasCancelled() || stoppedByUser
+					? { executionId, status: "cancelled" }
+					: details.signalName
+						? { executionId, status: "error", error: `Command terminated by ${details.signalName}` }
+						: { executionId, status: "exited", exitCode: details.exitCode }
 			exitDetails = details
 			// A process-level failure already persisted unknown mutation debt and owns
 			// the terminal evidence. Late success callbacks may flush output, but must
@@ -1863,14 +1894,22 @@ export async function executeCommandInTerminal(
 					if (toolCallId) {
 						try {
 							await project("evidence", () => {
-								task.completeCommandExecution?.(toolCallId, details, physicalExecutionId)
+								if (stoppedByUser)
+									task.failCommandExecution?.(toolCallId, "cancelled", physicalExecutionId)
+								else task.completeCommandExecution?.(toolCallId, details, physicalExecutionId)
 							})
 						} catch (error) {
 							throw new CommandMutationReceiptError("complete-command-evidence", false, error)
 						}
 					}
 					await postStatus(status)
-					if (details.exitCode === 0 && !details.signalName && !taskWasCancelled() && !fileChangesPublished) {
+					if (
+						details.exitCode === 0 &&
+						!details.signalName &&
+						!stoppedByUser &&
+						!taskWasCancelled() &&
+						!fileChangesPublished
+					) {
 						fileChangesPublished = true
 						await project("file-changes", async (assertOwnership) => {
 							for (const change of fileChanges) {
@@ -2093,7 +2132,12 @@ export async function executeCommandInTerminal(
 			if (!exitDetails) await settleUnreportedProcessOutcome(processError)
 			if (!commandMutationFailureHandling) {
 				await project("failure", () => {
-					if (toolCallId) task.failCommandExecution?.(toolCallId, "failed", physicalExecutionId)
+					if (toolCallId)
+						task.failCommandExecution?.(
+							toolCallId,
+							commandStopRequested() ? "cancelled" : "failed",
+							physicalExecutionId,
+						)
 					markCommandTurnFailed(
 						task,
 						commandTurn,
@@ -2119,9 +2163,18 @@ export async function executeCommandInTerminal(
 	// - User timeout: remains a hard process-lifetime ceiling and aborts the
 	//   registry-owned process even if the agent timeout returned first.
 	let agentTimeoutId: NodeJS.Timeout | undefined
+	let yieldToSession: (() => void) | undefined
 	let userTimeoutId: NodeJS.Timeout | undefined
 	let isUserTimedOut = false
 	let userTimeoutFinalization: Promise<void> | undefined
+	const hasLiveCommand = () =>
+		!completed &&
+		!exitDetails &&
+		!process.isSettled &&
+		!commandTerminalOutcomeFenced &&
+		terminal.taskId === task.taskId &&
+		terminal.process === process &&
+		terminal.running
 	const clearUserTimeout = () => {
 		clearTimeout(userTimeoutId)
 		process.removeListener("shell_execution_complete", clearUserTimeout)
@@ -2207,19 +2260,30 @@ export async function executeCommandInTerminal(
 	try {
 		const racers: Promise<void>[] = [process, failedOutputDrain]
 
-		// Agent timeout: transition to background (command keeps running)
-		if (agentTimeout > 0) {
-			racers.push(
-				new Promise<void>((resolve) => {
-					agentTimeoutId = setTimeout(() => {
-						runInBackground = true
-						process.continue()
-						if (!presentation) task.supersedePendingAsk()
-						resolve()
-					}, agentTimeout)
-				}),
-			)
-		}
+		// Like Codex unified_exec (process_manager.rs, 2026-11-21), start the
+		// output collection budget with a live process. Shell startup retains
+		// its own deadline and can still produce a confirmed prelaunch failure.
+		racers.push(
+			new Promise<void>((resolve) => {
+				yieldToSession = () => {
+					if (!hasLiveCommand()) return
+					runInBackground = true
+					process.continue()
+					if (!presentation) task.supersedePendingAsk()
+					resolve()
+				}
+				process.once("leader_exited_with_open_output", yieldToSession)
+				if (process.pendingOutputLeaderExit) yieldToSession()
+				if (agentTimeout > 0) {
+					scheduleAgentYield = () => {
+						if (agentTimeoutId || !hasLiveCommand()) return
+						agentTimeoutId = setTimeout(yieldToSession!, agentTimeout)
+					}
+					// Execa can report startup synchronously inside runCommand.
+					scheduleAgentYield()
+				}
+			}),
+		)
 
 		// User timeout: abort the command (existing behavior)
 		if (commandExecutionTimeout > 0 && !exitDetails) {
@@ -2273,6 +2337,19 @@ export async function executeCommandInTerminal(
 		}
 
 		await Promise.race(racers)
+		if (
+			toolCallId &&
+			!isUserTimedOut &&
+			!shellIntegrationError &&
+			!terminalProcessFailure &&
+			(message || hasLiveCommand())
+		) {
+			// Evidence publication can yield to shell exit. Observe that exit and
+			// join its receipts before allocating or advertising a live session.
+			await project("evidence", () => {
+				task.markCommandExecutionBackgrounded?.(toolCallId, physicalExecutionId)
+			})
+		}
 		// Abort cleanup can resolve the process promise before the timeout racer's
 		// rejection microtask. The timer has already claimed terminal ownership, so
 		// do not let that cleanup ordering turn a timed-out command into success.
@@ -2332,6 +2409,8 @@ export async function executeCommandInTerminal(
 		}
 		throw processError
 	} finally {
+		scheduleAgentYield = undefined
+		if (yieldToSession) process.removeListener("leader_exited_with_open_output", yieldToSession)
 		clearTimeout(agentTimeoutId)
 		const keepUserTimeout =
 			commandExecutionTimeout > 0 &&
@@ -2404,25 +2483,15 @@ export async function executeCommandInTerminal(
 		}
 	}
 
-	const sessionId =
-		!completed &&
-		!exitDetails &&
-		!process.isSettled &&
-		terminal.taskId === task.taskId &&
-		terminal.process === process &&
-		terminal.running
-			? commandSessionRegistry.register(task, process)
-			: undefined
+	if (commandStopRequested()) return [false, "Command was stopped by the user."]
+
+	const sessionId = hasLiveCommand() ? commandSessionRegistry.register(task, process) : undefined
+	const leaderExit = sessionId !== undefined ? process.pendingOutputLeaderExit : undefined
 	// Codex 8011b92b unified_exec snapshots buffered output at yield. Snapshot
 	// Alpha's received output without waiting for UI delivery or consuming a receipt.
 	const runningOutput = sessionId !== undefined ? process.getOutputPreview?.() : undefined
 	const displayOutput =
 		result || (runningOutput && Terminal.compressTerminalOutput(runningOutput)) || latestCompressedOutput
-	if (toolCallId && (message || (!completed && !exitDetails))) {
-		await project("evidence", () => {
-			task.markCommandExecutionBackgrounded?.(toolCallId, physicalExecutionId)
-		})
-	}
 	if (!completed && !exitDetails) {
 		backgroundResultReturned = true
 		void handleBackgroundOutputBookkeepingFailure()
@@ -2432,6 +2501,7 @@ export async function executeCommandInTerminal(
 		output: redactTaskPrivatePaths(task, persistedResult?.truncated ? persistedResult.preview : displayOutput),
 		...(typeof exitDetails?.exitCode === "number" ? { exit_code: exitDetails.exitCode } : {}),
 		...(sessionId !== undefined ? { session_id: sessionId } : {}),
+		...(leaderExit ? { leader_exit: leaderExit } : {}),
 		...(persistedResult?.truncated && persistedResult.artifactPath
 			? { artifact_id: path.basename(persistedResult.artifactPath) }
 			: {}),
@@ -2447,7 +2517,9 @@ export async function executeCommandInTerminal(
 				redactTaskPrivatePaths(
 					task,
 					[
-						`Command is still running in terminal from '${terminal.getCurrentWorkingDirectory().toPosix()}'. execution_id: ${physicalExecutionId}.${sessionId === undefined ? "" : ` session_id: ${sessionId}. Use write_stdin to wait for output or send input.`}`,
+						leaderExit && sessionId !== undefined
+							? formatPendingCommandOutput(leaderExit, sessionId)
+							: `Command is still running in terminal from '${terminal.getCurrentWorkingDirectory().toPosix()}'. execution_id: ${physicalExecutionId}.${sessionId === undefined ? "" : ` session_id: ${sessionId}. Use write_stdin to wait for output or send input.`}`,
 						displayOutput.length > 0 ? `Here's the output so far:\n${displayOutput}\n` : "\n",
 						`<user_message>\n${text}\n</user_message>`,
 					].join("\n"),
@@ -2511,7 +2583,9 @@ export async function executeCommandInTerminal(
 			redactTaskPrivatePaths(
 				task,
 				[
-					`Command is still running in terminal ${workingDir ? ` from '${isManagedWorker ? "." : workingDir.toPosix()}'` : ""}. execution_id: ${physicalExecutionId}.${sessionId === undefined ? "" : ` session_id: ${sessionId}. Use write_stdin to wait for output or send input.`}`,
+					leaderExit && sessionId !== undefined
+						? formatPendingCommandOutput(leaderExit, sessionId)
+						: `Command is still running in terminal ${workingDir ? ` from '${isManagedWorker ? "." : workingDir.toPosix()}'` : ""}. execution_id: ${physicalExecutionId}.${sessionId === undefined ? "" : ` session_id: ${sessionId}. Use write_stdin to wait for output or send input.`}`,
 					displayOutput.length > 0 ? `Here's the output so far:\n${displayOutput}\n` : "\n",
 					"You will be updated on the terminal status and new output in the future.",
 				].join("\n"),

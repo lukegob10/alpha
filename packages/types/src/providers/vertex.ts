@@ -27,7 +27,13 @@ export function resolveVertexOpenAiModelInfo(modelId: string): ModelInfo {
 // https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-claude
 export type VertexModelId = keyof typeof vertexModels
 
+export function getVertexCatalogId(id: string | undefined): VertexModelId | undefined {
+	return id && Object.hasOwn(vertexModels, id) ? (id as VertexModelId) : undefined
+}
+
 export const vertexDefaultModelId: VertexModelId = "claude-sonnet-5"
+
+const gemini31ProContextWindow = 1_048_576
 
 export const vertexModels = {
 	"gemini-3.7-flash": {
@@ -58,7 +64,7 @@ export const vertexModels = {
 	},
 	"gemini-3.1-pro-preview": {
 		maxTokens: 65_536,
-		contextWindow: 1_048_576,
+		contextWindow: gemini31ProContextWindow,
 		supportsImages: true,
 		supportsPromptCache: true,
 		supportsReasoningEffort: ["low", "medium", "high"],
@@ -78,7 +84,7 @@ export const vertexModels = {
 				cacheReadsPrice: 0.2,
 			},
 			{
-				contextWindow: Infinity,
+				contextWindow: gemini31ProContextWindow,
 				inputPrice: 4.0,
 				outputPrice: 18.0,
 				cacheReadsPrice: 0.4,
@@ -87,7 +93,7 @@ export const vertexModels = {
 	},
 	"gemini-3.1-pro-preview-customtools": {
 		maxTokens: 65_536,
-		contextWindow: 1_048_576,
+		contextWindow: gemini31ProContextWindow,
 		supportsImages: true,
 		supportsPromptCache: true,
 		supportsReasoningEffort: ["low", "medium", "high"],
@@ -107,7 +113,7 @@ export const vertexModels = {
 				cacheReadsPrice: 0.2,
 			},
 			{
-				contextWindow: Infinity,
+				contextWindow: gemini31ProContextWindow,
 				inputPrice: 4.0,
 				outputPrice: 18.0,
 				cacheReadsPrice: 0.4,

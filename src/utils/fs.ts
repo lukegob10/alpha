@@ -2,13 +2,13 @@ import fs from "fs/promises"
 import * as path from "path"
 
 /**
- * Asynchronously creates all non-existing subdirectories for a given file path
- * and collects them in an array for later deletion.
+ * Asynchronously creates missing parent directories for a file path.
  *
  * @param filePath - The full path to a file.
+ * @param assertActive - Throws when preparation should stop before another filesystem operation.
  * @returns A promise that resolves to an array of newly created directories.
  */
-export async function createDirectoriesForFile(filePath: string): Promise<string[]> {
+export async function createDirectoriesForFile(filePath: string, assertActive?: () => void): Promise<string[]> {
 	const newDirectories: string[] = []
 	const normalizedFilePath = path.normalize(filePath) // Normalize path for cross-platform compatibility
 	const directoryPath = path.dirname(normalizedFilePath)
@@ -17,7 +17,11 @@ export async function createDirectoriesForFile(filePath: string): Promise<string
 	const dirsToCreate: string[] = []
 
 	// Traverse up the directory tree and collect missing directories
-	while (!(await fileExistsAtPath(currentPath))) {
+	assertActive?.()
+	while (true) {
+		const exists = await fileExistsAtPath(currentPath)
+		assertActive?.()
+		if (exists) break
 		dirsToCreate.push(currentPath)
 		const parentPath = path.dirname(currentPath)
 		if (parentPath === currentPath) {
@@ -28,6 +32,7 @@ export async function createDirectoriesForFile(filePath: string): Promise<string
 
 	// Create directories from the topmost missing one down to the target directory
 	for (let i = dirsToCreate.length - 1; i >= 0; i--) {
+		assertActive?.()
 		await fs.mkdir(dirsToCreate[i])
 		newDirectories.push(dirsToCreate[i])
 	}

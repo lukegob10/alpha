@@ -46,7 +46,6 @@ const createProvider = () => {
 	const post = vi.fn(async (_message: ExtensionMessage) => undefined)
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		taskSessions,
-		htmlDocumentAutoOpen: { handle: vi.fn(async () => undefined) },
 		taskNavigationGeneration: 0,
 		alphaMessagesSeq: 0,
 		taskStateSeq: 0,
@@ -70,6 +69,7 @@ const createProvider = () => {
 		getAgentLifecycleDegraded: () => ({}),
 		getHostProviders: () => [provider],
 		postMessageToWebview: post,
+		htmlDocumentAutoOpen: { handle: vi.fn(async () => undefined) },
 		log: vi.fn(),
 	})
 	const select = (task: Task | undefined, advanceNavigation = true) => {
@@ -84,6 +84,30 @@ const createProvider = () => {
 }
 
 describe("task state navigation ownership", () => {
+	it("releases task ownership before awaiting publication of a retired chat", async () => {
+		const { provider } = createProvider()
+		const started = barrier()
+		const finish = barrier()
+		const evictions = new Map<string, Promise<void>>()
+		Object.assign(provider, {
+			subagentResidencyEvictions: evictions,
+			postTaskSessionStateToWebview: async () => {
+				started.resolve()
+				await finish.promise
+			},
+		})
+		const task = createTask("already-retired")
+		const unloading = Reflect.get(provider, "unloadIdlePrimary").call(provider, task, () => true)
+		try {
+			await started.promise
+			expect(evictions.has(task.taskId)).toBe(false)
+			await expect(provider.focusTask(task.taskId)).resolves.toBe(false)
+		} finally {
+			finish.resolve()
+			await unloading
+		}
+	})
+
 	it("settles superseded history opens with their request identity", async () => {
 		const { provider, taskSessions, post, select } = createProvider()
 		const other = createTask("other")
@@ -263,6 +287,10 @@ describe("task state navigation ownership", () => {
 
 			await provider.showTaskWithId(task.taskId, revision)
 
+			// Reopening may need to resync, but the selected chat must never paint an empty replacement first.
+			expect(
+				post.mock.calls.flatMap(([{ state }]) => (state?.alphaMessages ? [state.alphaMessages] : [])),
+			).toEqual([task.alphaMessages])
 			expect(post).toHaveBeenCalledWith(
 				expect.objectContaining({
 					type: "state",
@@ -360,6 +388,9 @@ describe("task state navigation ownership", () => {
 				throw new Error("Expected state publications")
 			}
 			expect(full.state?.taskStateSeq).toBeLessThan(compact.state?.taskStateSeq ?? 0)
+			for (const update of [full, compact, repair]) {
+				expect(update.state?.taskNavigationGeneration).toBe(provider.getTaskNavigationGeneration())
+			}
 			expect(full.state?.messageQueueSeq).toBe(1)
 			expect(full.state?.currentTaskTodosSeq).toBe(1)
 			expect(full.state?.alphaMessagesSeq).toBe(

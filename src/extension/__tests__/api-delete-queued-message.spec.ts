@@ -54,9 +54,7 @@ describe("API - DeleteQueuedMessage Command", () => {
 
 		// Should not throw
 		await expect(api.deleteQueuedMessage("msg-abc-123")).resolves.toBeUndefined()
-		expect(mockLog).toHaveBeenCalledWith(
-			"[API#deleteQueuedMessage] no current task; ignoring delete for messageId msg-abc-123",
-		)
+		expect(mockLog).toHaveBeenCalledWith("[API#deleteQueuedMessage] no current task")
 		expect(mockRemoveMessage).not.toHaveBeenCalled()
 	})
 

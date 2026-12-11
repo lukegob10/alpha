@@ -5,10 +5,12 @@ interface PendingSearch {
 	run: (signal: AbortSignal) => Promise<void>
 	resolve: () => void
 	reject: (error: unknown) => void
+	requestId?: string
 }
 
 interface SearchLane {
 	controller: AbortController
+	activeRequestId?: string
 	pending?: PendingSearch
 }
 
@@ -34,8 +36,22 @@ export function enqueueFileSearch(
 	return enqueueSearch(provider, "file", taskId, run)
 }
 
-export function enqueueOpenAiModelDiscovery(provider: object, run: PendingSearch["run"]): Promise<void> {
-	return enqueueSearch(provider, "openai", undefined, run)
+export function enqueueOpenAiModelDiscovery(
+	provider: object,
+	requestId: string,
+	run: PendingSearch["run"],
+): Promise<void> {
+	return enqueueSearch(provider, "openai", undefined, run, requestId)
+}
+
+export function cancelOpenAiModelDiscovery(provider: object, requestId: string): void {
+	const lane = searchesByProvider.get(provider)?.openai.get(DRAFT_SEARCH_KEY)
+	if (!lane) return
+	if (lane.pending?.requestId === requestId) {
+		lane.pending.resolve()
+		lane.pending = undefined
+	}
+	if (lane.activeRequestId === requestId) lane.controller.abort()
 }
 
 export function enqueueCommitSearch(
@@ -51,6 +67,7 @@ function enqueueSearch(
 	kind: SearchKind,
 	taskId: string | undefined,
 	run: PendingSearch["run"],
+	requestId?: string,
 ): Promise<void> {
 	let scopes = searchesByProvider.get(provider)
 	if (!scopes) {
@@ -67,7 +84,7 @@ function enqueueSearch(
 	const lane = existing ?? { controller: new AbortController() }
 	searches.set(key, lane)
 	return new Promise<void>((resolve, reject) => {
-		const request = { run, resolve, reject }
+		const request = { run, resolve, reject, requestId }
 		if (existing) {
 			lane.pending?.resolve()
 			lane.pending = request
@@ -86,6 +103,7 @@ async function drainSearches(
 ): Promise<void> {
 	let request: PendingSearch | undefined = first
 	while (request) {
+		lane.activeRequestId = request.requestId
 		try {
 			await request.run(lane.controller.signal)
 		} catch (error) {

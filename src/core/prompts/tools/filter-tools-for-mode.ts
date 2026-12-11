@@ -3,39 +3,8 @@ import type OpenAI from "openai"
 import type { ModeConfig, ToolName, ToolGroup, ModelInfo } from "@alpha-code/types"
 import { getModeBySlug, getToolsForMode, planModeSlug } from "../../../shared/modes"
 import { TOOL_GROUPS, TOOL_ALIASES, expandLegacyThreadToolDisables } from "../../../shared/tools"
-import type { CodeIndexManager } from "../../../services/code-index/manager"
 import type { McpHub } from "../../../services/mcp/McpHub"
 import { isToolAllowedForMode } from "../../../core/tools/validateToolUse"
-
-/**
- * Canonical to aliases map - maps canonical tool name to array of alias names.
- * Built once at module load from the central TOOL_ALIASES constant.
- */
-const CANONICAL_TO_ALIASES: Map<string, string[]> = new Map()
-
-// Build the reverse mapping (canonical -> aliases)
-for (const [alias, canonical] of Object.entries(TOOL_ALIASES)) {
-	const existing = CANONICAL_TO_ALIASES.get(canonical) ?? []
-	existing.push(alias)
-	CANONICAL_TO_ALIASES.set(canonical, existing)
-}
-
-/**
- * Pre-computed alias groups map - maps any tool name (canonical or alias) to its full group.
- * Built once at module load for O(1) lookup.
- */
-const ALIAS_GROUPS: Map<string, readonly string[]> = new Map()
-
-// Build alias groups for all tools
-for (const [canonical, aliases] of CANONICAL_TO_ALIASES.entries()) {
-	const group = Object.freeze([canonical, ...aliases])
-	// Map canonical to group
-	ALIAS_GROUPS.set(canonical, group)
-	// Map each alias to the same group
-	for (const alias of aliases) {
-		ALIAS_GROUPS.set(alias, group)
-	}
-}
 
 function resolveEffectiveMode(
 	mode: string | undefined,
@@ -55,35 +24,6 @@ function resolveEffectiveMode(
  */
 export function resolveToolAlias(toolName: string): string {
 	return TOOL_ALIASES[toolName] ?? toolName
-}
-
-/**
- * Applies tool alias resolution to a set of allowed tools.
- * Resolves any aliases to their canonical tool names.
- *
- * @param allowedTools - Set of tools that may contain aliases
- * @returns Set with aliases resolved to canonical names
- */
-export function applyToolAliases(allowedTools: Set<string>): Set<string> {
-	const result = new Set<string>()
-
-	for (const tool of allowedTools) {
-		// Resolve alias to canonical name
-		result.add(resolveToolAlias(tool))
-	}
-
-	return result
-}
-
-/**
- * Gets all tools in an alias group (including the canonical tool).
- * Uses pre-computed ALIAS_GROUPS map for O(1) lookup.
- *
- * @param toolName - Any tool name in the alias group
- * @returns Array of all tool names in the alias group, or just the tool if not aliased
- */
-export function getToolAliasGroup(toolName: string): readonly string[] {
-	return ALIAS_GROUPS.get(toolName) ?? [toolName]
 }
 
 /** Result of applying model tool customization. */
@@ -166,7 +106,7 @@ export function applyModelToolCustomization(
  * @param mode - Current mode slug
  * @param customModes - Custom mode configurations
  * @param experiments - Experiment flags
- * @param codeIndexManager - Code index manager for codebase_search feature check
+ * @param codeIndexSearchAvailable - Captured codebase_search availability for the task workspace
  * @param settings - Additional settings for tool filtering (includes modelInfo for model-specific customization)
  * @param mcpHub - MCP hub for checking available resources
  * @returns Filtered array of tools allowed for the mode
@@ -176,7 +116,7 @@ export function filterNativeToolsForMode(
 	mode: string | undefined,
 	customModes: ModeConfig[] | undefined,
 	experiments: Record<string, boolean> | undefined,
-	codeIndexManager?: CodeIndexManager,
+	codeIndexSearchAvailable?: boolean,
 	settings?: Record<string, any>,
 	mcpHub?: McpHub,
 ): OpenAI.Chat.ChatCompletionTool[] {
@@ -247,11 +187,7 @@ export function filterNativeToolsForMode(
 		}
 	}
 
-	// Conditionally exclude codebase_search if feature is disabled or not configured
-	if (
-		!codeIndexManager ||
-		!(codeIndexManager.isFeatureEnabled && codeIndexManager.isFeatureConfigured && codeIndexManager.isInitialized)
-	) {
+	if (!codeIndexSearchAvailable) {
 		allowedToolNames.delete("codebase_search")
 	}
 

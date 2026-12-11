@@ -1,10 +1,12 @@
 import { defaultModeSlug } from "@alpha/modes"
+import userEvent from "@testing-library/user-event"
 
 import { render, fireEvent, screen, waitFor, act } from "@src/utils/test-utils"
 import { useState } from "react"
 import { useExtensionState } from "@src/context/ExtensionStateContext"
 import { vscode } from "@src/utils/vscode"
 import * as pathMentions from "@src/utils/path-mentions"
+import { installNativeTestFocus } from "@src/utils/test-native-focus"
 
 import { ChatTextArea } from "../ChatTextArea"
 
@@ -584,6 +586,56 @@ describe("ChatTextArea", () => {
 			expect(textarea).toHaveAttribute("aria-controls", screen.getByRole("listbox").id)
 		})
 
+		it.each([
+			{ action: "Enter", keys: "{Enter}", opensSettings: true },
+			{ action: "Space", keys: " ", opensSettings: true },
+			{ action: "Escape", keys: "{Escape}", opensSettings: false },
+			{ action: "Tab", keys: "{Tab}", opensSettings: false },
+			{ action: "Shift+Tab", keys: "{Shift>}{Tab}{/Shift}", opensSettings: false },
+		])("handles $action from the focused Manage Skills button", async ({ action, keys, opensSettings }) => {
+			const restoreFocus = installNativeTestFocus()
+			const user = userEvent.setup()
+			function Composer() {
+				const [inputValue, setInputValue] = useState("")
+				return (
+					<ChatTextArea {...defaultProps} canForkChat inputValue={inputValue} setInputValue={setInputValue} />
+				)
+			}
+
+			try {
+				render(
+					<>
+						<button>Previous control</button>
+						<Composer />
+					</>,
+				)
+				const textarea = screen.getByRole("textbox")
+				await user.type(textarea, "/")
+				const manageSkills = screen.getByRole("button", { name: "Manage skills in settings" })
+				const listbox = screen.getByRole("listbox")
+
+				await user.tab({ shift: true })
+				expect(manageSkills).toHaveFocus()
+				expect(listbox).toBeVisible()
+				expect(listbox).not.toContainElement(manageSkills)
+				expect(textarea).not.toHaveAttribute("aria-keyshortcuts")
+				mockPostMessage.mockClear()
+				await user.keyboard(keys)
+
+				const switchToSkills = { type: "switchTab", tab: "settings", values: { section: "skills" } }
+				if (opensSettings) expect(mockPostMessage).toHaveBeenCalledExactlyOnceWith(switchToSkills)
+				else expect(mockPostMessage).not.toHaveBeenCalledWith(switchToSkills)
+				const focusTarget =
+					action === "Shift+Tab" ? screen.getByRole("button", { name: "Previous control" }) : textarea
+				expect(focusTarget).toHaveFocus()
+				expect(textarea).toHaveValue("/")
+				if (action !== "Tab") expect(listbox).not.toBeInTheDocument()
+				expect(defaultProps.onSend).not.toHaveBeenCalled()
+			} finally {
+				restoreFocus()
+			}
+		})
+
 		it("dismisses the root suggestions with Escape", () => {
 			const { container } = render(<ChatTextArea {...defaultProps} />)
 			const textarea = container.querySelector("textarea")!
@@ -835,6 +887,39 @@ describe("ChatTextArea", () => {
 	})
 
 	describe("file search debounce", () => {
+		it("offers cached files and opened tabs only for their workspace after a task switch", () => {
+			const trackedRoot = "/tracked-workspace"
+			const trackedInventory = {
+				cwd: trackedRoot,
+				workspaceCwd: trackedRoot,
+				filePaths: ["cached.ts"],
+				openedTabs: [{ label: "opened.ts", isActive: true, path: "opened.ts" }],
+			}
+			mockUseExtensionState.mockReturnValue({ ...trackedInventory, composerCwd: trackedRoot })
+			function Composer({ taskId }: { taskId: string }) {
+				const [value, setValue] = useState("")
+				return (
+					<ChatTextArea
+						{...defaultProps}
+						inputValue={value}
+						setInputValue={setValue}
+						conversationAlphaMessages={[]}
+						conversationTaskId={taskId}
+					/>
+				)
+			}
+			const view = render(<Composer taskId="task-a" />)
+			fireEvent.change(screen.getByRole("textbox"), { target: { value: "@", selectionStart: 1 } })
+			fireEvent.click(screen.getByRole("option", { name: "Add File" }))
+			expect(screen.getByRole("option", { name: /cached\.ts/ })).toBeInTheDocument()
+			expect(screen.getByRole("option", { name: /opened\.ts/ })).toBeInTheDocument()
+
+			mockUseExtensionState.mockReturnValue({ ...trackedInventory, composerCwd: "/other-worktree" })
+			view.rerender(<Composer taskId="task-b" />)
+			expect(screen.queryByRole("option", { name: /cached\.ts/ })).not.toBeInTheDocument()
+			expect(screen.queryByRole("option", { name: /opened\.ts/ })).not.toBeInTheDocument()
+		})
+
 		it("keeps one scheduled wake through a typing burst and searches after the final keystroke", () => {
 			vi.useFakeTimers()
 			const schedule = vi.spyOn(globalThis, "setTimeout")

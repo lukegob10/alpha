@@ -328,6 +328,7 @@ function controlledTerminal(
 		isClosed: vi.fn(() => false),
 		setActiveStream: vi.fn(),
 		shellExecutionComplete: vi.fn(),
+		getProcessOrigin: vi.fn(() => ({ taskId: undefined, cwd: workspacePath })),
 		getProcessesWithOutput: vi.fn(() => []),
 		getUnretrievedOutput: vi.fn(() => ""),
 		getLastCommand: vi.fn(() => ""),
@@ -401,6 +402,7 @@ async function createTask(approval: "approve" | "deny" = "approve"): Promise<Tas
 			userMessageContentReady: false,
 			currentStreamingDidCheckpoint: true,
 			commandExecutionEvidence: new Map(),
+			commandStopRequests: new WeakMap(),
 			persistedToolResultIds: new Set<string>(),
 			pendingCommandVerification: Promise.resolve(),
 			checkpointSave: vi.fn(async () => undefined),
@@ -1528,6 +1530,83 @@ describe("Stage Three command outcome integration", () => {
 			await stopping
 			expect(process.wasAborted()).toBe(true)
 			expect(process.isOutputFinalized).toBe(true)
+		})
+	})
+
+	it("keeps both physical commands and their mutation receipts when consecutive turns reuse a call ID", async () => {
+		await withTaskHarness(async (harness) => {
+			const terminals: ControlledTerminal[] = []
+			terminalRegistryMock.getTerminals.mockImplementation(() => terminals as never)
+			const launch = async (command: string) => {
+				const terminal = controlledTerminal(harness.workspacePath)
+				terminal.taskId = harness.task.taskId
+				terminals.push(terminal)
+				installTerminal(terminal)
+				const run = createScheduler(harness, []).run(execCommandResponse("reused", command))
+				await terminal.runStarted.promise
+				terminal.process = terminal.processForTest as unknown as AlphaTerminalProcess
+				terminal.processForTest!.continue()
+				const receipt = (await run).results[0]
+				expect(receipt.executionStatus).toBe("running")
+				expect(receipt.commandResult?.session_id).toEqual(expect.any(Number))
+				return {
+					terminal,
+					sessionId: receipt.commandResult!.session_id!,
+					physicalId: terminal.process.executionId!,
+				}
+			}
+			try {
+				const first = await launch("node first.cjs")
+				harness.toolResults().length = 0
+				const second = await launch("node second.cjs")
+				const running = harness.task.getCommandExecutionEvidence()
+				const published = completionGate()
+				const complete = harness.task.completeCommandExecution.bind(harness.task)
+				const completed = vi.spyOn(harness.task, "completeCommandExecution").mockImplementation((...args) => {
+					complete(...args)
+					if (completed.mock.calls.length === 2) published.resolve()
+				})
+				for (const [session, exitCode] of [
+					[second, 0],
+					[first, 7],
+				] as const) {
+					session.terminal.running = false
+					await session.terminal.processForTest!.complete({ exitCode })
+				}
+				await published.promise
+				expect(running).toEqual([
+					expect.objectContaining({
+						executionId: first.physicalId,
+						command: "node first.cjs",
+						status: "running",
+					}),
+					expect.objectContaining({
+						executionId: second.physicalId,
+						command: "node second.cjs",
+						status: "running",
+					}),
+				])
+				expect(harness.provider.releasePrimaryMutation.mock.calls.map(([, id]) => id).sort()).toEqual(
+					[first.physicalId, second.physicalId].sort(),
+				)
+				for (const [session, exitCode] of [
+					[first, 7],
+					[second, 0],
+				] as const) {
+					const poll = await createScheduler(harness, []).run([
+						{
+							type: "tool_call",
+							id: `poll-${session.sessionId}`,
+							name: "write_stdin",
+							arguments: { session_id: session.sessionId },
+						},
+					])
+					expect(poll.results[0].commandResult).toMatchObject({ exit_code: exitCode })
+					expect(poll.results[0].commandResult).not.toHaveProperty("session_id")
+				}
+			} finally {
+				terminalRegistryMock.getTerminals.mockReturnValue([])
+			}
 		})
 	})
 

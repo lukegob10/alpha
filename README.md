@@ -27,6 +27,8 @@ Open **About Alpha** from the settings footer for version information and settin
 - In Code and Plan, GPT and Claude can look up definitions and references through the workspace's VS Code language
   providers. In Code, GitHub Copilot's Claude Haiku 5.5 can also make targeted exact-text edits with the usual write approval.
 - Keep concurrent task sessions and delegate bounded work to managed agents while other sessions run in the background.
+- Ask “Create a new thread and work on this” to start a separate chat you can steer. Add “then use sub-agents”
+  to delegate work inside that chat, or say “use sub-agents here” to keep their work in the current chat.
 - Use **Fork chat** in the chat toolbar or history menu, or type `/fork` in a chat. Add a name with `/fork <name>`.
   The new chat uses the same checkout and inherits the conversation through its latest completed reply.
 - Use built-in skills, Alpha Tickets, the HTML document previewer, and scheduled tasks.
@@ -148,8 +150,9 @@ When **Full Access** is selected in **Settings → Permissions**, expand **Advan
 waiting. **Wait indefinitely for question answers** is enabled by default. Turning it off and clicking **Save** lets
 Full Access use first suggested answers after a configurable delay. Ask and Auto always wait for your answers.
 
-Mermaid diagrams keep readable text in chat; scroll large diagrams to see the rest. Select **Open diagram** for the
-full editor SVG preview. Use **Zoom Out** and **Zoom In** in the editor toolbar. To fit the entire diagram again, select
+The built-in `mermaid-design` skill guides diagram layout for the chat sidebar. Previews trim extra space around the
+drawing and keep large diagrams scrollable. Select **Open diagram** for the full editor SVG preview. Use **Zoom Out**
+and **Zoom In** in the editor toolbar. To fit the entire diagram again, select
 the zoom percentage in the status bar, then **Whole Image**. **Save Image** exports a PNG.
 
 Supported chat providers are native OpenAI, Sign in with ChatGPT, Anthropic, Gemini, xAI, Meta, Amazon Bedrock, OpenRouter,

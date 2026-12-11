@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import type { HistoryItem, ProviderSettingsEntry } from "@alpha-code/types"
+import type { HistoryItem, ProviderSettings, ProviderSettingsEntry } from "@alpha-code/types"
 import type { ExtensionContext } from "vscode"
 
 import { AlphaProvider } from "../AlphaProvider"
@@ -23,7 +23,7 @@ vi.mock("../../task/Task", () => ({
 
 afterEach(() => constructTask.mockClear())
 
-const createProvider = (entries: ProviderSettingsEntry[]) => {
+const createProvider = (entries: ProviderSettingsEntry[], projectedEntries: ProviderSettingsEntry[] = []) => {
 	const removeTaskFromStack = vi.fn(async (): Promise<void> => {
 		throw new Error("Unexpected task replacement")
 	})
@@ -40,8 +40,8 @@ const createProvider = (entries: ProviderSettingsEntry[]) => {
 		newTaskDraftMode: "code",
 		context: { secrets: {}, workspaceState: { get: () => false } },
 		contextProxy: {
-			getValues: () => ({ ...state }),
-			getValue: vi.fn(),
+			getValues: () => ({ ...state, listApiConfigMeta: projectedEntries }),
+			getValue: vi.fn((key: string) => (key === "currentApiConfigName" ? state.currentApiConfigName : undefined)),
 			setValues: vi.fn(async (values: object) => Object.assign(state, values)),
 		},
 		providerSettingsManager: {
@@ -66,6 +66,25 @@ const createProvider = (entries: ProviderSettingsEntry[]) => {
 		log: vi.fn(),
 	})
 	return { provider, removeTaskFromStack, updateGlobalState, listConfig }
+}
+
+async function giveProviderSavedProfiles(
+	provider: AlphaProvider,
+	currentApiConfigName: string,
+	apiConfigs: Record<string, ProviderSettings & { id: string }>,
+) {
+	let content = JSON.stringify({ currentApiConfigName, apiConfigs, modeApiConfigs: {} })
+	const secrets = {
+		get: vi.fn(async () => content),
+		store: vi.fn(async (_key: string, value: string) => {
+			content = value
+		}),
+	}
+	const manager = new ProviderSettingsManager({ secrets } as unknown as ExtensionContext)
+	await manager.initialize()
+	secrets.get.mockClear()
+	Object.assign(provider, { providerSettingsManager: manager })
+	return secrets
 }
 
 const history = (extra: Partial<HistoryItem> = {}): HistoryItem => ({
@@ -231,6 +250,74 @@ describe("unavailable provider profile admission", () => {
 		const { provider, removeTaskFromStack } = createProvider([])
 		await expect(provider.createTask("Legacy context-only setup")).rejects.toBe(admitted)
 		expect(removeTaskFromStack).not.toHaveBeenCalled()
+	})
+
+	it("keeps legacy context settings for a known placeholder profile", async () => {
+		const { provider } = createProvider([], [{ name: "Broken", id: "placeholder-id" }])
+		await giveProviderSavedProfiles(provider, "Broken", { Broken: { id: "placeholder-id" } })
+
+		await expect(provider.resolveApiTaskConfiguration()).resolves.toMatchObject({
+			taskApiConfigName: "Broken",
+			apiConfiguration: { apiProvider: "openai", openAiModelId: "previous-provider-settings" },
+		})
+	})
+
+	it("rejects stale credentials when the selected saved profile has been cleared", async () => {
+		const { provider } = createProvider([], [{ name: "Broken", id: "selected-id", apiProvider: "openai" }])
+		await giveProviderSavedProfiles(provider, "Broken", { Broken: { id: "selected-id" } })
+
+		await expect(provider.createTask("Use the selected profile")).rejects.toThrow("no configured provider")
+		expect(constructTask).not.toHaveBeenCalled()
+	})
+
+	it.each(["Replacement", "Broken"])(
+		"rejects a deleted selected identity even when a different profile is now saved as %s",
+		async (replacementName) => {
+			const { provider, removeTaskFromStack } = createProvider(
+				[],
+				[{ name: "Broken", id: "selected-id", apiProvider: "openai" }],
+			)
+			await giveProviderSavedProfiles(provider, replacementName, {
+				[replacementName]: { id: "replacement-id", apiProvider: "openai", openAiModelId: "unrelated-model" },
+			})
+
+			await expect(provider.createTask("Use my selected profile")).rejects.toThrow(/selected-id.*not found/i)
+			await expect(provider.resolveApiTaskConfiguration()).rejects.toThrow(/selected-id.*not found/i)
+			expect(constructTask).not.toHaveBeenCalled()
+			expect(removeTaskFromStack).not.toHaveBeenCalled()
+		},
+	)
+
+	it("resolves a renamed selection by ID and records the current saved name", async () => {
+		const { provider } = createProvider([], [{ name: "Broken", id: "selected-id", apiProvider: "openai" }])
+		const apiConfiguration = { apiProvider: "openai" as const, openAiModelId: "renamed-model" }
+		const secrets = await giveProviderSavedProfiles(provider, "Renamed", {
+			Renamed: { id: "selected-id", ...apiConfiguration },
+			Broken: { id: "replacement-id", apiProvider: "openai", openAiModelId: "unrelated-model" },
+		})
+		await expect(provider.resolveApiTaskConfiguration()).resolves.toMatchObject({
+			taskApiConfigName: "Renamed",
+			apiConfiguration,
+		})
+		expect(secrets.get).toHaveBeenCalledOnce()
+		await expect(provider.createTask("Use my renamed profile")).rejects.toBe(admitted)
+		expect(constructTask).toHaveBeenCalledWith(
+			expect.objectContaining({
+				taskApiConfigName: "Renamed",
+				apiConfiguration: expect.objectContaining(apiConfiguration),
+			}),
+		)
+	})
+
+	it("resolves a separately named API request against the current profile list", async () => {
+		const { provider } = createProvider([], [{ name: "Broken", id: "deleted-id", apiProvider: "openai" }])
+		const apiConfiguration = { apiProvider: "openai" as const, openAiModelId: "replacement-model" }
+		await giveProviderSavedProfiles(provider, "Broken", { Broken: { id: "replacement-id", ...apiConfiguration } })
+
+		await expect(provider.resolveApiTaskConfiguration({ currentApiConfigName: "Broken" })).resolves.toMatchObject({
+			taskApiConfigName: "Broken",
+			apiConfiguration,
+		})
 	})
 
 	it("propagates profile-storage failure without replacing the current task", async () => {

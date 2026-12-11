@@ -24,8 +24,8 @@ function mcpHub(task: Task): McpHub {
 	return hub
 }
 
-function connectedServers(hub: McpHub): McpServer[] {
-	return hub.getServers().filter((server) => !server.disabled && server.status === "connected")
+function connectedServers(hub: McpHub, forResourceListing = false): McpServer[] {
+	return hub.getServers({ forResourceListing }).filter((server) => !server.disabled && server.status === "connected")
 }
 
 /** Resource handlers select their target at execution; reusable approvals must bind that exact connection. */
@@ -97,7 +97,7 @@ async function listResources<T extends object>(
 		const method = field === "resources" ? "resources/list" : "resources/templates/list"
 		validateMcpPaginationCursor(method, params.cursor)
 		const hub = mcpHub(task)
-		const available = connectedServers(hub)
+		const available = connectedServers(hub, !params.server)
 		const targets = params.server
 			? available.filter((candidate) => candidate.name === params.server)
 			: available.sort((left, right) => left.name.localeCompare(right.name))

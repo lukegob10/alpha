@@ -566,6 +566,23 @@ describe("fileChangesFromMessages", () => {
 		expect(result[1].path).toBe("second.ts")
 	})
 
+	it("locates a long turn's changes without reading every edit before its panel mounts", () => {
+		const messages = Array.from({ length: 1_000 }, (_, index) =>
+			completedCommandEdit(`src/file-${index}.ts`, "+edit", `execution-${index}`),
+		)
+		const parse = vi.spyOn(JSON, "parse")
+		let turns: ReturnType<typeof fileChangeTurnsFromMessages>
+		try {
+			turns = fileChangeTurnsFromMessages(messages, "chat")
+			expect(parse).toHaveBeenCalledTimes(1)
+		} finally {
+			parse.mockRestore()
+		}
+		expect(turns).toHaveLength(1)
+		expect(turns[0].endIndex).toBe(messages.length - 1)
+		expect(fileChangesFromMessages(turns[0].messages)).toHaveLength(messages.length)
+	})
+
 	it("keeps applied edits attached to their own follow-up turn", () => {
 		const messages: AlphaMessage[] = [
 			msg({

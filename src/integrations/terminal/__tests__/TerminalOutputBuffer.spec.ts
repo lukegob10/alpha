@@ -6,6 +6,17 @@ import { MAX_TERMINAL_OUTPUT_BUFFER_BYTES } from "../types"
 const halfBudget = MAX_TERMINAL_OUTPUT_BUFFER_BYTES / 2
 
 describe("TerminalOutputBuffer", () => {
+	it("retains the entire byte budget when a character spans the head/tail boundary", () => {
+		const buffer = new TerminalOutputBuffer(10)
+		buffer.append("abcd")
+		buffer.append("🚀xy")
+
+		expect(buffer.parts()).toEqual([
+			{ output: "abcd", omitted: false },
+			{ output: "🚀xy", omitted: false },
+		])
+	})
+
 	it("clips the retained tail on UTF-8 boundaries and reports the exact omitted bytes", () => {
 		const buffer = new TerminalOutputBuffer()
 		const head = "h".repeat(halfBudget - 1)
@@ -18,8 +29,8 @@ describe("TerminalOutputBuffer", () => {
 
 		expect(buffer.parts()).toEqual([
 			{ output: head, omitted: false },
-			{ output: "\n[...5 bytes omitted...]\n", omitted: true },
-			{ output: middle.slice(1) + "é水", omitted: false },
+			{ output: "\n[...4 bytes omitted...]\n", omitted: true },
+			{ output: middle + "é水", omitted: false },
 		])
 
 		buffer.clear()

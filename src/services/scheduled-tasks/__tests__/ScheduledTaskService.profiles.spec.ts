@@ -3,12 +3,7 @@ import * as os from "os"
 import * as path from "path"
 import * as vscode from "vscode"
 import { EventEmitter } from "events"
-import {
-	AlphaCodeEventName,
-	type CreateScheduledTaskPayload,
-	type ExtensionMessage,
-	type ScheduledTaskRun,
-} from "@alpha-code/types"
+import { AlphaCodeEventName, type CreateScheduledTaskPayload, type ScheduledTaskRun } from "@alpha-code/types"
 
 import type { AlphaProvider } from "../../../core/webview/AlphaProvider"
 import { ScheduledTaskService } from "../ScheduledTaskService"
@@ -33,6 +28,7 @@ describe("scheduled profiles and skills", () => {
 	let service: ScheduledTaskService
 	let provider: ReturnType<typeof makeProvider>
 	let onRun: ((run: ScheduledTaskRun) => void) | undefined
+	let runUpdates: vscode.Disposable
 	const ownedStores = new Set<ScheduledTaskStore>()
 	const leaseReleases = new Set<Promise<void>>()
 
@@ -58,11 +54,7 @@ describe("scheduled profiles and skills", () => {
 			}),
 			setProviderProfile: vi.fn(),
 			providerSettingsManager: { getProfile: vi.fn().mockResolvedValue(profile) },
-			postMessageToWebview: vi.fn(async (message: ExtensionMessage) => {
-				for (const run of message.scheduledTaskRuns ?? []) {
-					if (run.alphaTaskId || run.status === "failed") onRun?.(run)
-				}
-			}),
+			postMessageToWebview: vi.fn(async () => undefined),
 		})
 	}
 
@@ -86,6 +78,14 @@ describe("scheduled profiles and skills", () => {
 		})
 		await service.runNow(taskId)
 		return finished
+	}
+
+	function observeRuns(service: ScheduledTaskService): vscode.Disposable {
+		return service.subscribeToState(async ({ runs }) => {
+			for (const run of runs) {
+				if (run.alphaTaskId || run.status === "failed") onRun?.(run)
+			}
+		})
 	}
 
 	beforeEach(async () => {
@@ -117,11 +117,13 @@ describe("scheduled profiles and skills", () => {
 			provider as unknown as AlphaProvider,
 			{ appendLine: vi.fn() } as unknown as vscode.OutputChannel,
 		)
+		runUpdates = observeRuns(service)
 		await service.initialize()
 	})
 
 	afterEach(async () => {
 		await service.dispose()
+		runUpdates.dispose()
 		Object.assign(vscode.workspace, { workspaceFolders: [] })
 		onRun = undefined
 		// Join independently owned store transactions before deleting their storage.
@@ -186,6 +188,7 @@ describe("scheduled profiles and skills", () => {
 	it("starts valid schedules after reloading an invalid due record and preserves that record", async () => {
 		const task = await service.createTask(payload())
 		await service.dispose()
+		runUpdates.dispose()
 		const invalid = {
 			...task,
 			id: "invalid-schedule",
@@ -200,6 +203,7 @@ describe("scheduled profiles and skills", () => {
 			provider as unknown as AlphaProvider,
 			{ appendLine: vi.fn() } as unknown as vscode.OutputChannel,
 		)
+		runUpdates = observeRuns(service)
 		await service.initialize()
 		const running = await runNow(task.id)
 		expect(running.status).toBe("running")

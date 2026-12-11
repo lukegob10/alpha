@@ -223,7 +223,15 @@ async function runSuite() {
 	const extension = vscode.extensions.getExtension<AlphaCodeAPI>(extensionId)
 
 	if (!extension) {
-		throw new Error(`Development extension ${extensionId} was not found`)
+		throw new Error(`Extension ${extensionId} was not found`)
+	}
+	const installedDirectory = process.env.ALPHA_E2E_INSTALLED_EXTENSION_DIR
+	if (installedDirectory) {
+		const [expected, actual] = await Promise.all([
+			fs.realpath(installedDirectory),
+			fs.realpath(extension.extensionPath),
+		])
+		if (actual !== expected) throw new Error(`VS Code selected a different installation of ${extensionId}`)
 	}
 
 	const api = extension.isActive ? extension.exports : await extension.activate()

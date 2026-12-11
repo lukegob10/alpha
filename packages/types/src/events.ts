@@ -240,6 +240,11 @@ export const taskEventSchema = z.discriminatedUnion("eventName", [
 		taskId: z.number().optional(),
 	}),
 	z.object({
+		eventName: z.literal(AlphaCodeEventName.TaskUserMessage),
+		payload: alphaCodeEventsSchema.shape[AlphaCodeEventName.TaskUserMessage],
+		taskId: z.number().optional(),
+	}),
+	z.object({
 		eventName: z.literal(AlphaCodeEventName.QueuedMessagesUpdated),
 		payload: alphaCodeEventsSchema.shape[AlphaCodeEventName.QueuedMessagesUpdated],
 		taskId: z.number().optional(),
@@ -254,6 +259,18 @@ export const taskEventSchema = z.discriminatedUnion("eventName", [
 	z.object({
 		eventName: z.literal(AlphaCodeEventName.TaskTokenUsageUpdated),
 		payload: alphaCodeEventsSchema.shape[AlphaCodeEventName.TaskTokenUsageUpdated],
+		taskId: z.number().optional(),
+	}),
+
+	// Configuration Changes
+	z.object({
+		eventName: z.literal(AlphaCodeEventName.ModeChanged),
+		payload: alphaCodeEventsSchema.shape[AlphaCodeEventName.ModeChanged],
+		taskId: z.number().optional(),
+	}),
+	z.object({
+		eventName: z.literal(AlphaCodeEventName.ProviderProfileChanged),
+		payload: alphaCodeEventsSchema.shape[AlphaCodeEventName.ProviderProfileChanged],
 		taskId: z.number().optional(),
 	}),
 

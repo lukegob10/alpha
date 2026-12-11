@@ -1681,13 +1681,16 @@ export class AgentControlStore {
 	async purgeRoot(rootTaskId: string): Promise<boolean> {
 		this.assertInitialized()
 		if (!rootTaskId.trim()) throw new Error("A root task ID is required")
-		const cursorKeyPrefix = `${rootTaskId}:`
+		// Legacy IDs can contain colons. Match the entire key using its stored recipient.
+		const isRootCursor = ([key, cursor]: [string, AgentMailboxCursor]) =>
+			key === `${rootTaskId}:${cursor.recipientTaskId}` ||
+			(!key.includes(":") && key === this.cursorKey(rootTaskId, cursor.recipientTaskId))
 		const hasRetainedState = (state: AgentControlState) =>
 			state.agents.some((record) => record.rootTaskId === rootTaskId) ||
 			state.tombstones.some((record) => record.rootTaskId === rootTaskId) ||
 			state.mailbox.some((entry) => entry.rootTaskId === rootTaskId) ||
 			Object.hasOwn(state.humanReadCursors ?? {}, rootTaskId) ||
-			Object.keys(state.mailboxCursors).some((key) => key.startsWith(cursorKeyPrefix)) ||
+			Object.entries(state.mailboxCursors).some(isRootCursor) ||
 			state.verificationObligations.some((obligation) => obligation.rootTaskId === rootTaskId)
 
 		// Preserve the existing no-write fast path for in-process persistence.
@@ -1697,17 +1700,13 @@ export class AgentControlStore {
 
 		const purged = await this.transact((draft) => {
 			if (!hasRetainedState(draft)) return false
-			for (const record of draft.agents) {
-				if (record.rootTaskId === rootTaskId && ACTIVE_STATUSES.has(record.status)) {
-					this.assertRecordOwned(draft, record, "purge its root")
-				}
-			}
+			this.assertTreeOwned(draft, rootTaskId, "purge its root")
 			draft.agents = draft.agents.filter((record) => record.rootTaskId !== rootTaskId)
 			draft.tombstones = draft.tombstones.filter((record) => record.rootTaskId !== rootTaskId)
 			draft.mailbox = draft.mailbox.filter((entry) => entry.rootTaskId !== rootTaskId)
 			if (draft.humanReadCursors) delete draft.humanReadCursors[rootTaskId]
 			draft.mailboxCursors = Object.fromEntries(
-				Object.entries(draft.mailboxCursors).filter(([key]) => !key.startsWith(cursorKeyPrefix)),
+				Object.entries(draft.mailboxCursors).filter((entry) => !isRootCursor(entry)),
 			)
 			draft.verificationObligations = draft.verificationObligations.filter(
 				(obligation) => obligation.rootTaskId !== rootTaskId,
@@ -3177,26 +3176,9 @@ export class AgentControlStore {
 				entry.acknowledgedAt ??= acknowledgedAt
 			}
 
-			const recipientEntries = draft.mailbox
-				.filter((entry) => entry.rootTaskId === address.rootTaskId && entry.recipientTaskId === address.taskId)
-				.sort((left, right) => left.sequence - right.sequence)
-			let lastDeliveredSequence = 0
-			let lastAcknowledgedSequence = 0
-			for (const entry of recipientEntries) {
-				if (entry.deliveredAt === undefined) break
-				lastDeliveredSequence = entry.sequence
-			}
-			for (const entry of recipientEntries) {
-				if (entry.acknowledgedAt === undefined) break
-				lastAcknowledgedSequence = entry.sequence
-			}
-			const cursor: AgentMailboxCursor = {
-				...this.cursorFor(draft, address),
-				lastDeliveredSequence,
-				lastAcknowledgedSequence,
-				updatedAt: acknowledgedAt,
-			}
-			draft.mailboxCursors[this.cursorKey(address)] = cursor
+			const cursor = this.cursorFromReceipts(draft, address)
+			cursor.updatedAt = acknowledgedAt
+			draft.mailboxCursors[this.cursorKey(address.rootTaskId, address.taskId)] = cursor
 			return clone(cursor)
 		})
 	}
@@ -3291,6 +3273,19 @@ export class AgentControlStore {
 			)
 		}
 		return pending.length
+	}
+
+	getWaitClaimEntries(recipient: string, rootTaskId: string, claimId: string): AgentMailboxEntry[] {
+		this.assertInitialized()
+		return this.state.mailbox
+			.filter(
+				(entry) =>
+					entry.recipientTaskId === recipient &&
+					entry.rootTaskId === rootTaskId &&
+					entry.claimChannel === "wait" &&
+					entry.claimId === claimId,
+			)
+			.map(clone)
 	}
 
 	getUnacknowledgedMailboxEntries(
@@ -3427,7 +3422,7 @@ export class AgentControlStore {
 				}
 			}
 
-			const key = this.cursorKey(address)
+			const key = this.cursorKey(address.rootTaskId, address.taskId)
 			const cursor = this.cursorFor(draft, address)
 			cursor.lastDeliveredSequence = Math.max(cursor.lastDeliveredSequence, effectiveThroughSequence)
 			if (acknowledge) {
@@ -4167,19 +4162,64 @@ export class AgentControlStore {
 	}
 
 	private cursorFor(draft: AgentControlState, address: MutableAddress): AgentMailboxCursor {
-		return (
-			draft.mailboxCursors[this.cursorKey(address)] ?? {
-				recipientTaskId: address.taskId,
-				recipientPath: address.path,
-				lastDeliveredSequence: 0,
-				lastAcknowledgedSequence: 0,
-				updatedAt: 0,
-			}
-		)
+		const key = this.cursorKey(address.rootTaskId, address.taskId)
+		const stored = draft.mailboxCursors[key]
+		if (stored) return stored
+		// An older writer could overwrite a different recipient's cursor at a shared legacy key.
+		const legacyKey = `${address.rootTaskId}:${address.taskId}`
+		if (key !== legacyKey) {
+			const legacy = draft.mailboxCursors[legacyKey]
+			return this.cursorFromReceipts(
+				draft,
+				address,
+				legacy?.recipientTaskId === address.taskId ? legacy : undefined,
+			)
+		}
+		return {
+			recipientTaskId: address.taskId,
+			recipientPath: address.path,
+			lastDeliveredSequence: 0,
+			lastAcknowledgedSequence: 0,
+			updatedAt: 0,
+		}
 	}
 
-	private cursorKey(address: MutableAddress): string {
-		return `${address.rootTaskId}:${address.taskId}`
+	private cursorFromReceipts(
+		draft: AgentControlState,
+		address: MutableAddress,
+		legacy?: AgentMailboxCursor,
+	): AgentMailboxCursor {
+		const entries = draft.mailbox
+			.filter((entry) => entry.rootTaskId === address.rootTaskId && entry.recipientTaskId === address.taskId)
+			.sort((left, right) => left.sequence - right.sequence)
+		let updatedAt = legacy?.updatedAt ?? 0
+		const contiguousThrough = (field: "deliveredAt" | "acknowledgedAt", previous = 0) => {
+			let through = 0
+			for (const entry of entries) {
+				if (entry[field] === undefined) {
+					// A global watermark can cover other agents' sequence numbers but cannot skip unread mail.
+					return previous < entry.sequence ? Math.max(previous, through) : through
+				}
+				through = entry.sequence
+				updatedAt = Math.max(updatedAt, entry[field])
+			}
+			return Math.max(through, previous)
+		}
+		const lastDeliveredSequence = contiguousThrough("deliveredAt", legacy?.lastDeliveredSequence)
+		const lastAcknowledgedSequence = contiguousThrough("acknowledgedAt", legacy?.lastAcknowledgedSequence)
+		return {
+			recipientTaskId: address.taskId,
+			recipientPath: address.path,
+			lastDeliveredSequence,
+			lastAcknowledgedSequence,
+			updatedAt,
+		}
+	}
+
+	private cursorKey(rootTaskId: string, taskId: string): string {
+		if (!rootTaskId.includes(":") && !taskId.includes(":")) return `${rootTaskId}:${taskId}`
+		// Base64url preserves the pair and contains no colon, so it cannot collide with a legacy key.
+		return Buffer.from(JSON.stringify([rootTaskId, taskId])).toString("base64url")
 	}
 
 	private assertIdempotentEvent(existing: AgentMailboxEntry, input: AppendAgentMailboxEventInput): void {

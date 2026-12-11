@@ -429,7 +429,12 @@ export class TaskSessionRegistry {
 		try {
 			return await operation()
 		} finally {
-			for (const id of taskIds) this.shared.deletingHistory.delete(id)
+			for (const id of taskIds) {
+				this.shared.deletingHistory.delete(id)
+				const session = this.sessions.get(id)
+				// The original timer may have expired while deletion held this chat.
+				if (session && !session.idleTimer) this.refreshIdleTimer(session)
+			}
 		}
 	}
 
@@ -757,8 +762,7 @@ export class TaskSessionRegistry {
 		session: TaskSession,
 		snapshot: AgentLifecycleSnapshot,
 	): void {
-		session.lifecycleSnapshot = snapshot
-		session.hasPendingToolCalls = hasPendingToolCalls(snapshot)
+		this.setSessionSnapshot(session, snapshot)
 		session.lastActivityAt = snapshot.terminalAt ?? Date.now()
 		if (this.lifecycleDegradedTaskIds.has(taskId)) return
 
@@ -779,6 +783,15 @@ export class TaskSessionRegistry {
 		})
 		session.lifecycle = projection.lifecycle
 		session.waitingReason = projection.waitingReason
+	}
+
+	private setSessionSnapshot(session: TaskSession, snapshot: AgentLifecycleSnapshot | undefined): void {
+		session.lifecycleSnapshot = snapshot
+		const pending = hasPendingToolCalls(snapshot)
+		if (session.hasPendingToolCalls !== pending) {
+			session.hasPendingToolCalls = pending
+			this.refreshIdleTimer(session)
+		}
 	}
 
 	isLifecycleDegraded(taskId: string | undefined): boolean {
@@ -814,18 +827,14 @@ export class TaskSessionRegistry {
 		if (taskId === undefined) {
 			this.lifecycleSnapshots.clear()
 			for (const session of this.sessions.values()) {
-				session.lifecycleSnapshot = undefined
-				session.hasPendingToolCalls = false
+				this.setSessionSnapshot(session, undefined)
 			}
 			return
 		}
 
 		this.lifecycleSnapshots.delete(taskId)
 		const session = this.sessions.get(taskId)
-		if (session) {
-			session.lifecycleSnapshot = undefined
-			session.hasPendingToolCalls = false
-		}
+		if (session) this.setSessionSnapshot(session, undefined)
 	}
 
 	private getCurrentTaskAsk(task: Task): AlphaMessage | undefined {
@@ -935,6 +944,7 @@ export class TaskSessionRegistry {
 			typeof task.hasPendingSteerMessage === "function" ? task.hasPendingSteerMessage() : false
 		const metadata: LiveTaskMetadata = {
 			id: task.taskId,
+			...(task.instanceId ? { instanceId: task.instanceId } : {}),
 			...(task.orchestrationParentTaskId ? { orchestrationParentTaskId: task.orchestrationParentTaskId } : {}),
 			...(task.orchestrationWorkspaceMode ? { orchestrationWorkspaceMode: task.orchestrationWorkspaceMode } : {}),
 			...(task.orchestrationParentTaskId
@@ -956,6 +966,7 @@ export class TaskSessionRegistry {
 			turnId: session.lifecycleSnapshot?.turnId,
 			hasPendingToolCalls: session.hasPendingToolCalls,
 			hasPendingSteer,
+			activeAskTs: taskAsk?.ts ?? null,
 			isWaitingForInput,
 			lastUpdatedAt: Math.max(
 				session.lastActivityAt,

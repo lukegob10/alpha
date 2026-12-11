@@ -4,8 +4,10 @@ import { DirectoryScanner } from "../scanner"
 import { stat } from "fs/promises"
 import * as vscode from "vscode"
 import { AlphaIgnoreController } from "../../../../core/ignore/AlphaIgnoreController"
-import { MAX_LIST_FILES_LIMIT_CODE_INDEX } from "../../constants"
+import { BATCH_PROCESSING_CONCURRENCY, MAX_LIST_FILES_LIMIT_CODE_INDEX, PARSING_CONCURRENCY } from "../../constants"
 import { EmbeddingRequestError } from "../../shared/embedding-retry"
+import * as embeddingInput from "../../shared/embedding-input"
+import { resolveIndexFilePath } from "../../shared/get-relative-path"
 
 // Unit fixtures use virtual paths; real junction admission is covered by indexing-containment.spec.ts.
 vi.mock("../../shared/get-relative-path", async (importOriginal) => ({
@@ -213,6 +215,49 @@ describe("DirectoryScanner", () => {
 			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalled()
 		})
 
+		it("admits paths only as parser slots free up and stops admitting them on cancellation", async () => {
+			const files = Array.from({ length: PARSING_CONCURRENCY * 10 }, (_, index) => `test/file${index}.ts`)
+			let pathsAdmitted = 0
+			const paths = new Proxy(files, {
+				get(target, key, receiver) {
+					if (typeof key === "string" && /^\d+$/.test(key)) pathsAdmitted++
+					return Reflect.get(target, key, receiver)
+				},
+			})
+			vi.spyOn(AlphaIgnoreController.prototype, "filterPaths").mockReturnValue(paths)
+			let release!: () => void
+			const blocked = new Promise<void>((resolve) => {
+				release = resolve
+			})
+			let notifyFull!: () => void
+			const full = new Promise<void>((resolve) => {
+				notifyFull = resolve
+			})
+			let resolving = 0
+			const controller = new AbortController()
+			await vi.mocked(resolveIndexFilePath).withImplementation(
+				async () => {
+					if (++resolving === PARSING_CONCURRENCY) notifyFull()
+					await blocked
+					return undefined
+				},
+				async () => {
+					const scan = scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal)
+					await full
+					const admittedBeforeCancel = pathsAdmitted
+					controller.abort()
+					release()
+					await scan
+
+					expect(admittedBeforeCancel).toBe(PARSING_CONCURRENCY)
+					expect(pathsAdmitted).toBe(PARSING_CONCURRENCY)
+					expect(resolveIndexFilePath).toHaveBeenCalledTimes(PARSING_CONCURRENCY)
+					expect(mockCacheManager.getAllHashes).not.toHaveBeenCalled()
+					expect(mockVectorStore.replaceFilePoints).not.toHaveBeenCalled()
+				},
+			)
+		})
+
 		it("should skip files larger than MAX_FILE_SIZE_BYTES", async () => {
 			const { listFiles } = await import("../../../glob/list-files")
 			vi.mocked(listFiles).mockResolvedValue([["test/file1.js"], false])
@@ -285,6 +330,17 @@ describe("DirectoryScanner", () => {
 			await scanner.scanDirectory("/test")
 			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledWith("old/file.js")
 			expect(mockCacheManager.deleteHash).toHaveBeenCalledWith("old/file.js")
+		})
+
+		it("stops pruning after settling the deletion that was underway when cancelled", async () => {
+			const controller = new AbortController()
+			mockCacheManager.getAllHashes.mockReturnValue({ "old/first.js": "hash1", "old/second.js": "hash2" })
+			mockVectorStore.deletePointsByFilePath.mockImplementationOnce(async () => controller.abort())
+
+			await scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal)
+
+			expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledExactlyOnceWith("old/first.js")
+			expect(mockCacheManager.deleteHash).toHaveBeenCalledExactlyOnceWith("old/first.js")
 		})
 
 		it("should filter out files in hidden directories", async () => {
@@ -526,6 +582,78 @@ describe("DirectoryScanner", () => {
 					mockVectorStore.upsertPoints.mock.calls[1][0],
 				)
 				expect(mockCacheManager.updateHash).toHaveBeenCalledOnce()
+			} finally {
+				vi.useRealTimers()
+			}
+		})
+
+		it("retries a failed file without rewriting an already committed sibling", async () => {
+			vi.useFakeTimers()
+			try {
+				mockVectorStore.replaceFilePoints
+					.mockResolvedValueOnce(undefined)
+					.mockRejectedValueOnce(new Error("busy"))
+				const onError = vi.fn()
+				const run = scanner.scanDirectory("/test", onError)
+				await vi.runAllTimersAsync()
+				await run
+
+				expect(onError).not.toHaveBeenCalled()
+				expect(mockVectorStore.replaceFilePoints.mock.calls.map(([file]: [string]) => file)).toEqual([
+					"test/file1.js",
+					"test/file2.js",
+					"test/file2.js",
+				])
+				expect(mockCacheManager.updateHash).toHaveBeenCalledTimes(2)
+			} finally {
+				vi.useRealTimers()
+			}
+		})
+
+		it("partitions a mixed batch in one pass and reuses the partition on a storage retry", async () => {
+			vi.useFakeTimers()
+			try {
+				const files = Array.from({ length: 20 }, (_, index) => `test/file${index}.ts`)
+				const { listFiles } = await import("../../../glob/list-files")
+				vi.mocked(listFiles).mockResolvedValue([files, false])
+				const chunks = (file: string) => (file === files[0] ? [] : [1, 2, 3].map((line) => `${file}:${line}`))
+				mockCodeParser.parseFile.mockImplementation(async (file: string) =>
+					chunks(file).map((content, index) => ({
+						file_path: file,
+						content,
+						start_line: index + 1,
+						end_line: index + 1,
+						segmentHash: content,
+					})),
+				)
+				const createPoint = embeddingInput.createIndexPoint
+				let pathReads = 0
+				vi.spyOn(embeddingInput, "createIndexPoint").mockImplementation((...args) => {
+					const point = createPoint(...args)
+					const filePath = point.payload.filePath
+					Object.defineProperty(point.payload, "filePath", {
+						get: () => {
+							pathReads++
+							return filePath
+						},
+					})
+					return point
+				})
+				mockVectorStore.replaceFilePoints.mockRejectedValueOnce(new Error("busy"))
+
+				const run = scanner.scanDirectory("/test")
+				await vi.runAllTimersAsync()
+				await run
+
+				const totalPoints = files.flatMap(chunks).length
+				expect(pathReads).toBeLessThanOrEqual(totalPoints)
+				expect(mockVectorStore.replaceFilePoints).toHaveBeenCalledTimes(files.length + 1)
+				for (const [file, points] of mockVectorStore.replaceFilePoints.mock.calls) {
+					expect(points.map((point: ReturnType<typeof createPoint>) => point.payload.codeChunk)).toEqual(
+						chunks(file),
+					)
+				}
+				expect(mockCacheManager.updateHash).toHaveBeenCalledTimes(files.length)
 			} finally {
 				vi.useRealTimers()
 			}
@@ -910,5 +1038,66 @@ describe("DirectoryScanner", () => {
 		expect(mockVectorStore.deletePointsByMultipleFilePaths).not.toHaveBeenCalled()
 		expect(mockVectorStore.upsertPoints).not.toHaveBeenCalled()
 		expect(mockCacheManager.updateHash).not.toHaveBeenCalled()
+	})
+
+	it("finishes only admitted file writes when cancelling a mixed batch of changed files", async () => {
+		const batchSize = 3
+		const maxInFlightFiles = batchSize * BATCH_PROCESSING_CONCURRENCY
+		const files = Array.from({ length: maxInFlightFiles * 4 }, (_, index) => `test/file${index}.ts`)
+		const { listFiles } = await import("../../../glob/list-files")
+		vi.mocked(listFiles).mockResolvedValue([files, false])
+		mockCacheManager.getHash.mockReturnValue("old-hash")
+		mockCodeParser.parseFile.mockImplementation(async (filePath: string) =>
+			filePath === files[0]
+				? [
+						{
+							file_path: filePath,
+							content: "source",
+							start_line: 1,
+							end_line: 1,
+							identifier: "source",
+							type: "function",
+							fileHash: "new-hash",
+							segmentHash: "segment",
+						},
+					]
+				: [],
+		)
+		let notifyWrite!: () => void
+		const writeStarted = new Promise<void>((resolve) => {
+			notifyWrite = resolve
+		})
+		let release!: () => void
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		mockVectorStore.replaceFilePoints.mockImplementationOnce(async () => {
+			notifyWrite()
+			await blocked
+		})
+		const scanner = new DirectoryScanner(
+			mockEmbedder,
+			mockVectorStore,
+			mockCodeParser,
+			mockCacheManager,
+			mockIgnoreInstance,
+			batchSize,
+		)
+		const controller = new AbortController()
+		const scanning = scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal)
+		const settled = scanning.catch((error: unknown) => {
+			expect(error).toMatchObject({ name: "AbortError" })
+		})
+		await writeStarted
+		const admittedFiles = mockVectorStore.replaceFilePoints.mock.calls.map(([file]: [string]) => file)
+		controller.abort()
+		release()
+		await settled
+
+		expect(mockVectorStore.replaceFilePoints).toHaveBeenCalledTimes(admittedFiles.length)
+		expect(mockCacheManager.updateHash.mock.calls.map(([file]: [string]) => file).sort()).toEqual(
+			admittedFiles.sort(),
+		)
+		expect(mockCacheManager.updateHash).toHaveBeenCalledWith(files[0], expect.any(String))
 	})
 })

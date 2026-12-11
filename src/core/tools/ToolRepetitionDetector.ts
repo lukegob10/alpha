@@ -281,6 +281,22 @@ export class ToolRepetitionDetector {
 		this.strategyChangeIssued = false
 	}
 
+	/** Copy unresolved effect retry blocks to a fresh same-host replacement. */
+	public inheritUnresolvedEffects(source: ToolRepetitionDetector): void {
+		for (const [key, { failure, operations }] of source.failureAllowances) {
+			if (failure.outcome === "unknown") {
+				this.failureAllowances.set(key, {
+					failure: structuredClone(failure),
+					operations: new Set(operations),
+					attempts: 0,
+				})
+			}
+		}
+		if (source.failureCapacity?.outcome === "unknown") {
+			this.failureCapacity = structuredClone(source.failureCapacity)
+		}
+	}
+
 	/** Pure, bounded gate for previously failed effects; inspection and alternatives remain available. */
 	public getRetryBlock(toolName: string, args: unknown): ToolFailureMetadata | undefined {
 		if (this.failureCapacity) return this.failureCapacity

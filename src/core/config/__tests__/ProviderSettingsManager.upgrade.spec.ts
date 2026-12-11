@@ -19,14 +19,45 @@ function savedProfiles(profiles: unknown) {
 		}),
 		delete: vi.fn(),
 	}
+	const globalState = { get: vi.fn<() => unknown>(), update: vi.fn() }
 	const context = {
 		secrets,
-		globalState: { get: vi.fn(), update: vi.fn() },
+		globalState,
 	} as unknown as ExtensionContext
-	return { context, secrets, read: () => JSON.parse(content) as ProviderProfiles }
+	return { context, globalState, secrets, read: () => JSON.parse(content) as ProviderProfiles }
 }
 
 describe("provider profile upgrade continuity", () => {
+	it.each(["unavailable", "malformed"] as const)(
+		"keeps profiles usable and retries when the legacy rate limit is %s",
+		async (failure) => {
+			const saved = savedProfiles({
+				currentApiConfigName: "selected",
+				apiConfigs: {
+					selected: { id: "selected-id", apiProvider: "openai" },
+					other: { id: "other-id", apiProvider: "openai", rateLimitSeconds: 8 },
+				},
+				modeApiConfigs: { code: "selected-id" },
+				migrations: { ...migrations, rateLimitSecondsMigrated: false },
+			})
+			saved.globalState.get.mockImplementation(() => {
+				if (failure === "unavailable") throw new Error("storage unavailable")
+				return "invalid"
+			})
+			const manager = new ProviderSettingsManager(saved.context)
+			await manager.initialize()
+
+			expect(saved.secrets.store).not.toHaveBeenCalled()
+			await expect(manager.getAvailableProfile("selected")).resolves.toMatchObject({ apiProvider: "openai" })
+			saved.globalState.get.mockReturnValue(2.5)
+			await manager.initialize()
+			expect(saved.read().apiConfigs.selected.rateLimitSeconds).toBe(2.5)
+			expect(saved.read().apiConfigs.other.rateLimitSeconds).toBe(8)
+			expect(saved.read().migrations?.rateLimitSecondsMigrated).toBe(true)
+			expect(saved.secrets.store).toHaveBeenCalledOnce()
+		},
+	)
+
 	it("assigns legacy profile IDs before binding modes to the selected profile", async () => {
 		const saved = savedProfiles({
 			currentApiConfigName: "selected",

@@ -2,6 +2,8 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs/promises"
 import os from "os"
 import path from "path"
+import { t } from "../../../i18n"
+import * as atomicWrite from "../../../core/task-persistence/atomicWrite"
 import { TicketStore } from "../TicketStore"
 
 vi.mock("fs/promises", async (importOriginal) => {
@@ -38,6 +40,56 @@ describe("TicketStore", () => {
 		expect(await store.markdownPath(created.id)).toBe(path.join(store.directory, status, `${created.id}.md`))
 		expect(await store.read(created.id)).toEqual(created)
 	})
+
+	it("replays a create intent across owners without reserving another reference", async () => {
+		const creationId = "01a8da86-315b-4e33-9fac-46931958aea7"
+		const input = { name: "Saved ticket", description: "First version" }
+		const created = await store.create(input, undefined, "complete", creationId)
+		const reopened = await TicketStore.forWorkspace(workspace, home)
+
+		expect(created.id).toBe(creationId)
+		expect(await reopened.create(input, undefined, "complete", creationId)).toEqual(created)
+		const conflict = t("common:ticketCreation.conflict", { reference: created.reference })
+		await expect(reopened.create({ ...input, name: "Changed" }, undefined, "complete", creationId)).rejects.toThrow(
+			conflict,
+		)
+		await expect(reopened.create(input, undefined, "backlog", creationId)).rejects.toThrow(conflict)
+		expect((await reopened.list()).tickets.map((ticket) => ticket.id)).toEqual([created.id])
+
+		const moved = await reopened.update({
+			id: created.id,
+			expectedRevision: created.revision,
+			status: "in-progress",
+		})
+		expect(await store.create(input, undefined, "complete", creationId)).toEqual(moved)
+		const distinct = await reopened.create(input, undefined, "complete", "b3fd7c32-6338-41ee-8c86-e2da2ccf066d")
+		expect([created.reference, distinct.reference]).toEqual(["PRO-01", "PRO-02"])
+	})
+
+	it("keeps the local create receipt across imported changes and omits it from exports", async () => {
+		const creationId = "bb042dd2-4028-4b60-8289-13273150dd3b"
+		const input = { name: "Original" }
+		const created = await store.create(input, undefined, "backlog", creationId)
+		const [entry] = await store.exportTickets({ ids: [created.id] })
+		expect(entry.markdown).not.toContain("alphaCreationFingerprint")
+
+		const plan = await store.previewImport([
+			{
+				...entry,
+				markdown: entry.markdown.replace("name: Original", "name: Imported\nalphaCreationFingerprint: foreign"),
+			},
+		])
+		expect(await store.importTickets(plan, { mode: "update", resetStatus: false })).toEqual({
+			imported: 1,
+			skipped: 0,
+		})
+		expect(await store.create(input, undefined, "backlog", creationId)).toMatchObject({
+			id: created.id,
+			reference: created.reference,
+			name: "Imported",
+		})
+	})
+
 	it.each(["PRO-01", "pro1", "PRO number 1"])(
 		"rejects a changed %s reference between resolution and the authoritative read",
 		async (locator) => {
@@ -502,6 +554,15 @@ describe("TicketStore", () => {
 		expect((await store.read(ticket.id)).description).toBe(description)
 	})
 
+	it.each([
+		["a fence-shaped line with trailing text", "~~~markdown\n~~~example\n## Context\n~~~"],
+		["an indented code line", "\t~~~"],
+		["backticks inside a backtick fence info string", "```example `code`"],
+	])("keeps the ticket fields intact for %s", async (_case, description) => {
+		const ticket = await store.create({ name: "Markdown", description, context: "Ticket context" })
+		expect(await store.read(ticket.id)).toMatchObject({ description, context: "Ticket context" })
+	})
+
 	it("serializes two store instances and rejects the stale writer", async () => {
 		const ticket = await store.create({ name: "Concurrent" })
 		const second = await TicketStore.forWorkspace(workspace, home)
@@ -555,5 +616,55 @@ describe("TicketStore", () => {
 		await store.recoverPendingMoves()
 		expect((await store.read(ticket.id)).status).toBe("in-progress")
 		await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" })
+	})
+
+	it.each([
+		["move", "source"],
+		["move", "target"],
+		["move", "new target"],
+		["import", "source"],
+		["import", "target"],
+		["import", "new target"],
+	] as const)("keeps the %s journal when the %s changes during target publication", async (kind, edited) => {
+		const ticket = await store.create({ name: "Original ticket" })
+		const source = await store.markdownPath(ticket.id)
+		const target = path.join(store.directory, "in-progress", `${ticket.id}.md`)
+		const original = await fs.readFile(source, "utf8")
+		const text = original.replace("Original ticket", "Updated ticket")
+		const intent =
+			kind === "move"
+				? { id: ticket.id, from: "backlog", to: "in-progress", revision: ticket.revision, text }
+				: {
+						version: 1,
+						operations: [
+							{
+								id: ticket.id,
+								fromStatus: "backlog",
+								status: "in-progress",
+								expectedRevision: ticket.revision,
+								text,
+							},
+						],
+					}
+		const journal = path.join(store.directory, `.${kind}.json`)
+		await fs.writeFile(journal, JSON.stringify(intent))
+		const note = "\n## External notes\nKeep this edit.\n"
+		const write = atomicWrite.atomicWriteText
+		vi.spyOn(atomicWrite, "atomicWriteText").mockImplementation(async (file, contents, options) => {
+			if (file === target && edited === "new target") {
+				await fs.mkdir(path.dirname(target), { recursive: true })
+				await fs.writeFile(target, text + note, { flag: "wx" })
+			}
+			await write(file, contents, options)
+			if (file === target && edited !== "new target")
+				await fs.appendFile(edited === "source" ? source : target, note)
+		})
+
+		if (edited === "new target") await expect(store.recoverPendingMoves()).rejects.toMatchObject({ code: "EEXIST" })
+		else await expect(store.recoverPendingMoves()).rejects.toThrow("conflicts with an external edit")
+		await expect(store.recoverPendingMoves()).rejects.toThrow("conflicts with an external edit")
+		expect(await fs.readFile(source, "utf8")).toBe(original + (edited === "source" ? note : ""))
+		expect(await fs.readFile(target, "utf8")).toBe(text + (edited === "source" ? "" : note))
+		expect(await fs.readFile(journal, "utf8")).toBe(JSON.stringify(intent))
 	})
 })

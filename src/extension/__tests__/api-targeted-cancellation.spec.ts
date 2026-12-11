@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type * as vscode from "vscode"
+import * as vscode from "vscode"
 
 import { type TaskCommand, TaskCommandName } from "@alpha-code/types"
 import { IpcServer } from "@alpha-code/ipc"
@@ -86,12 +86,15 @@ describe("API targeted IPC cancellation", () => {
 	})
 
 	it("retains current-task semantics for a legacy command without data", () => {
+		vi.mocked(provider.getCurrentTask).mockReturnValue({ taskId: "legacy-root" } as ReturnType<
+			AlphaProvider["getCurrentTask"]
+		>)
 		const cancelCurrentTask = vi.spyOn(api, "cancelCurrentTask")
 
 		ipcMock.handler!("client", { commandName: TaskCommandName.CancelTask })
 
 		expect(cancelCurrentTask).toHaveBeenCalledOnce()
-		expect(cancelTask).toHaveBeenCalledExactlyOnceWith()
+		expect(cancelTask).toHaveBeenCalledExactlyOnceWith("legacy-root")
 	})
 
 	it("addresses the requested root while another task is visible", () => {
@@ -153,7 +156,7 @@ describe("API targeted IPC cancellation", () => {
 	it("contains targeted cleanup failures without retrying against a different task", async () => {
 		const failureLogged = barrier()
 		log.mockImplementation((message: string) => {
-			if (message === "[API] CancelTask failed: cleanup failed") failureLogged.resolve()
+			if (message === "[API] CancelTask failed") failureLogged.resolve()
 		})
 		cancelTask.mockRejectedValueOnce(new Error("cleanup failed"))
 		const cancelCurrentTask = vi.spyOn(api, "cancelCurrentTask")
@@ -175,9 +178,48 @@ describe("API targeted IPC cancellation", () => {
 	})
 
 	it("preserves the public current-task method and propagates its cleanup failure", async () => {
+		vi.mocked(provider.getCurrentTask).mockReturnValue({ taskId: "current-root" } as ReturnType<
+			AlphaProvider["getCurrentTask"]
+		>)
 		cancelTask.mockRejectedValueOnce(new Error("public cleanup failed"))
 
 		await expect(api.cancelCurrentTask()).rejects.toThrow("public cleanup failed")
-		expect(cancelTask).toHaveBeenCalledExactlyOnceWith()
+		expect(cancelTask).toHaveBeenCalledExactlyOnceWith("current-root")
+	})
+
+	it.each([false, true])("closes the host for an IPC request only after a successful save (%s)", async (saved) => {
+		const handled = barrier()
+		log.mockImplementation((message: string) => {
+			if (message === "[API] CloseTask failed") handled.resolve()
+		})
+		const execute = vi.mocked(vscode.commands.executeCommand)
+		execute.mockResolvedValueOnce(saved).mockImplementationOnce(async () => handled.resolve())
+		try {
+			ipcMock.handler!("client", { commandName: TaskCommandName.CloseTask })
+			await handled.promise
+
+			expect(execute.mock.calls.map(([command]) => command)).toEqual(
+				saved
+					? ["workbench.action.files.saveFiles", "workbench.action.closeWindow"]
+					: ["workbench.action.files.saveFiles"],
+			)
+		} finally {
+			execute.mockReset()
+		}
+	})
+
+	it("delivers private IPC input without logging the input or raw errors", async () => {
+		const failed = barrier()
+		const privateText = "Private prompt canary"
+		const send = vi.spyOn(api, "sendMessage").mockRejectedValue(new Error(privateText))
+		log.mockImplementation((message: string) => {
+			if (message.startsWith("[API] SendMessage failed")) failed.resolve()
+		})
+
+		ipcMock.handler!("client", { commandName: TaskCommandName.SendMessage, data: { text: privateText } })
+		await failed.promise
+
+		expect(send).toHaveBeenCalledExactlyOnceWith(privateText, undefined)
+		expect(JSON.stringify(log.mock.calls)).not.toContain(privateText)
 	})
 })

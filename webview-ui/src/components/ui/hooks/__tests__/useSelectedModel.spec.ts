@@ -113,6 +113,15 @@ describe("selected model metadata", () => {
 		expect(configuration.apiModelId).toBe("partner-future")
 	})
 
+	it("uses the runtime catalog ID and attachment capabilities for a mixed-case Vertex Gemini profile", () => {
+		const configuration: ProviderSettings = { apiProvider: "vertex", apiModelId: " Gemini-3.7-Flash " }
+		expect(useSelectedModel(configuration)).toMatchObject({
+			id: "gemini-3.7-flash",
+			info: { supportsImages: true, contextWindow: vertexModels["gemini-3.7-flash"].contextWindow },
+		})
+		expect(configuration.apiModelId).toBe(" Gemini-3.7-Flash ")
+	})
+
 	it.each([" ClaUde-future ", " GeMINi-future "])(
 		"does not borrow partner temperature metadata for the unknown %s model family",
 		(apiModelId) => {

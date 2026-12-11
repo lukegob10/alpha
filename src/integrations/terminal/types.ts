@@ -1,4 +1,5 @@
 import EventEmitter from "events"
+import type { CommandToolResult } from "@alpha-code/types"
 
 export type AlphaTerminalProvider = "vscode" | "execa"
 
@@ -32,6 +33,11 @@ export interface CommandShellLaunch {
 	readonly identity: string
 }
 
+export interface TerminalProcessOrigin {
+	readonly taskId: string | undefined
+	readonly cwd: string
+}
+
 export interface AlphaTerminal {
 	readonly shellLaunch?: CommandShellLaunch
 	provider: AlphaTerminalProvider
@@ -50,9 +56,10 @@ export interface AlphaTerminal {
 	) => AlphaTerminalProcessResultPromise
 	setActiveStream(stream: AsyncIterable<string> | undefined, pid?: number): void
 	shellExecutionComplete(exitDetails: ExitCodeDetails): void
+	getProcessOrigin(process: AlphaTerminalProcess): TerminalProcessOrigin | undefined
 	getProcessesWithOutput(): AlphaTerminalProcess[]
 	getUnretrievedOutput(): string
-	getLastCommand(): string
+	getLastCommand(include?: (process: AlphaTerminalProcess) => boolean): string
 	cleanCompletedProcessQueue(): void
 }
 
@@ -93,6 +100,7 @@ export interface AlphaTerminalProcess extends EventEmitter<AlphaTerminalProcessE
 	command: string
 	/** Host proof used to reject automatic replay after a terminal observation failure. */
 	readonly hasSubmittedCommand?: boolean
+	readonly pendingOutputLeaderExit?: CommandToolResult["leader_exit"]
 	/** True only after the process emitted its terminal completed/error event. */
 	isSettled?: boolean
 	/** Completed observers and output persistence have released their ownership. */
@@ -107,8 +115,9 @@ export interface AlphaTerminalProcess extends EventEmitter<AlphaTerminalProcessE
 	 * A cap cannot split a surrogate pair; a one-unit budget may return empty.
 	 * Cleanup may emit up to MAX_TERMINAL_OUTPUT_RECEIPT_CARRY_CHARACTERS
 	 * additional deferred ESC/CSI prefix characters in a later receipt.
+	 * With boundRenderedOutput, that overflow stays unread for the next receipt.
 	 */
-	captureUnretrievedOutput(maxCharacters?: number): TerminalOutputReceipt
+	captureUnretrievedOutput(maxCharacters?: number, boundRenderedOutput?: boolean): TerminalOutputReceipt
 	trimRetrievedOutput: () => void
 }
 
@@ -124,6 +133,7 @@ export interface AlphaTerminalProcessEvents {
 	completed: [output?: string]
 	stream_available: [stream: AsyncIterable<string>]
 	shell_execution_started: [pid: number | undefined]
+	leader_exited_with_open_output: []
 	shell_execution_complete: [exitDetails: ExitCodeDetails]
 	error: [error: Error]
 	no_shell_integration: [message: string]

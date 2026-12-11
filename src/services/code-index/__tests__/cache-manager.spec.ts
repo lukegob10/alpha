@@ -38,10 +38,17 @@ describe("CacheManager", () => {
 	let mockWorkspacePath: string
 	let mockCachePath: vscode.Uri
 	let cacheManager: CacheManager
+	const targetIdentity = "a".repeat(64)
+	const persisted = (fileHashes: Record<string, string>, identity: string | null = null) => ({
+		version: 1,
+		targetIdentity: identity,
+		fileHashes,
+	})
 
 	beforeEach(() => {
 		// Reset all mocks
 		vitest.clearAllMocks()
+		vitest.mocked(safeWriteJson).mockReset().mockResolvedValue(undefined)
 
 		// Mock context
 		mockWorkspacePath = "/mock/workspace"
@@ -75,20 +82,31 @@ describe("CacheManager", () => {
 	describe("initialize", () => {
 		it("loads the VS Code Uint8Array cache contract", async () => {
 			;(vscode.workspace.fs.readFile as Mock).mockResolvedValue(
-				new TextEncoder().encode(JSON.stringify({ "file.ts": "hash" })),
+				new TextEncoder().encode(JSON.stringify(persisted({ "file.ts": "hash" }, targetIdentity))),
 			)
 			await cacheManager.initialize()
+			expect(cacheManager.matchesTarget(targetIdentity)).toBe(true)
 			expect(cacheManager.getHash("file.ts")).toBe("hash")
 		})
-		it("should load existing cache file successfully", async () => {
+		it("loads saved hashes for the matching vector target", async () => {
 			const mockCache = { "file1.ts": "hash1", "file2.ts": "hash2" }
-			const mockBuffer = Buffer.from(JSON.stringify(mockCache))
+			const mockBuffer = Buffer.from(JSON.stringify(persisted(mockCache, targetIdentity)))
 			;(vscode.workspace.fs.readFile as Mock).mockResolvedValue(mockBuffer)
 
 			await cacheManager.initialize()
 
 			expect(vscode.workspace.fs.readFile).toHaveBeenCalledWith(mockCachePath)
+			expect(cacheManager.matchesTarget(targetIdentity)).toBe(true)
+			expect(cacheManager.matchesTarget("b".repeat(64))).toBe(false)
 			expect(cacheManager.getAllHashes()).toEqual(mockCache)
+		})
+
+		it("does not adopt hashes from the legacy cache with no destination identity", async () => {
+			;(vscode.workspace.fs.readFile as Mock).mockResolvedValue(Buffer.from('{"file.ts":"unscoped-hash"}'))
+			await cacheManager.initialize()
+
+			expect(cacheManager.matchesTarget(targetIdentity)).toBe(false)
+			expect(cacheManager.getHash("file.ts")).toBeUndefined()
 		})
 
 		it("should handle missing cache file by creating empty cache", async () => {
@@ -151,7 +169,7 @@ describe("CacheManager", () => {
 
 			// Verify the saved data
 			const savedData = (safeWriteJson as Mock).mock.calls[0][1]
-			expect(savedData).toEqual({ [filePath]: hash })
+			expect(savedData).toEqual(persisted({ [filePath]: hash }))
 		})
 
 		it("should handle save errors gracefully", async () => {
@@ -185,12 +203,12 @@ describe("CacheManager", () => {
 			})
 			cacheManager.updateHash("file.ts", "old-hash")
 			await Promise.resolve()
-			const clear = cacheManager.clearCacheFile()
+			const clear = cacheManager.clearCacheFile(targetIdentity)
 			await Promise.resolve()
-			expect(writes).toEqual([{ "file.ts": "old-hash" }])
+			expect(writes).toEqual([persisted({ "file.ts": "old-hash" })])
 			release()
 			await clear
-			expect(writes).toEqual([{ "file.ts": "old-hash" }, {}])
+			expect(writes).toEqual([persisted({ "file.ts": "old-hash" }), persisted({}, targetIdentity)])
 			expect(cacheManager.getAllHashes()).toEqual({})
 		})
 		it("should clear cache file and reset state", async () => {
@@ -202,7 +220,7 @@ describe("CacheManager", () => {
 
 			await cacheManager.clearCacheFile()
 
-			expect(safeWriteJson).toHaveBeenCalledWith(mockCachePath.fsPath, {})
+			expect(safeWriteJson).toHaveBeenCalledWith(mockCachePath.fsPath, persisted({}))
 			expect(cacheManager.getAllHashes()).toEqual({})
 		})
 

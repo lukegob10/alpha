@@ -1,7 +1,10 @@
-import { Task } from "../task/Task"
-import { AlphaProvider } from "./AlphaProvider"
-import { saveTaskMessages } from "../task-persistence"
 import * as vscode from "vscode"
+import type { CheckpointRestorePayload } from "@alpha-code/types"
+
+import { t } from "../../i18n"
+import type { Task } from "../task/Task"
+import { saveTaskMessages } from "../task-persistence"
+import type { AlphaProvider } from "./AlphaProvider"
 import { awaitTaskCancellationBoundary } from "./TaskCancellationBoundary"
 
 export interface CheckpointRestoreConfig {
@@ -20,6 +23,110 @@ export interface CheckpointRestoreConfig {
 
 const pendingRestarts = new WeakSet<Task>()
 
+export type CheckpointRestoreTarget = { task: Task; owner: AlphaProvider }
+
+export function captureCheckpointRestoreTarget(
+	provider: AlphaProvider,
+	taskId: string | undefined,
+): CheckpointRestoreTarget | undefined {
+	if (!taskId) return undefined
+	const task = provider.getLiveTask(taskId)
+	if (!task) return undefined
+	const owner = provider.getTaskOwner(task.taskId) ?? provider
+	return { task, owner }
+}
+
+async function reopenRewoundTask(
+	requester: AlphaProvider,
+	owner: AlphaProvider,
+	task: Task,
+	options: {
+		editedPrompt?: { text: string; images?: string[] }
+		requireExplicitResume?: boolean
+		preserveSelection?: boolean
+		isCurrentTask?: () => boolean
+	} = {},
+): Promise<void> {
+	const { editedPrompt, requireExplicitResume, preserveSelection } = options
+	const changed = new Error("The task changed before its history could be reopened")
+	const isCurrentTask = options.isCurrentTask ?? (() => owner.getLiveTask(task.taskId) === task)
+	if (!isCurrentTask()) throw changed
+	const { historyItem } = await owner.getTaskWithId(task.taskId, { includeApiConversationHistory: false })
+	if (!isCurrentTask()) throw changed
+
+	const background = owner.getCurrentTask()?.taskId !== task.taskId
+	let superseded = false
+	const restored = await owner.createTaskWithHistoryItem(
+		{ ...historyItem, rootTask: task.rootTask, parentTask: task.parentTask },
+		{
+			...(editedPrompt ? { startTask: false } : {}),
+			...(requireExplicitResume ? { requireExplicitResume: true } : {}),
+			preserveExisting: true,
+			preserveSelection: preserveSelection ?? background,
+			background,
+			navigationGeneration: owner.getTaskNavigationGeneration(),
+			isRestoreCurrent: () => {
+				superseded ||= !isCurrentTask()
+				return !superseded
+			},
+		},
+	)
+	// Superseded admissions can return the current runtime to navigation callers.
+	if (superseded || restored === task || owner.getLiveTask(task.taskId) !== restored) throw changed
+	if (editedPrompt) await restored.resumeWithEditedMessage(editedPrompt.text, editedPrompt.images)
+	if (requester !== owner && requester.getCurrentTask() === restored) await requester.postTaskStateToWebview()
+}
+
+export async function handleDirectCheckpointRestore(
+	requester: AlphaProvider,
+	{ task, owner }: CheckpointRestoreTarget,
+	payload: CheckpointRestorePayload,
+	isCurrentWebview = () => true,
+): Promise<void> {
+	let ownsCancellation: (() => boolean) | void
+	const isCurrentTask = () => owner.getLiveTask(task.taskId) === task && (ownsCancellation?.() ?? true)
+	const isRestoreCurrent = () => isCurrentTask() && isCurrentWebview()
+	if (!isRestoreCurrent()) return
+
+	let failed = false
+	try {
+		await task.historyHydrationReady
+		if (!isRestoreCurrent()) return
+		// Initialization can use the task's lifetime only until we stop it.
+		const { getCheckpointService } = await import("../checkpoints")
+		if (!isRestoreCurrent()) return
+		const service = await getCheckpointService(task)
+		if (!isRestoreCurrent()) return
+		if (!service) throw new Error("The checkpoint is no longer available")
+
+		ownsCancellation = await owner.cancelTask(task.taskId, "checkpoint_restore", undefined, task)
+		if (!ownsCancellation || !isCurrentTask()) return
+		try {
+			const restored = await owner.runWorkspaceMutation(
+				task,
+				"checkpoint_restore",
+				async () => isRestoreCurrent() && task.checkpointRestore({ ...payload, isRestoreCurrent }),
+				{ allowStoppedTask: true },
+			)
+			failed = !restored && isRestoreCurrent()
+		} catch {
+			failed = isRestoreCurrent()
+		} finally {
+			// Once Stop has settled, reopen the original history even if no restore committed.
+			if (isCurrentTask()) {
+				await reopenRewoundTask(requester, owner, task, {
+					requireExplicitResume: true,
+					preserveSelection: true,
+					isCurrentTask,
+				})
+			}
+		}
+	} catch {
+		failed ||= isRestoreCurrent()
+	}
+	if (failed && isCurrentWebview()) void vscode.window.showErrorMessage(t("common:errors.checkpoint_failed"))
+}
+
 /** Rewind only after the old task has stopped, then resume a fresh instance with the same identity. */
 export async function restartTaskFromMessage(
 	provider: AlphaProvider,
@@ -31,13 +138,18 @@ export async function restartTaskFromMessage(
 ): Promise<void> {
 	if (pendingRestarts.has(task)) return
 	if (!text.trim() && !images?.length) return
+	const owner = provider.getTaskOwner(task.taskId) ?? provider
+	const assertCurrentTask = () => {
+		if (owner.getLiveTask(task.taskId) !== task)
+			throw new Error("The task changed before the prompt could be restarted")
+	}
 	pendingRestarts.add(task)
 	try {
+		assertCurrentTask()
 		const abortResult = task.abort ? undefined : await task.abortTask()
 		await awaitTaskCancellationBoundary(task, abortResult)
 		const rewind = async () => {
-			if (provider.getLiveTask(task.taskId) !== task)
-				throw new Error("The task changed before the prompt could be restarted")
+			assertCurrentTask()
 			if (checkpoint) {
 				const restored = await task.checkpointRestore({
 					ts: messageTs,
@@ -46,23 +158,18 @@ export async function restartTaskFromMessage(
 					operation: "edit",
 				})
 				if (restored === false) throw new Error("The checkpoint is no longer available")
+				assertCurrentTask()
 			}
 			await task.messageManager.rewindToTimestamp(messageTs, { includeTargetMessage: false })
 		}
 		if (checkpoint) {
 			// Cancellation must join before taking the workspace gate: the old loop
 			// may itself need the gate to finish. This host restore outlives that loop.
-			await provider.runWorkspaceMutation(task, "restart from checkpoint", rewind, { allowStoppedTask: true })
+			await owner.runWorkspaceMutation(task, "restart from checkpoint", rewind, { allowStoppedTask: true })
 		} else {
 			await rewind()
 		}
-		const { historyItem } = await provider.getTaskWithId(task.taskId, { includeApiConversationHistory: false })
-		const resumedTask = await provider.createTaskWithHistoryItem(historyItem, {
-			startTask: false,
-			preserveExisting: true,
-			background: provider.getCurrentTask()?.taskId !== task.taskId,
-		})
-		await resumedTask.resumeWithEditedMessage(text, images)
+		await reopenRewoundTask(provider, owner, task, { editedPrompt: { text, images } })
 	} finally {
 		pendingRestarts.delete(task)
 	}
@@ -88,16 +195,21 @@ export async function handleCheckpointRestoreOperation(config: CheckpointRestore
 			)
 			return
 		}
+		const owner = provider.getTaskOwner(currentAlpha.taskId) ?? provider
+		const assertCurrentTask = () => {
+			if (owner.getLiveTask(currentAlpha.taskId) !== currentAlpha)
+				throw new Error("The task changed before its checkpoint could be restored")
+		}
+		assertCurrentTask()
 		const abortResult = currentAlpha.abort ? undefined : await currentAlpha.abortTask()
 		await awaitTaskCancellationBoundary(currentAlpha, abortResult)
 		// Join before acquiring the gate: the old loop may need it to finish.
 		// Keep replacement outside the gate for the same lifecycle ordering.
-		await provider.runWorkspaceMutation(
+		await owner.runWorkspaceMutation(
 			currentAlpha,
 			"delete from checkpoint",
 			async () => {
-				if (provider.getLiveTask(currentAlpha.taskId) !== currentAlpha)
-					throw new Error("The task changed before its checkpoint could be restored")
+				assertCurrentTask()
 				const restored = await currentAlpha.checkpointRestore({
 					ts: messageTs,
 					commitHash: checkpoint.hash,
@@ -105,21 +217,16 @@ export async function handleCheckpointRestoreOperation(config: CheckpointRestore
 					operation,
 				})
 				if (restored === false) throw new Error("The checkpoint is no longer available")
+				assertCurrentTask()
 				await saveTaskMessages({
 					messages: currentAlpha.alphaMessages,
 					taskId: currentAlpha.taskId,
-					globalStoragePath: provider.contextProxy.globalStorageUri.fsPath,
+					globalStoragePath: owner.contextProxy.globalStorageUri.fsPath,
 				})
 			},
 			{ allowStoppedTask: true },
 		)
-		const { historyItem } = await provider.getTaskWithId(currentAlpha.taskId, {
-			includeApiConversationHistory: false,
-		})
-		await provider.createTaskWithHistoryItem(historyItem, {
-			preserveExisting: true,
-			background: provider.getCurrentTask()?.taskId !== currentAlpha.taskId,
-		})
+		await reopenRewoundTask(provider, owner, currentAlpha)
 	} catch (error) {
 		console.error(`Error in checkpoint restore (${operation}):`, error)
 		vscode.window.showErrorMessage(

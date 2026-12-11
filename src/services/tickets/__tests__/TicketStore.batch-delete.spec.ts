@@ -38,10 +38,10 @@ describe("TicketStore batch deletion", () => {
 		const keep = await store.create({ name: "Unselected" })
 		const conversation = path.join(home, "conversation.json")
 		await fs.writeFile(conversation, "preserved conversation")
-		const unlink = vi.spyOn(fs, "unlink")
+		const rename = vi.spyOn(fs, "rename")
 		await expect(store.deleteMany(selection([parent, leaf, child]))).resolves.toEqual([parent, leaf, child])
 		expect(
-			unlink.mock.calls.map(([file]) => path.basename(String(file))).filter((file) => file.endsWith(".md")),
+			rename.mock.calls.map(([file]) => path.basename(String(file))).filter((file) => file.endsWith(".md")),
 		).toEqual([`${leaf.id}.md`, `${child.id}.md`, `${parent.id}.md`])
 		expect(await store.read(keep.id)).toEqual(keep)
 		expect(await fs.readFile(conversation, "utf8")).toBe("preserved conversation")
@@ -53,9 +53,9 @@ describe("TicketStore batch deletion", () => {
 		const second = await store.create({ name: "Second" })
 		const file = await store.markdownPath(second.id)
 		await fs.appendFile(file, "\n## External note\nKeep this edit.\n")
-		const unlink = vi.spyOn(fs, "unlink")
+		const rename = vi.spyOn(fs, "rename")
 		await expect(store.deleteMany(selection([first, second]))).rejects.toThrow("Tickets changed")
-		expect(unlink).not.toHaveBeenCalled()
+		expect(rename).not.toHaveBeenCalled()
 		expect(await store.read(first.id)).toEqual(first)
 		expect((await store.list()).total).toBe(2)
 		expect(await fs.readFile(file, "utf8")).toContain("Keep this edit")
@@ -120,12 +120,12 @@ describe("TicketStore batch deletion", () => {
 	it("recovers an interrupted batch without exposing partial reads or reusing deleted references", async () => {
 		const first = await store.create({ name: "First" })
 		const second = await store.create({ name: "Second" })
-		const unlink = fs.unlink
+		const rename = fs.rename
 		let deletions = 0
-		const failure = vi.spyOn(fs, "unlink").mockImplementation(async (file) => {
+		const failure = vi.spyOn(fs, "rename").mockImplementation(async (file, target) => {
 			if (String(file).endsWith(".md") && ++deletions === 2)
 				throw Object.assign(new Error("Disk unavailable"), { code: "EIO" })
-			await unlink(file)
+			await rename(file, target)
 		})
 		await expect(store.deleteMany(selection([first, second]))).rejects.toThrow("Disk unavailable")
 		await expect(store.list()).rejects.toThrow("delete pending")

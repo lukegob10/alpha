@@ -42,6 +42,8 @@ const diffMessage: WebviewMessage = {
 	},
 }
 
+const viewGuard = expect.objectContaining({ isCurrentWebview: expect.any(Function) })
+
 beforeEach(() => {
 	vi.mocked(webviewMessageHandler).mockReset()
 })
@@ -58,7 +60,7 @@ describe("captured diff provider dispatch", () => {
 		const pendingDiff = receive(diffMessage)
 		await drain()
 		try {
-			expect(webviewMessageHandler).toHaveBeenCalledWith(provider, diffMessage)
+			expect(webviewMessageHandler).toHaveBeenCalledWith(provider, diffMessage, viewGuard)
 		} finally {
 			compaction.resolve()
 			await Promise.all([pendingCompaction, pendingDiff])
@@ -77,7 +79,7 @@ describe("captured diff provider dispatch", () => {
 		const pendingAction = receive(laterAction)
 		await drain()
 		try {
-			expect(webviewMessageHandler).toHaveBeenCalledWith(provider, laterAction)
+			expect(webviewMessageHandler).toHaveBeenCalledWith(provider, laterAction, viewGuard)
 		} finally {
 			opening.resolve()
 			await Promise.all([pendingDiff, pendingAction])
@@ -91,6 +93,6 @@ describe("captured diff provider dispatch", () => {
 		expect(log).toHaveBeenCalledWith("[webviewMessageHandler] openDiff failed: Controlled editor failure")
 		const laterAction: WebviewMessage = { type: "playSound", text: "notification" }
 		await receive(laterAction)
-		expect(webviewMessageHandler).toHaveBeenCalledWith(provider, laterAction)
+		expect(webviewMessageHandler).toHaveBeenCalledWith(provider, laterAction, viewGuard)
 	})
 })

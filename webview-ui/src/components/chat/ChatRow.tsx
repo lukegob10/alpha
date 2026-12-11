@@ -9,7 +9,6 @@ import type {
 	SuggestionItem,
 	AlphaApiReqInfo,
 	AlphaAskUseMcpServer,
-	AlphaSayTool,
 } from "@alpha-code/types"
 import {
 	browserToolNames,
@@ -30,9 +29,9 @@ import { vscode } from "@src/utils/vscode"
 import { formatPathTooltip } from "@src/utils/formatPathTooltip"
 
 import { ToolUseBlock, ToolUseBlockHeader, ToolUseBlockHeaderButton } from "../common/ToolUseBlock"
-import UpdateTodoListToolBlock from "./UpdateTodoListToolBlock"
 import { isTaskOperationApproval, ToolApprovalDetails } from "./ToolApprovalDetails"
 import { resolveLegacyChildLink } from "./utils/legacyChildLink"
+import { getFeedbackDiffPresentation, getToolPresentation, type TranscriptTodo } from "./utils/toolPresentation"
 import { TodoChangeDisplay } from "./TodoChangeDisplay"
 import CodeAccordion from "../common/CodeAccordion"
 import { openFileDiffs } from "@src/utils/openDiff"
@@ -102,36 +101,13 @@ const completionWaitLabels = new Map([
 	["descendants_running", "chat:apiRequest.completionWaitSubagents"],
 ])
 
-// Helper function to get previous todos before a specific message
-function getPreviousTodos(messages: AlphaMessage[], currentMessageTs: number): any[] {
-	// Find the previous updateTodoList message before the current one
-	const previousUpdateIndex = messages
-		.slice()
-		.reverse()
-		.findIndex((msg) => {
-			if (msg.ts >= currentMessageTs) return false
-			if (msg.type === "ask" && msg.ask === "tool") {
-				try {
-					const tool = JSON.parse(msg.text || "{}")
-					return tool.tool === "updateTodoList"
-				} catch {
-					return false
-				}
-			}
-			return false
-		})
-
-	if (previousUpdateIndex !== -1) {
-		const previousMessage = messages.slice().reverse()[previousUpdateIndex]
-		try {
-			const tool = JSON.parse(previousMessage.text || "{}")
-			return tool.todos || []
-		} catch {
-			return []
-		}
+function getPreviousTodos(messages: AlphaMessage[], currentMessageTs: number): TranscriptTodo[] {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]
+		if (message.ts >= currentMessageTs || message.type !== "ask" || message.ask !== "tool") continue
+		const tool = getToolPresentation(message)
+		if (tool?.tool === "updateTodoList") return tool.todos ?? []
 	}
-
-	// If no previous updateTodoList message, return empty array
 	return []
 }
 
@@ -177,7 +153,6 @@ interface ChatRowProps {
 	onFollowUpUnmount?: () => void
 	isFollowUpAnswered?: boolean
 	isFollowUpAutoApprovalPaused?: boolean
-	editable?: boolean
 	hasCheckpoint?: boolean
 	onJumpToPreviousCheckpoint?: () => void
 }
@@ -560,27 +535,17 @@ const ChatRowContentInner = ({
 		wordBreak: "break-word",
 	}
 
-	const tool = useMemo(() => {
-		if (message.ask === "tool") {
-			return safeJsonParse<AlphaSayTool>(message.text)
-		}
-
-		if (message.type === "say" && message.say === "tool") {
-			const sayTool = safeJsonParse<AlphaSayTool>(message.text)
-			return sayTool &&
-				["listFilesTopLevel", "listFilesRecursive", "readFile", "searchFiles"].includes(sayTool.tool)
-				? sayTool
-				: null
-		}
-
-		return null
-	}, [message.type, message.ask, message.say, message.text])
-
-	// Unified diff content (provided by backend when relevant)
-	const unifiedDiff = useMemo(() => {
-		if (!tool) return undefined
-		return (tool.content ?? tool.diff) as string | undefined
-	}, [tool])
+	const toolPresentation =
+		message.ask === "tool" || (message.type === "say" && message.say === "tool")
+			? getToolPresentation(message)
+			: undefined
+	const tool =
+		message.ask === "tool" ||
+		(toolPresentation &&
+			["listFilesTopLevel", "listFilesRecursive", "readFile", "searchFiles"].includes(toolPresentation.tool))
+			? toolPresentation
+			: undefined
+	const unifiedDiff = tool?.content ?? tool?.diff
 
 	const onOpenToolDiff = useCallback(() => {
 		if (!tool?.path) return
@@ -652,7 +617,7 @@ const ChatRowContentInner = ({
 			)
 		}
 
-		switch (tool.tool as string) {
+		switch (tool.tool) {
 			case "editedExistingFile":
 			case "appliedDiff":
 			case "newFileCreated":
@@ -664,7 +629,7 @@ const ChatRowContentInner = ({
 			case "apply_patch":
 			case "apply_diff":
 				// Check if this is a batch diff request
-				if (message.type === "ask" && tool.batchDiffs && Array.isArray(tool.batchDiffs)) {
+				if (message.type === "ask" && tool.batchDiffs) {
 					return (
 						<ActivityStep
 							{...activityProps}
@@ -723,7 +688,7 @@ const ChatRowContentInner = ({
 						<div className="pl-6">
 							<CodeAccordion
 								path={tool.path}
-								code={unifiedDiff ?? tool.content ?? tool.diff ?? ""}
+								code={unifiedDiff}
 								language="diff"
 								progressStatus={message.progressStatus}
 								isLoading={message.partial}
@@ -797,16 +762,14 @@ const ChatRowContentInner = ({
 						<div className="text-vscode-descriptionForeground break-all">{tool.path}</div>
 					</div>
 				)
-			case "updateTodoList" as any: {
-				const todos = (tool as any).todos || []
-				// Get previous todos from the latest todos in the task context
+			case "updateTodoList": {
 				const previousTodos = getPreviousTodos(alphaMessages, message.ts)
 
-				return <TodoChangeDisplay previousTodos={previousTodos} newTodos={todos} />
+				return <TodoChangeDisplay previousTodos={previousTodos} newTodos={tool.todos ?? []} />
 			}
 			case "readFile":
 				// Check if this is a batch file permission request
-				const isBatchRequest = message.type === "ask" && tool.batchFiles && Array.isArray(tool.batchFiles)
+				const isBatchRequest = message.type === "ask" && tool.batchFiles
 
 				if (isBatchRequest) {
 					return (
@@ -1648,12 +1611,13 @@ const ChatRowContentInner = ({
 							)}
 						</article>
 					)
-				case "user_feedback_diff":
-					const tool = safeJsonParse<AlphaSayTool>(message.text)
+				case "user_feedback_diff": {
+					const feedback = getFeedbackDiffPresentation(message)
+					if (!feedback) return null
 					return (
 						<div style={{ marginTop: -10, width: "100%" }}>
 							<CodeAccordion
-								code={tool?.diff}
+								code={feedback.diff}
 								language="diff"
 								isFeedback={true}
 								isExpanded={isExpanded}
@@ -1661,10 +1625,10 @@ const ChatRowContentInner = ({
 									openFileDiffs(
 										[
 											{
-												path: tool?.path || "user-edits",
-												diff: tool?.diff ?? "",
-												originalContent: tool?.originalContent,
-												finalContent: tool?.finalContent,
+												path: feedback.path || "user-edits",
+												diff: feedback.diff ?? "",
+												originalContent: feedback.originalContent,
+												finalContent: feedback.finalContent,
 											},
 										],
 										t("chat:fileChangesInConversation.diffTitle"),
@@ -1674,6 +1638,7 @@ const ChatRowContentInner = ({
 							/>
 						</div>
 					)
+				}
 				case "error":
 					// Check if this is a model response error based on marker strings from backend
 					const isNoToolsUsedError = message.text === "MODEL_NO_TOOLS_USED"
@@ -1768,10 +1733,25 @@ const ChatRowContentInner = ({
 					)
 				}
 				case "user_edit_todos":
-					return <UpdateTodoListToolBlock userEdited onChange={() => {}} />
-				case "tool" as any:
-					// Handle say tool messages
-					const sayTool = safeJsonParse<AlphaSayTool>(message.text)
+					return (
+						<ToolUseBlock>
+							<ToolUseBlockHeader>
+								<div className="flex w-full items-center">
+									<span
+										aria-hidden="true"
+										className="codicon codicon-feedback mr-1.5"
+										style={{ color: "var(--vscode-charts-yellow)" }}
+									/>
+									<span className="mr-2 font-bold">{t("chat:todo.userEditTitle")}</span>
+								</div>
+							</ToolUseBlockHeader>
+							<div className="max-w-full overflow-x-auto pb-2 pt-3 text-vscode-descriptionForeground">
+								{t("chat:todo.userEditLabel")}
+							</div>
+						</ToolUseBlock>
+					)
+				case "tool":
+					const sayTool = toolPresentation
 					if (!sayTool) return null
 
 					switch (sayTool.tool) {
@@ -1779,10 +1759,10 @@ const ChatRowContentInner = ({
 							return <TicketActivity tool={sayTool} />
 						case "browserAction": {
 							const status = sayTool.status ?? "completed"
-							const label =
-								sayTool.action && browserToolNames.includes(sayTool.action)
-									? t(`chat:browserActions.actions.${sayTool.action}`)
-									: t("chat:browserActions.useIntegratedBrowser")
+							const action = browserToolNames.find((name) => name === sayTool.action)
+							const label = action
+								? t(`chat:browserActions.actions.${action}`)
+								: t("chat:browserActions.useIntegratedBrowser")
 							const detail = sayTool.url ?? sayTool.element ?? sayTool.pageId
 							const browserIcon =
 								status === "running" ? (
@@ -2063,6 +2043,7 @@ const ChatRowContentInner = ({
 					return (
 						<CommandExecution
 							key={`${currentTaskId}:${message.ts}`}
+							taskId={currentTaskId}
 							executionId={message.ts.toString()}
 							executionStatus={message.commandExecutionStatus}
 							executionOutput={message.commandExecutionOutput}
@@ -2096,7 +2077,12 @@ const ChatRowContentInner = ({
 						return null
 					}
 
-					const server = mcpServers.find((server) => server.name === useMcpServer.serverName)
+					const server = mcpServers.find(
+						(server) =>
+							server.name === useMcpServer.serverName &&
+							(!useMcpServer.source || (server.source ?? "global") === useMcpServer.source) &&
+							(!useMcpServer.projectPath || server.projectPath === useMcpServer.projectPath),
+					)
 
 					return (
 						<ActivityStep

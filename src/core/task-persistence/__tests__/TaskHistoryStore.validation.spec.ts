@@ -100,3 +100,39 @@ it("does not publish invalid metadata during an explicit refresh", async () => {
 	expect(() => store.getByWorkspace(storage)).not.toThrow()
 	expect(store.get(legacyItem.id)).toBeUndefined()
 })
+
+it("backfills valid legacy entries and leaves malformed source entries untouched for retry", async () => {
+	const good = { ...legacyItem, mode: "retired-mode", futureMetadata: { retained: true } }
+	const bad = { ...legacyItem, id: "bad-task", displayName: {} }
+	const source = [bad, null, { ...legacyItem, id: 17 }, { ...legacyItem, id: "invalid/id" }, good]
+	const originalSource = JSON.stringify(source)
+	const taskDirectory = (id: string) => path.join(storage, "tasks", id)
+	for (const { id } of [bad, good]) await fs.mkdir(taskDirectory(id), { recursive: true })
+	const goodFile = path.join(taskDirectory(good.id), GlobalFileNames.historyItem)
+	const badFile = path.join(taskDirectory(bad.id), GlobalFileNames.historyItem)
+	await store.initialize()
+
+	await expect(store.migrateFromGlobalState(source)).resolves.toBe(false)
+	expect(JSON.stringify(source)).toBe(originalSource)
+	expect(store.getAll()).toEqual([good])
+	expect(JSON.parse(await fs.readFile(goodFile, "utf8"))).toEqual(good)
+	await expect(fs.readFile(badFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" })
+
+	const current = { ...good, task: "Newer canonical metadata" }
+	await store.upsert(current)
+	await expect(store.migrateFromGlobalState(source)).resolves.toBe(false)
+	await expect(store.migrateFromGlobalState([good])).resolves.toBe(true)
+	expect(store.getAll()).toEqual([current])
+	expect(JSON.parse(await fs.readFile(goodFile, "utf8"))).toEqual(current)
+})
+
+it("reports a malformed legacy history container without disturbing canonical history", async () => {
+	const file = await writeTask(legacyItem)
+	const original = await fs.readFile(file, "utf8")
+	await store.initialize()
+
+	await expect(store.migrateFromGlobalState({ entries: [legacyItem] })).resolves.toBe(false)
+	await expect(store.migrateFromGlobalState(undefined)).resolves.toBe(true)
+	expect(store.getAll()).toEqual([legacyItem])
+	expect(await fs.readFile(file, "utf8")).toBe(original)
+})

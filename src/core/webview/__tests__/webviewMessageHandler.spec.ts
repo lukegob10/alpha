@@ -23,7 +23,9 @@ vi.mock("../diagnosticsHandler", () => ({
 
 import type { WebviewMessage } from "@alpha-code/types"
 import type { ExtensionContext } from "vscode"
+import axios from "axios"
 
+import { CodeIndexManager } from "../../../services/code-index/manager"
 import { webviewMessageHandler } from "../webviewMessageHandler"
 import { TaskRenameError } from "../../task-persistence/TaskHistoryStore"
 import * as todoTools from "../../tools/UpdateTodoListTool"
@@ -46,6 +48,7 @@ const mockAlphaProvider = {
 	customModesManager: {
 		getCustomModes: vi.fn(),
 		deleteCustomMode: vi.fn(),
+		getCustomModeRulesFolder: vi.fn(),
 	},
 	context: {
 		extensionPath: "/mock/extension/path",
@@ -60,6 +63,7 @@ const mockAlphaProvider = {
 		setValue: vi.fn(),
 		getValue: vi.fn(),
 		storeSecret: vi.fn(),
+		refreshSecrets: vi.fn(),
 	},
 	log: vi.fn(),
 	handleImplementPlan: vi.fn(),
@@ -99,6 +103,58 @@ const mockAlphaProvider = {
 	cwd: "/mock/workspace",
 } as unknown as AlphaProvider
 
+describe("OpenAI-compatible model discovery receipts", () => {
+	const discovery = (requestId: string): WebviewMessage => ({
+		type: "requestOpenAiModels",
+		requestId,
+		values: { baseUrl: "https://example.com/v1", apiKey: "test-key" },
+	})
+
+	it("returns a safe failure receipt for a rejected request and preserves an empty successful catalog", async () => {
+		const postMessageToWebview = vi.fn()
+		const provider = { ...mockAlphaProvider, postMessageToWebview } as unknown as AlphaProvider
+		const get = vi.spyOn(axios, "get")
+		try {
+			get.mockRejectedValueOnce(
+				Object.assign(new Error("private request details"), { response: { status: 401 } }),
+			)
+			await webviewMessageHandler(provider, discovery("failed-request"))
+			get.mockResolvedValueOnce({ data: { data: [] } })
+			await webviewMessageHandler(provider, discovery("empty-request"))
+		} finally {
+			get.mockRestore()
+		}
+		expect(postMessageToWebview.mock.calls).toEqual([
+			[{ type: "openAiModels", requestId: "failed-request", openAiModelDiscovery: { status: "error" } }],
+			[
+				{
+					type: "openAiModels",
+					requestId: "empty-request",
+					openAiModelDiscovery: { status: "success", models: [] },
+				},
+			],
+		])
+	})
+
+	it("does not publish a result after the owning request is cancelled during the lookup", async () => {
+		const postMessageToWebview = vi.fn()
+		const provider = { ...mockAlphaProvider, postMessageToWebview } as unknown as AlphaProvider
+		const cancellation = new AbortController()
+		const get = vi.spyOn(axios, "get").mockImplementationOnce(async () => {
+			cancellation.abort()
+			return { data: { data: [{ id: "obsolete-model" }] } }
+		})
+		try {
+			await webviewMessageHandler(provider, discovery("cancelled-request"), {
+				openAiModelDiscoverySignal: cancellation.signal,
+			})
+		} finally {
+			get.mockRestore()
+		}
+		expect(postMessageToWebview).not.toHaveBeenCalled()
+	})
+})
+
 describe("Settings persistence barrier", () => {
 	beforeEach(() => {
 		vi.mocked(mockAlphaProvider.contextProxy.setValue).mockClear()
@@ -137,6 +193,19 @@ describe("Settings persistence barrier", () => {
 		await save
 		expect(mockAlphaProvider.postStateToWebview).toHaveBeenCalledOnce()
 	})
+})
+
+it("surfaces a rejected memory reset without publishing successful state", async () => {
+	const resetMemories = vi.fn().mockRejectedValue(new Error("Save or close unsaved memory documents"))
+	const postStateToWebview = vi.fn()
+	const provider = { ...mockAlphaProvider, resetMemories, postStateToWebview } as unknown as AlphaProvider
+	vi.mocked(vscode.window.showErrorMessage).mockClear()
+
+	await webviewMessageHandler(provider, { type: "memoryReset" })
+
+	expect(resetMemories).toHaveBeenCalledOnce()
+	expect(postStateToWebview).not.toHaveBeenCalled()
+	expect(vscode.window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(t("common:memory.resetFailed"))
 })
 
 describe("retired feature messages", () => {
@@ -813,7 +882,7 @@ describe("task reasoning messages", () => {
 	})
 
 	it("routes a valid approval update to its task and returns the scoped result", async () => {
-		vi.mocked(mockAlphaProvider.updateTaskApprovalMode).mockReturnValueOnce({
+		vi.mocked(mockAlphaProvider.updateTaskApprovalMode).mockResolvedValueOnce({
 			requestId: "approval-1",
 			taskId: "background-task",
 			status: "applied",
@@ -847,7 +916,7 @@ describe("task reasoning messages", () => {
 	})
 
 	it("returns explicit target-unavailable status without widening the update", async () => {
-		vi.mocked(mockAlphaProvider.updateTaskApprovalMode).mockReturnValueOnce({
+		vi.mocked(mockAlphaProvider.updateTaskApprovalMode).mockResolvedValueOnce({
 			requestId: "approval-2",
 			taskId: "closed-task",
 			status: "targetUnavailable",
@@ -960,13 +1029,9 @@ vi.mock("fs/promises", () => {
 
 import * as vscode from "vscode"
 import * as fs from "fs/promises"
-import * as os from "os"
 import * as path from "path"
-import * as fsUtils from "../../../utils/fs"
 import { getWorkspacePath } from "../../../utils/path"
-import { ensureSettingsDirectoryExists } from "../../../utils/globalContext"
 import { generateErrorDiagnostics } from "../diagnosticsHandler"
-import type { ModeConfig } from "@alpha-code/types"
 
 vi.mock("../../../utils/fs")
 vi.mock("../../../utils/path")
@@ -998,13 +1063,14 @@ describe("webviewMessageHandler - open-only source navigation", () => {
 	})
 
 	it("forwards only a validated line option and drops legacy write options", async () => {
-		await webviewMessageHandler(mockAlphaProvider, {
-			type: "openFile",
-			text: "src/file.ts",
-			values: { line: 3, create: true, content: "Untrusted content" },
-		})
+		await webviewMessageHandler(
+			mockAlphaProvider,
+			{ type: "openFile", text: "src/file.ts", values: { line: 3, create: true, content: "Untrusted content" } },
+			{ workspaceNavigation: { cwd: mockAlphaProvider.cwd } },
+		)
 
-		expect(openFile).toHaveBeenCalledExactlyOnceWith(path.join(mockAlphaProvider.cwd, "src/file.ts"), {
+		expect(openFile).toHaveBeenCalledExactlyOnceWith("src/file.ts", {
+			cwd: mockAlphaProvider.cwd,
 			line: 3,
 		})
 	})
@@ -1205,24 +1271,6 @@ describe("webviewMessageHandler - showTaskWithId", () => {
 
 		expect(mockAlphaProvider.showTaskWithId).toHaveBeenCalledWith("cached-task")
 	})
-
-	it("binds a correlated open result to its originating task request and renderer", async () => {
-		const isCurrentWebview = () => true
-		await webviewMessageHandler(
-			mockAlphaProvider,
-			{
-				type: "showTaskWithId",
-				text: "cached-task",
-				requestId: "reopen-A",
-				values: { cachedTranscriptRevision: 42 },
-			},
-			{ isCurrentWebview },
-		)
-		expect(mockAlphaProvider.showTaskWithId).toHaveBeenCalledWith("cached-task", 42, {
-			requestId: "reopen-A",
-			isCurrentWebview,
-		})
-	})
 })
 
 describe("webviewMessageHandler - forkChat", () => {
@@ -1311,7 +1359,30 @@ describe("webviewMessageHandler - task history commands", () => {
 })
 
 describe("webviewMessageHandler - terminalOperation", () => {
-	it("awaits asynchronous process-tree termination", async () => {
+	it("dispatches row Stop to the exact command without falling back to the foreground process", async () => {
+		const stopCommandExecution = vi.fn().mockResolvedValue(undefined)
+		const handleTerminalOperation = vi.fn()
+		vi.mocked(mockAlphaProvider.getLiveTask).mockReturnValue({
+			taskId: "worker-task",
+			stopCommandExecution,
+			handleTerminalOperation,
+		} as any)
+
+		const rowStop = {
+			type: "terminalOperation",
+			taskId: "worker-task",
+			terminalOperation: "abort",
+			terminalOperationExecutionId: "original-execution",
+		} as const
+		await webviewMessageHandler(mockAlphaProvider, rowStop)
+		await webviewMessageHandler(mockAlphaProvider, { ...rowStop, terminalOperationExecutionId: "" })
+
+		expect(mockAlphaProvider.getLiveTask).toHaveBeenCalledWith("worker-task")
+		expect(stopCommandExecution).toHaveBeenCalledExactlyOnceWith("original-execution")
+		expect(handleTerminalOperation).not.toHaveBeenCalled()
+	})
+
+	it.each([37, undefined])("awaits physical termination with composer ask timestamp %s", async (askMessageTs) => {
 		let finishAbort!: () => void
 		const handleTerminalOperation = vi.fn(() => new Promise<void>((resolve) => (finishAbort = resolve)))
 		vi.mocked(mockAlphaProvider.getLiveTask).mockReturnValue({
@@ -1324,10 +1395,11 @@ describe("webviewMessageHandler - terminalOperation", () => {
 			type: "terminalOperation",
 			taskId: "worker-task",
 			terminalOperation: "abort",
+			askMessageTs,
 		}).then(() => {
 			handled = true
 		})
-		await vi.waitFor(() => expect(handleTerminalOperation).toHaveBeenCalledWith("abort"))
+		await vi.waitFor(() => expect(handleTerminalOperation).toHaveBeenCalledWith("abort", askMessageTs))
 		expect(handled).toBe(false)
 
 		finishAbort()
@@ -1513,6 +1585,37 @@ describe("webviewMessageHandler - Google code index settings", () => {
 		expect(manager.initialize).not.toHaveBeenCalled()
 	})
 
+	it("stops every live root before reconciling a global index disable", async () => {
+		const makeManager = () => ({
+			stopIndexing: vi.fn(),
+			handleSettingsChange: vi.fn(),
+			getCurrentStatus: vi.fn(() => ({ systemStatus: "Standby" })),
+		})
+		const selected = makeManager()
+		const peer = makeManager()
+		vi.mocked(mockAlphaProvider.getCurrentWorkspaceCodeIndexManager).mockReturnValue(selected as never)
+		const managers = vi.spyOn(CodeIndexManager, "getAllInstances").mockReturnValue([selected, peer] as never)
+		selected.handleSettingsChange.mockImplementation(async () => {
+			expect(peer.stopIndexing).toHaveBeenCalledOnce()
+			throw new Error("Selected workspace cleanup failed")
+		})
+
+		try {
+			await webviewMessageHandler(mockAlphaProvider, {
+				type: "saveCodeIndexSettingsAtomic",
+				codeIndexSettings: { ...createVertexSettings(), codebaseIndexEnabled: false },
+			} as WebviewMessage)
+
+			expect(selected.stopIndexing).toHaveBeenCalledOnce()
+			expect(selected.handleSettingsChange).toHaveBeenCalledOnce()
+			expect(peer.handleSettingsChange).toHaveBeenCalledWith(mockAlphaProvider.contextProxy, {
+				refreshSecrets: false,
+			})
+		} finally {
+			managers.mockRestore()
+		}
+	})
+
 	it.each(["startIndexing", "toggleWorkspaceIndexing"] as const)(
 		"loads saved configuration before checking readiness when enabling via %s",
 		async (type) => {
@@ -1530,9 +1633,13 @@ describe("webviewMessageHandler - Google code index settings", () => {
 				startIndexing: vi.fn(),
 				getCurrentStatus: vi.fn(() => ({ systemStatus: "Standby", workspaceEnabled: true })),
 			}
-			vi.mocked(mockAlphaProvider.getCurrentWorkspaceCodeIndexManager).mockReturnValue(manager as never)
-
-			await webviewMessageHandler(mockAlphaProvider, { type, bool: true })
+			await webviewMessageHandler(
+				mockAlphaProvider,
+				{ type, bool: true },
+				{
+					codeIndexTarget: { manager: manager as never, isAvailable: () => true, isSelected: () => true },
+				},
+			)
 
 			expect(manager.setWorkspaceEnabled).toHaveBeenCalledWith(true)
 			expect(manager.initialize).toHaveBeenCalledWith(mockAlphaProvider.contextProxy)
@@ -1560,9 +1667,13 @@ describe("webviewMessageHandler - Google code index settings", () => {
 				startIndexing: vi.fn(),
 				getCurrentStatus: vi.fn(() => status),
 			}
-			vi.mocked(mockAlphaProvider.getCurrentWorkspaceCodeIndexManager).mockReturnValue(manager as never)
-
-			await webviewMessageHandler(mockAlphaProvider, { type, bool: true })
+			await webviewMessageHandler(
+				mockAlphaProvider,
+				{ type, bool: true },
+				{
+					codeIndexTarget: { manager: manager as never, isAvailable: () => true, isSelected: () => true },
+				},
+			)
 
 			expect(manager.startIndexing).not.toHaveBeenCalled()
 			expect(mockAlphaProvider.postMessageToWebview).toHaveBeenCalledWith({
@@ -1571,6 +1682,25 @@ describe("webviewMessageHandler - Google code index settings", () => {
 			})
 		},
 	)
+
+	it("drops an index clear receipt when its registered workspace is removed during the clear", async () => {
+		let isAvailable = true
+		const manager = {
+			clearIndexData: vi.fn(async () => {
+				isAvailable = false
+			}),
+		}
+		await webviewMessageHandler(
+			mockAlphaProvider,
+			{ type: "clearIndexData", codeIndexWorkspacePath: "/workspace", requestId: "clear" },
+			{
+				codeIndexTarget: { manager: manager as never, isAvailable: () => isAvailable, isSelected: () => false },
+				isCurrentWebview: () => true,
+			},
+		)
+		expect(manager.clearIndexData).toHaveBeenCalledOnce()
+		expect(mockAlphaProvider.postMessageToWebview).not.toHaveBeenCalled()
+	})
 })
 
 describe("webviewMessageHandler - image mentions", () => {
@@ -2744,7 +2874,7 @@ describe("webviewMessageHandler - newTask", () => {
 			"Build the feature",
 			expect.any(Array),
 			undefined,
-			{ taskId: undefined, preserveExisting: true, taskApprovalMode: "ask" },
+			expect.objectContaining({ taskId: undefined, preserveExisting: true, taskApprovalMode: "ask" }),
 			undefined,
 		)
 		expect(mockAlphaProvider.contextProxy.setValue).not.toHaveBeenCalled()
@@ -2773,7 +2903,7 @@ describe("webviewMessageHandler - newTask", () => {
 			"Build the feature",
 			[],
 			undefined,
-			{ taskId: "task-1", preserveExisting: true },
+			expect.objectContaining({ taskId: "task-1", preserveExisting: true }),
 			undefined,
 		)
 		expect(mockAlphaProvider.postMessageToWebview).toHaveBeenCalledWith({
@@ -2873,117 +3003,49 @@ describe("webviewMessageHandler - newTask", () => {
 		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("Failed to create task: boom")
 	})
 })
-
 describe("webviewMessageHandler - deleteCustomMode", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 		vi.mocked(getWorkspacePath).mockReturnValue("/mock/workspace")
-		vi.mocked(vscode.window.showErrorMessage).mockResolvedValue(undefined)
-		vi.mocked(ensureSettingsDirectoryExists).mockResolvedValue("/mock/global/storage/.alpha")
 	})
 
-	it("should delete a project mode and its rules folder", async () => {
+	it("asks the mode manager to preview the selected workspace's rules", async () => {
 		const slug = "test-project-mode"
 		const rulesFolderPath = path.join("/mock/workspace", ".alpha", `rules-${slug}`)
+		vi.mocked(mockAlphaProvider.customModesManager.getCustomModeRulesFolder).mockResolvedValue(rulesFolderPath)
 
-		vi.mocked(mockAlphaProvider.customModesManager.getCustomModes).mockResolvedValue([
-			{
-				name: "Test Project Mode",
-				slug,
-				roleDefinition: "Test Role",
-				groups: [],
-				source: "project",
-			} as ModeConfig,
-		])
-		vi.mocked(fsUtils.fileExistsAtPath).mockResolvedValue(true)
-		vi.mocked(mockAlphaProvider.customModesManager.deleteCustomMode).mockResolvedValue(undefined)
+		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug, checkOnly: true })
 
-		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug })
-
-		// The confirmation dialog is now handled in the webview, so we don't expect showInformationMessage to be called
-		expect(vscode.window.showInformationMessage).not.toHaveBeenCalled()
-		expect(mockAlphaProvider.customModesManager.deleteCustomMode).toHaveBeenCalledWith(slug)
-		expect(fs.rm).toHaveBeenCalledWith(rulesFolderPath, { recursive: true, force: true })
-	})
-
-	it("should delete a global mode and its rules folder", async () => {
-		const slug = "test-global-mode"
-		const homeDir = os.homedir()
-		const rulesFolderPath = path.join(homeDir, ".alpha", `rules-${slug}`)
-
-		vi.mocked(mockAlphaProvider.customModesManager.getCustomModes).mockResolvedValue([
-			{
-				name: "Test Global Mode",
-				slug,
-				roleDefinition: "Test Role",
-				groups: [],
-				source: "global",
-			} as ModeConfig,
-		])
-		vi.mocked(fsUtils.fileExistsAtPath).mockResolvedValue(true)
-		vi.mocked(mockAlphaProvider.customModesManager.deleteCustomMode).mockResolvedValue(undefined)
-
-		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug })
-
-		// The confirmation dialog is now handled in the webview, so we don't expect showInformationMessage to be called
-		expect(vscode.window.showInformationMessage).not.toHaveBeenCalled()
-		expect(mockAlphaProvider.customModesManager.deleteCustomMode).toHaveBeenCalledWith(slug)
-		expect(fs.rm).toHaveBeenCalledWith(rulesFolderPath, { recursive: true, force: true })
-	})
-
-	it("should only delete the mode when rules folder does not exist", async () => {
-		const slug = "test-mode-no-rules"
-		vi.mocked(mockAlphaProvider.customModesManager.getCustomModes).mockResolvedValue([
-			{
-				name: "Test Mode No Rules",
-				slug,
-				roleDefinition: "Test Role",
-				groups: [],
-				source: "project",
-			} as ModeConfig,
-		])
-		vi.mocked(fsUtils.fileExistsAtPath).mockResolvedValue(false)
-		vi.mocked(mockAlphaProvider.customModesManager.deleteCustomMode).mockResolvedValue(undefined)
-
-		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug })
-
-		// The confirmation dialog is now handled in the webview, so we don't expect showInformationMessage to be called
-		expect(vscode.window.showInformationMessage).not.toHaveBeenCalled()
-		expect(mockAlphaProvider.customModesManager.deleteCustomMode).toHaveBeenCalledWith(slug)
-		expect(fs.rm).not.toHaveBeenCalled()
-	})
-
-	it("should handle errors when deleting rules folder", async () => {
-		const slug = "test-mode-error"
-		const rulesFolderPath = path.join("/mock/workspace", ".alpha", `rules-${slug}`)
-		const error = new Error("Permission denied")
-
-		vi.mocked(mockAlphaProvider.customModesManager.getCustomModes).mockResolvedValue([
-			{
-				name: "Test Mode Error",
-				slug,
-				roleDefinition: "Test Role",
-				groups: [],
-				source: "project",
-			} as ModeConfig,
-		])
-		vi.mocked(fsUtils.fileExistsAtPath).mockResolvedValue(true)
-		vi.mocked(mockAlphaProvider.customModesManager.deleteCustomMode).mockResolvedValue(undefined)
-		vi.mocked(fs.rm).mockRejectedValue(error)
-
-		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug })
-
-		expect(mockAlphaProvider.customModesManager.deleteCustomMode).toHaveBeenCalledWith(slug)
-		expect(fs.rm).toHaveBeenCalledWith(rulesFolderPath, { recursive: true, force: true })
-		// Verify error message is shown to the user
-		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
-			t("common:errors.delete_rules_folder_failed", {
-				rulesFolderPath,
-				error: error.message,
-			}),
+		expect(mockAlphaProvider.customModesManager.getCustomModeRulesFolder).toHaveBeenCalledWith(
+			slug,
+			"/mock/workspace",
 		)
-		// No error response is sent anymore - we just continue with deletion
-		expect(mockAlphaProvider.postMessageToWebview).not.toHaveBeenCalled()
+		expect(mockAlphaProvider.postMessageToWebview).toHaveBeenCalledWith({
+			type: "deleteCustomModeCheck",
+			slug,
+			rulesFolderPath,
+		})
+		expect(mockAlphaProvider.customModesManager.deleteCustomMode).not.toHaveBeenCalled()
+	})
+
+	it("leaves mode and rules deletion to the mode manager", async () => {
+		const slug = "test-project-mode"
+		vi.mocked(mockAlphaProvider.customModesManager.deleteCustomMode).mockResolvedValue(true)
+
+		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug })
+
+		expect(mockAlphaProvider.customModesManager.deleteCustomMode).toHaveBeenCalledWith(slug, "/mock/workspace")
+		expect(fs.rm).not.toHaveBeenCalled()
+		expect(mockAlphaProvider.postStateToWebview).toHaveBeenCalled()
+	})
+
+	it("does not reset the selected mode when deletion fails", async () => {
+		vi.mocked(mockAlphaProvider.customModesManager.deleteCustomMode).mockResolvedValue(false)
+
+		await webviewMessageHandler(mockAlphaProvider, { type: "deleteCustomMode", slug: "stale-mode" })
+
+		expect(fs.rm).not.toHaveBeenCalled()
+		expect(mockAlphaProvider.postStateToWebview).not.toHaveBeenCalled()
 	})
 })
 

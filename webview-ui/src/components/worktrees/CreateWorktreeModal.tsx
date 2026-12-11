@@ -35,7 +35,7 @@ export const CreateWorktreeModal = ({
 	const [includeStatus, setIncludeStatus] = useState<WorktreeIncludeStatus | null>(null)
 	const branchName = branchEdit ?? defaults?.suggestedBranch ?? ""
 	const worktreePath = pathEdit ?? defaults?.suggestedPath ?? ""
-	const baseBranch = baseEdit ?? (branches ? branches.currentBranch || "main" : "")
+	const baseBranch = baseEdit ?? branches?.currentBranch ?? ""
 
 	// UI state
 	const [isCreating, setIsCreating] = useState(false)

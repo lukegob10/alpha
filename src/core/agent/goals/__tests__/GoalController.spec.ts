@@ -596,6 +596,64 @@ describe("native goal state and idle admission", () => {
 		expect(await goal.get()).toMatchObject({ status: "paused", continuationCount: 0 })
 	})
 
+	it("admits a fresh continuation when a temporary idle fence clears", async () => {
+		const goal = controller()
+		await goal.create({ objective: "Ship" }, "user")
+		const reservation = await goal.reserveContinuation(idle)
+		expect(
+			await goal.consumeContinuation(reservation!, { ...idle, isStillAdmissible: () => false }),
+		).toBeUndefined()
+		expect(await goal.get()).toMatchObject({ status: "active", continuationCount: 0 })
+		expect(await admit(goal)).toMatchObject({ continuationCount: 1 })
+	})
+
+	it("preserves a replacement requested from the old reservation's admission callback", async () => {
+		const goal = controller()
+		await goal.create({ objective: "Ship" }, "user")
+		const first = (await goal.reserveContinuation(idle))!
+		let replacement: ReturnType<typeof goal.reserveContinuation> | undefined
+		await goal.consumeContinuation(first, {
+			...idle,
+			isStillAdmissible: () => {
+				replacement = goal.reserveContinuation(idle)
+				return false
+			},
+		})
+		const next = await replacement
+		expect(next).toBeDefined()
+		expect(await goal.consumeContinuation(first, idle)).toBeUndefined()
+		expect(await goal.consumeContinuation(next!, idle)).toMatchObject({ continuationCount: 1 })
+	})
+
+	it("releases a reservation after a failed consumption transaction", async () => {
+		const store = new MemoryStore()
+		const goal = controller(store)
+		await goal.create({ objective: "Ship" }, "user")
+		const reservation = await goal.reserveContinuation(idle)
+		const failure = new Error("Goal storage unavailable")
+		store.beforeNextTransaction = () => Promise.reject(failure)
+		await expect(goal.consumeContinuation(reservation!, idle)).rejects.toBe(failure)
+		expect(await goal.get()).toMatchObject({ status: "active", continuationCount: 0 })
+		expect(await admit(goal)).toMatchObject({ continuationCount: 1 })
+	})
+
+	it("preserves the pending reservation when a caller supplies a mismatched token or goal context", async () => {
+		const goal = controller()
+		await goal.create({ objective: "Ship" }, "user")
+		const reservation = (await goal.reserveContinuation(idle))!
+		for (const mismatch of [
+			{ reservationId: "other" },
+			{ taskId: "other" },
+			{ steeringGeneration: reservation.steeringGeneration + 1 },
+			{ goalId: "other" },
+			{ controlVersion: reservation.controlVersion + 1 },
+			{ continuationCount: reservation.continuationCount + 1 },
+		]) {
+			expect(await goal.consumeContinuation({ ...reservation, ...mismatch }, idle)).toBeUndefined()
+		}
+		expect(await goal.consumeContinuation({ ...reservation }, idle)).toMatchObject({ continuationCount: 1 })
+	})
+
 	it.each(["reserve", "consume"])("human steering invalidates a %s waiting on storage", async (stage) => {
 		const store = new MemoryStore()
 		const goal = controller(store)

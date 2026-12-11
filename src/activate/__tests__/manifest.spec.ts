@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs"
 
 type ExtensionManifest = {
 	activationEvents: string[]
+	capabilities: { virtualWorkspaces?: boolean }
 	contributes: {
 		commands: Array<{
 			command: string
@@ -31,6 +32,10 @@ function localizationReferences(value: unknown): string[] {
 }
 
 describe("extension command manifest", () => {
+	it("declares the native filesystem requirement for workspace roots", () => {
+		expect(manifest.capabilities.virtualWorkspaces).toBe(false)
+	})
+
 	it("omits retired commands from commands, menus, and keyboard shortcuts", () => {
 		const retiredCommands = [
 			"alpha.sidebarMarketplace",

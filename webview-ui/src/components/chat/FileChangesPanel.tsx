@@ -89,6 +89,13 @@ const FileChangesPanel = memo(({ alphaMessages, taskId, className, onExpandedCha
 			}
 		}
 		for (const [path, entries] of byPath) {
+			const captured = entries.length === 1 ? entries[0].diffStats : undefined
+			if (captured) {
+				// The host already counted this edit. Multiple edits still need the net change between their endpoints.
+				netStatsCache.delete(path)
+				summaries.set(path, captured)
+				continue
+			}
 			const originalContent = entries[0].originalContent
 			const finalContent = entries[entries.length - 1].finalContent
 			if (originalContent !== undefined && finalContent !== undefined) {

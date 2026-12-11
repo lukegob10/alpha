@@ -41,7 +41,7 @@ async function startEditingChild(approvalMode: ApprovalMode = "bypass", objectiv
 	fixtures.push(fixture)
 	fixture.settings.approvalMode = approvalMode
 	fixture.settings.alwaysAllowWrite = true
-	fixture.root.setTaskApprovalMode(approvalMode)
+	await expect(fixture.root.setTaskApprovalMode(approvalMode, { waitForPersistence: true })).resolves.toBe(true)
 	await fs.mkdir(path.join(fixture.root.cwd, "docs"))
 	await fs.writeFile(path.join(fixture.root.cwd, FILE), BASELINE)
 	const prepared = await fixture.provider.prepareSubagentGroup(fixture.root, [

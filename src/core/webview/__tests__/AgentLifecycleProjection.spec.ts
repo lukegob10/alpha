@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
 	agentLifecycleEventMessageSchema,
 	agentLifecycleEventSchema,
@@ -10,6 +10,8 @@ import {
 	TaskStatus,
 } from "@alpha-code/types"
 
+import type { AgentLifecycleAppendReceipt } from "../../agent/lifecycle/AgentLifecycleJournal"
+import { reduceAgentLifecycleEvent } from "../../agent/lifecycle/reducer"
 import {
 	AgentLifecycleProjector,
 	projectAgentLifecycleSnapshot,
@@ -53,7 +55,95 @@ function emptySnapshot(overrides: Partial<AgentLifecycleSnapshot> = {}): AgentLi
 	})
 }
 
+function journalReceipts(...events: AgentLifecycleEvent[]): AgentLifecycleAppendReceipt[] {
+	let snapshot = emptySnapshot()
+	return events.map((event) => {
+		snapshot = reduceAgentLifecycleEvent(snapshot, event)
+		return { event, snapshot, sequence: event.sequence, replayed: false, snapshotWritten: false }
+	})
+}
+
 describe("AgentLifecycleProjector", () => {
+	it("projects growing journal receipts with one reduction after restoration", () => {
+		const [restored, next, last] = journalReceipts(
+			phaseEvent("event-1", 1),
+			phaseEvent("event-2", 2, "planning"),
+			phaseEvent("event-3", 3, "waiting"),
+		)
+		const published: number[] = []
+		const projector = new AgentLifecycleProjector({
+			onSnapshotUpdated: (snapshot) => void published.push(snapshot.lastSequence),
+		})
+		projector.ingestSnapshot(restored.snapshot)
+		const parse = vi.spyOn(agentLifecycleSnapshotSchema, "parse")
+		try {
+			expect(projector.ingestJournalReceipt(next)).toMatchObject({
+				kind: "applied",
+				event: next.event,
+				previousSnapshot: restored.snapshot,
+				snapshot: next.snapshot,
+			})
+			expect(parse).toHaveBeenCalledTimes(2)
+			parse.mockClear()
+
+			const projection = projector.ingestJournalReceipt(last)
+			expect(projection).toMatchObject({
+				kind: "applied",
+				event: last.event,
+				previousSnapshot: next.snapshot,
+				snapshot: last.snapshot,
+			})
+			expect(parse).not.toHaveBeenCalled()
+			expect(published).toEqual([1, 2, 3])
+
+			last.snapshot.processedEvents.length = 0
+			projection.snapshot!.processedEvents.length = 0
+			expect(projector.getSnapshot(ids.taskId)?.processedEvents).toHaveLength(3)
+		} finally {
+			parse.mockRestore()
+		}
+	})
+
+	it("uses normal reduction when a journal continuation has a different prior receipt", () => {
+		const first = journalReceipts(phaseEvent("event-1", 1))[0]
+		const [, continuation] = journalReceipts(phaseEvent("other-event-1", 1), phaseEvent("event-2", 2, "planning"))
+		const projector = new AgentLifecycleProjector()
+		projector.ingestJournalReceipt(first)
+
+		const projection = projector.ingestJournalReceipt(continuation)
+
+		expect(projection.kind).toBe("applied")
+		expect(projection.snapshot?.processedEvents.map(({ eventId }) => eventId)).toEqual(["event-1", "event-2"])
+	})
+
+	it("keeps compatibility history until an authoritative resync and clears journal alignment with the task", () => {
+		const [first, next, last] = journalReceipts(
+			phaseEvent("event-1", 1),
+			phaseEvent("event-2", 2, "planning"),
+			phaseEvent("event-3", 3, "waiting"),
+		)
+		const projector = new AgentLifecycleProjector()
+		expect(projector.ingestJournalReceipt(first).kind).toBe("applied")
+
+		const [compatibility] = journalReceipts(phaseEvent("compatibility", 1))
+		projector.ingestSnapshot(compatibility.snapshot)
+		expect(projector.ingestJournalReceipt(next).snapshot?.processedEvents[0].eventId).toBe("compatibility")
+		expect(projector.ingestEvent(phaseEvent("event-4", 4)).kind).toBe("resync_required")
+		expect(projector.ingestJournalReceipt(last).kind).toBe("resync_required")
+		expect(projector.getSnapshot(ids.taskId)?.lastSequence).toBe(2)
+
+		expect(projector.ingestJournalReceipt({ ...last, replayed: true }).kind).toBe("snapshot_applied")
+		expect(projector.needsSnapshotResync(ids.taskId)).toBe(false)
+		expect(projector.ingestJournalReceipt({ ...next, replayed: true }).kind).toBe("ignored")
+		expect(projector.getSnapshot(ids.taskId)).toEqual(last.snapshot)
+
+		projector.clear(ids.taskId)
+		expect(projector.ingestJournalReceipt(next)).toMatchObject({
+			kind: "resync_required",
+			request: { reason: "sequence_gap" },
+		})
+	})
+
 	it("validates lifecycle envelopes and rejects conflicting aliases", () => {
 		const event = phaseEvent("event-1", 1)
 		const snapshot = emptySnapshot()

@@ -1,4 +1,5 @@
 import * as vscode from "vscode"
+import * as path from "node:path"
 import { openImage } from "../image-handler"
 
 vi.mock("vscode", () => ({
@@ -8,11 +9,20 @@ vi.mock("vscode", () => ({
 	env: { clipboard: { writeText: vi.fn() } },
 	window: { showErrorMessage: vi.fn(), showInformationMessage: vi.fn() },
 }))
-vi.mock("../../../utils/path", () => ({ getWorkspacePath: () => "F:/workspace" }))
 vi.mock("../../../i18n", () => ({ t: (key: string) => key }))
 
 describe("openImage", () => {
 	beforeEach(() => vi.clearAllMocks())
+
+	it("requires a workspace for relative images and still opens absolute images without one", async () => {
+		await openImage("shared.png")
+		expect(vscode.commands.executeCommand).not.toHaveBeenCalled()
+		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("common:errors.no_workspace")
+
+		const imagePath = path.resolve("shared.png")
+		await openImage(imagePath)
+		expect(vscode.commands.executeCommand).toHaveBeenCalledExactlyOnceWith("vscode.open", { fsPath: imagePath })
+	})
 
 	it("opens an SVG diagram in the native image preview with its original UTF-8 contents", async () => {
 		const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>Revenue £ → résumé</text></svg>'

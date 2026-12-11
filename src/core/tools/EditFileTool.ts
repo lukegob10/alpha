@@ -387,6 +387,8 @@ export class EditFileTool extends BaseTool<"edit_file"> {
 				diagnosticsEnabled,
 				writeDelayMs,
 				expectedFileState,
+				undefined,
+				callbacks.signal,
 			)
 
 			// Track file edit operation

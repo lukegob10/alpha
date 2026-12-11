@@ -8,7 +8,10 @@ import {
 } from "./transform/stream"
 
 /** One bounded, tool-free readiness request through Alpha's actual provider adapter. */
-export async function probeModel(configuration: ProviderSettings, signal?: AbortSignal): Promise<ModelProbeResult> {
+export async function probeModel(
+	configuration: ProviderSettings | (() => ProviderSettings),
+	signal?: AbortSignal,
+): Promise<ModelProbeResult> {
 	const deadline = Date.now() + 60_000
 	const control = createLinkedAbortController({ signal, deadline })
 	const start = performance.now()
@@ -24,7 +27,9 @@ export async function probeModel(configuration: ProviderSettings, signal?: Abort
 	let handler: ApiHandler | undefined
 	let observingPhase = true
 	try {
-		handler = buildApiHandler(structuredClone(configuration))
+		control.signal.throwIfAborted()
+		const settings = typeof configuration === "function" ? configuration() : configuration
+		handler = buildApiHandler(structuredClone(settings))
 		if (!handler.streamCapabilities?.cancellation) {
 			result.failureCode = "cancellation_unsupported"
 			return result

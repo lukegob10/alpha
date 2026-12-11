@@ -283,6 +283,7 @@ describe("composer typing resources", () => {
 		vi.useFakeTimers()
 		mockUseShellState.mockReturnValue({
 			...shellState,
+			workspaceCwd: shellState.cwd,
 			openedTabs: [{ path: "fixture.ts" }, { path: "fixture-two.ts" }],
 		})
 		const onSubmit = vi.fn()

@@ -1,4 +1,5 @@
 import * as fs from "fs/promises"
+import { writeFileSync } from "fs"
 import * as path from "path"
 import * as os from "os"
 import { execFile } from "child_process"
@@ -133,14 +134,15 @@ describe("WorktreeIncludeService", () => {
 			expect(fileContent).toBe(content)
 		})
 
-		it("should overwrite existing .worktreeinclude file", async () => {
+		it("preserves an existing .worktreeinclude file when a stale create request arrives", async () => {
 			await fs.writeFile(path.join(tempDir, ".worktreeinclude"), "old content")
-			const newContent = "new content"
 
-			await service.createWorktreeInclude(tempDir, newContent)
+			await expect(service.createWorktreeInclude(tempDir, "new content")).rejects.toMatchObject({
+				code: "EEXIST",
+			})
 
 			const fileContent = await fs.readFile(path.join(tempDir, ".worktreeinclude"), "utf-8")
-			expect(fileContent).toBe(newContent)
+			expect(fileContent).toBe("old content")
 		})
 	})
 
@@ -159,7 +161,9 @@ describe("WorktreeIncludeService", () => {
 		it("should return empty array when no .worktreeinclude exists", async () => {
 			await fs.writeFile(path.join(sourceDir, ".gitignore"), "node_modules")
 
-			const result = await service.copyWorktreeIncludeFiles(sourceDir, targetDir)
+			const result = await service.copyWorktreeIncludeFiles(sourceDir, targetDir, undefined, undefined, {
+				requireComplete: true,
+			})
 
 			expect(result).toEqual([])
 		})
@@ -167,9 +171,94 @@ describe("WorktreeIncludeService", () => {
 		it("should return empty array when no .gitignore exists", async () => {
 			await fs.writeFile(path.join(sourceDir, ".worktreeinclude"), "node_modules")
 
-			const result = await service.copyWorktreeIncludeFiles(sourceDir, targetDir)
+			const result = await service.copyWorktreeIncludeFiles(sourceDir, targetDir, undefined, undefined, {
+				requireComplete: true,
+			})
 
 			expect(result).toEqual([])
+		})
+
+		it("requires readable include configuration for managed worktrees", async () => {
+			await fs.mkdir(path.join(sourceDir, ".worktreeinclude"))
+			await fs.writeFile(path.join(sourceDir, ".gitignore"), "node_modules")
+
+			await expect(
+				service.copyWorktreeIncludeFiles(sourceDir, targetDir, undefined, undefined, { requireComplete: true }),
+			).rejects.toThrow('Failed to read worktree include configuration ".worktreeinclude"')
+			await expect(service.copyWorktreeIncludeFiles(sourceDir, targetDir)).resolves.toEqual([])
+		})
+
+		it("preserves tracked files from the target branch when include paths collide", async () => {
+			await execGit(sourceDir, ["init"])
+			await execGit(sourceDir, ["config", "user.name", "Test User"])
+			await execGit(sourceDir, ["config", "user.email", "test@example.com"])
+			await execGit(sourceDir, ["commit", "--allow-empty", "-m", "source base"])
+			const base = (await execGit(sourceDir, ["rev-parse", "HEAD"])).trim()
+			await execGit(sourceDir, ["switch", "-c", "tracked-target"])
+			await fs.mkdir(path.join(sourceDir, "assets"))
+			await fs.writeFile(path.join(sourceDir, "config.txt"), "tracked configuration")
+			await fs.writeFile(path.join(sourceDir, "assets", "config.txt"), "tracked nested configuration")
+			await execGit(sourceDir, ["add", "."])
+			await execGit(sourceDir, ["commit", "-m", "tracked target files"])
+			await execGit(sourceDir, ["switch", "-c", "copy-source", base])
+			await execGit(sourceDir, ["worktree", "add", targetDir, "tracked-target"])
+			const patterns = "config.txt\nassets/\nclean.txt"
+			await fs.writeFile(path.join(sourceDir, ".worktreeinclude"), patterns)
+			await fs.writeFile(path.join(sourceDir, ".gitignore"), patterns)
+			await fs.mkdir(path.join(sourceDir, "assets"))
+			await fs.writeFile(path.join(sourceDir, "config.txt"), "local configuration")
+			await fs.writeFile(path.join(sourceDir, "assets", "config.txt"), "local nested configuration")
+			await fs.writeFile(path.join(sourceDir, "clean.txt"), "no collision")
+
+			expect(await service.copyWorktreeIncludeFiles(sourceDir, targetDir)).toEqual(["clean.txt"])
+			expect(await fs.readFile(path.join(targetDir, "config.txt"), "utf8")).toBe("tracked configuration")
+			expect(await fs.readFile(path.join(targetDir, "assets", "config.txt"), "utf8")).toBe(
+				"tracked nested configuration",
+			)
+			expect(await fs.readFile(path.join(targetDir, "clean.txt"), "utf8")).toBe("no collision")
+			expect(await fs.readdir(path.join(targetDir, "assets"))).toEqual(["config.txt"])
+		})
+
+		it("preserves a destination created after discovery and fails a strict copy", async () => {
+			await fs.writeFile(path.join(sourceDir, ".worktreeinclude"), "config.txt")
+			await fs.writeFile(path.join(sourceDir, ".gitignore"), "config.txt")
+			await fs.writeFile(path.join(sourceDir, "config.txt"), "include source")
+			const destination = path.join(targetDir, "config.txt")
+			const onProgress = vi.fn().mockImplementationOnce(() => {
+				writeFileSync(destination, "new destination", { flag: "wx" })
+			})
+
+			await expect(
+				service.copyWorktreeIncludeFiles(sourceDir, targetDir, onProgress, undefined, {
+					requireComplete: true,
+				}),
+			).rejects.toMatchObject({ cause: { code: "EEXIST" } })
+			expect(await fs.readFile(destination, "utf8")).toBe("new destination")
+		})
+
+		it("rejects aliased destination parents before creating any folders or copying files", async () => {
+			const outside = path.join(tempDir, "outside")
+			const sourceParent = path.join(sourceDir, "branch-path", "new-folder")
+			await fs.mkdir(outside)
+			await fs.writeFile(path.join(outside, "sentinel.txt"), "outside contents")
+			await fs.symlink(
+				outside,
+				path.join(targetDir, "branch-path"),
+				process.platform === "win32" ? "junction" : "dir",
+			)
+			await fs.mkdir(path.join(sourceParent, "assets"), { recursive: true })
+			await fs.writeFile(path.join(sourceParent, "config.txt"), "include source")
+			await fs.writeFile(path.join(sourceParent, "assets", "data.txt"), "asset source")
+			const patterns = "branch-path/new-folder/config.txt\nbranch-path/new-folder/assets/"
+			await fs.writeFile(path.join(sourceDir, ".worktreeinclude"), patterns)
+			await fs.writeFile(path.join(sourceDir, ".gitignore"), patterns)
+
+			await expect(service.copyWorktreeIncludeFiles(sourceDir, targetDir)).resolves.toEqual([])
+			await expect(
+				service.copyWorktreeIncludeFiles(sourceDir, targetDir, undefined, undefined, { requireComplete: true }),
+			).rejects.toMatchObject({ cause: { message: "The worktree include destination parent changed" } })
+			expect(await fs.readdir(outside)).toEqual(["sentinel.txt"])
+			expect(await fs.readFile(path.join(outside, "sentinel.txt"), "utf8")).toBe("outside contents")
 		})
 
 		it("should return empty array when patterns do not match", async () => {

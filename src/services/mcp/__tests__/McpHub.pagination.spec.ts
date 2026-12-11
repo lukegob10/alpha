@@ -1,5 +1,8 @@
 import * as path from "path"
+import * as vscode from "vscode"
 
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
 	ListResourcesResultSchema,
 	ListResourceTemplatesResultSchema,
@@ -9,10 +12,13 @@ import {
 	type ServerCapabilities,
 } from "@modelcontextprotocol/sdk/types.js"
 
+import type { Task } from "../../../core/task/Task"
+import { listMcpResourcesTool, listMcpResourceTemplatesTool } from "../../../core/tools/McpResourceTools"
 import type { AlphaProvider } from "../../../core/webview/AlphaProvider"
 import { GlobalFileNames } from "../../../shared/globalFileNames"
 import { fileExistsAtPath } from "../../../utils/fs"
 import { McpHub, ServerConfigSchema, type ConnectedMcpConnection } from "../McpHub"
+import { McpServerManager } from "../McpServerManager"
 import { MAX_MCP_PAGINATION_CURSOR_BYTES } from "../pagination"
 
 type CatalogMethod = "tools/list" | "resources/list" | "resources/templates/list"
@@ -28,6 +34,7 @@ type TestConfig = {
 	type: "stdio"
 	command: string
 	args: string[]
+	disabled?: boolean
 	alwaysAllow?: string[]
 	disabledTools?: string[]
 	timeout?: number
@@ -174,8 +181,10 @@ function createClient(label = "old") {
 
 const config: TestConfig = { type: "stdio", command: "node", args: ["fixture.js"] }
 const workspacePath = path.resolve("mcp-pagination-workspace")
+const siblingWorkspacePath = path.resolve("mcp-pagination-sibling")
 const settingsPath = path.resolve("mcp-pagination-settings", GlobalFileNames.mcpSettings)
 const projectSettingsPath = path.join(workspacePath, ".alpha", "mcp.json")
+const siblingSettingsPath = path.join(siblingWorkspacePath, ".alpha", "mcp.json")
 const methods: CatalogMethod[] = ["tools/list", "resources/list", "resources/templates/list"]
 
 function writeSettings(source: "global" | "project", serverConfig: TestConfig) {
@@ -201,10 +210,16 @@ function notificationHandler(client: MockClient, schema: unknown) {
 
 describe("McpHub complete paginated catalogs", () => {
 	let hub: McpHub
+	let provider: AlphaProvider
 	let publications: unknown[]
 
 	beforeEach(async () => {
 		vi.clearAllMocks()
+		Object.assign(vscode.workspace, {
+			workspaceFolders: [siblingWorkspacePath, workspacePath].map((fsPath) => ({
+				uri: { scheme: "file", fsPath },
+			})),
+		})
 		mocks.clients.length = 0
 		mocks.transports.length = 0
 		mocks.transportStarts.length = 0
@@ -222,7 +237,7 @@ describe("McpHub complete paginated catalogs", () => {
 			return content
 		})
 		publications = []
-		const provider = {
+		provider = {
 			cwd: workspacePath,
 			ensureSettingsDirectoryExists: vi.fn().mockResolvedValue(path.dirname(settingsPath)),
 			ensureMcpServersDirectoryExists: vi.fn().mockResolvedValue(path.dirname(settingsPath)),
@@ -230,14 +245,18 @@ describe("McpHub complete paginated catalogs", () => {
 			postMessageToWebview: vi.fn(async (message: unknown) => {
 				publications.push(structuredClone(message))
 			}),
-			context: { extension: { packageJSON: { version: "1.0.0" } } },
-		}
-		hub = new McpHub(provider as unknown as AlphaProvider)
+			context: {
+				extension: { packageJSON: { version: "1.0.0" } },
+				globalState: { update: vi.fn().mockResolvedValue(undefined) },
+			},
+		} as unknown as AlphaProvider
+		hub = new McpHub(provider)
 		await hub.waitUntilReady()
 		publications.length = 0
 	})
 
 	afterEach(async () => {
+		await McpServerManager.cleanup(provider.context)
 		await hub.dispose()
 		vi.useRealTimers()
 	})
@@ -248,6 +267,127 @@ describe("McpHub complete paginated catalogs", () => {
 		await hub.updateServerConnections({ shared: options }, source)
 		return connectionFor(hub, source)
 	}
+
+	describe("SSE connections", () => {
+		beforeEach(() => {
+			vi.stubGlobal("EventSource", globalThis.EventSource)
+		})
+		afterEach(() => {
+			vi.unstubAllGlobals()
+		})
+
+		it.each([undefined, "text/event-stream, application/json;q=0.5"])(
+			"preserves SDK and configured headers for Accept %s",
+			async (accept) => {
+				const headers: Record<string, string> = { "X-Fixture": "configured" }
+				if (accept) headers.Accept = accept
+				const remote = { type: "sse", url: "https://fixture.invalid/events", headers }
+				const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+					const headers = new Headers(init?.headers)
+					if (headers.get("accept") !== (accept ?? "text/event-stream"))
+						return new Response(null, { status: 406 })
+					if (headers.get("x-fixture") !== "configured") return new Response(null, { status: 400 })
+					const stream = new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode("event: endpoint\ndata: /messages\n\n"))
+						},
+					})
+					return new Response(stream, { headers: { "Content-Type": "text/event-stream" } })
+				})
+				try {
+					const client = createClient()
+					client.connect.mockImplementation(async (transport) => {
+						if (!(transport instanceof SSEClientTransport))
+							throw new Error("Expected an SSE client transport")
+						await transport.start()
+					})
+					mocks.clients.push(client)
+					mocks.files.set(settingsPath, JSON.stringify({ mcpServers: { shared: remote } }))
+					await hub.updateServerConnections({ shared: remote })
+					expect(fetch).toHaveBeenCalledOnce()
+					expect(connectionFor(hub).server.status).toBe("connected")
+				} finally {
+					fetch.mockRestore()
+				}
+			},
+		)
+
+		it("restarts a saved URL-only server using the same SSE transport inferred at startup", async () => {
+			const saved = JSON.stringify({ mcpServers: { shared: { url: "https://fixture.invalid/events" } } })
+			mocks.files.set(settingsPath, saved)
+			const original = createClient()
+			const replacement = createClient()
+			mocks.clients.push(original, replacement)
+			await hub["initializeGlobalMcpServers"]()
+			expect(connectionFor(hub).transport).toBeInstanceOf(SSEClientTransport)
+			await hub.restartConnection("shared", "global")
+			expect(connectionFor(hub).client).toBe(replacement)
+			expect(connectionFor(hub).transport).toBeInstanceOf(SSEClientTransport)
+			expect(mocks.files.get(settingsPath)).toBe(saved)
+			await hub.toggleServerDisabled("shared", true, "global")
+			expect(hub.getAllServers()[0].disabled).toBe(true)
+			const enabled = createClient()
+			mocks.clients.push(enabled)
+			await hub.toggleServerDisabled("shared", false, "global")
+			expect(connectionFor(hub).client).toBe(enabled)
+		})
+	})
+
+	it("launches and replaces project servers using the workspace that supplied identical settings", async () => {
+		const projectConfig = { ...config, args: ["${workspaceFolder}/fixture.js"] }
+		writeSettings("project", projectConfig)
+		mocks.files.set(siblingSettingsPath, mocks.files.get(projectSettingsPath)!)
+		mocks.clients.push(createClient())
+		await hub["initializeProjectMcpServers"]()
+		const original = connectionFor(hub, "project")
+		expect(original.server.projectPath).toBe(workspacePath)
+		expect(StdioClientTransport).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: workspacePath }))
+		expect(mocks.injectVariables).toHaveBeenLastCalledWith(
+			expect.objectContaining({ args: projectConfig.args }),
+			expect.objectContaining({ workspaceFolder: workspacePath }),
+		)
+
+		Object.assign(provider, { cwd: siblingWorkspacePath })
+		const replacement = createClient("sibling")
+		mocks.clients.push(replacement)
+		await hub["initializeProjectMcpServers"]()
+		expect(connectionFor(hub, "project").client).toBe(replacement)
+		expect(connectionFor(hub, "project").server.projectPath).toBe(siblingWorkspacePath)
+		expect(StdioClientTransport).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: siblingWorkspacePath }))
+	})
+
+	it("skips project configuration reads when its workspace is unavailable", async () => {
+		Object.assign(vscode.workspace, { workspaceFolders: undefined })
+		mocks.readFile.mockClear()
+		await hub["initializeProjectMcpServers"]()
+		expect(mocks.readFile).not.toHaveBeenCalled()
+	})
+
+	it("deletes only the captured project configuration after a same-name replacement", async () => {
+		const original = await connect(createClient(), "project")
+		const siblingConfig = JSON.stringify({ mcpServers: { shared: config } })
+		mocks.files.set(siblingSettingsPath, siblingConfig)
+		const writeStarted = deferred<void>()
+		const finishWrite = deferred<void>()
+		mocks.beforeWrite = async () => {
+			writeStarted.resolve()
+			await finishWrite.promise
+		}
+		const deleting = hub.deleteServer("shared", "project")
+		await writeStarted.promise
+		try {
+			Object.assign(provider, { cwd: siblingWorkspacePath })
+			mocks.clients.push(createClient("sibling"))
+			await hub["initializeProjectMcpServers"]()
+			expect(connectionFor(hub, "project")).not.toBe(original)
+		} finally {
+			finishWrite.resolve()
+		}
+		await deleting
+		expect(JSON.parse(mocks.files.get(projectSettingsPath)!).mcpServers).toEqual({})
+		expect(mocks.files.get(siblingSettingsPath)).toBe(siblingConfig)
+		expect(connectionFor(hub, "project").server.projectPath).toBe(siblingWorkspacePath)
+	})
 
 	it("joins a concurrent refresh and completes once its connections are ready", async () => {
 		const existing = await connect()
@@ -280,6 +420,70 @@ describe("McpHub complete paginated catalogs", () => {
 			released.resolve()
 			await vi.runAllTimersAsync()
 			await refreshed
+		}
+	})
+
+	it("keeps a full refresh pending while a project server is connecting", async () => {
+		const global = await connect()
+		const connecting = deferred<void>()
+		const releaseConnection = deferred<void>()
+		const project = createClient("project")
+		project.connect.mockImplementationOnce(async () => {
+			connecting.resolve()
+			await releaseConnection.promise
+		})
+		const refreshedGlobal = createClient("refreshed-global")
+		const refreshedProject = createClient("refreshed-project")
+		mocks.clients.push(project, refreshedGlobal, refreshedProject)
+		writeSettings("project", config)
+		const reconciling = hub.updateServerConnections({ shared: config }, "project")
+		await connecting.promise
+		const refresh = hub.refreshAllConnections()
+		const concurrent = hub.refreshAllConnections()
+		try {
+			expect(global.transport.close).not.toHaveBeenCalled()
+		} finally {
+			releaseConnection.resolve()
+			await Promise.all([reconciling, refresh, concurrent])
+		}
+		expect(global.transport.close).toHaveBeenCalledOnce()
+		expect(refreshedGlobal.connect).toHaveBeenCalledOnce()
+		expect(refreshedProject.connect).toHaveBeenCalledOnce()
+		expect(connectionFor(hub).client).toBe(refreshedGlobal)
+		expect(connectionFor(hub, "project").client).toBe(refreshedProject)
+	})
+
+	it("reports a busy refresh if new connection work is still active after the initial wait", async () => {
+		const projectStarted = deferred<void>()
+		const globalStarted = deferred<void>()
+		const releaseProject = deferred<void>()
+		const releaseGlobal = deferred<void>()
+		const project = createClient("project")
+		const global = createClient("global")
+		project.connect.mockImplementationOnce(() => {
+			projectStarted.resolve()
+			return releaseProject.promise
+		})
+		global.connect.mockImplementationOnce(() => {
+			globalStarted.resolve()
+			return releaseGlobal.promise
+		})
+		mocks.clients.push(project, global)
+		vi.useFakeTimers()
+		const projectUpdate = hub.updateServerConnections({ shared: config }, "project")
+		await projectStarted.promise
+		const refresh = hub.refreshAllConnections()
+		const globalUpdate = hub.updateServerConnections({ shared: config }, "global")
+		try {
+			await globalStarted.promise
+			releaseProject.resolve()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(vscode.window.showInformationMessage).toHaveBeenCalledExactlyOnceWith("mcp:info.already_refreshing")
+			expect(connectionFor(hub, "project").client).toBe(project)
+		} finally {
+			releaseProject.resolve()
+			releaseGlobal.resolve()
+			await Promise.all([projectUpdate, globalUpdate, refresh])
 		}
 	})
 
@@ -363,6 +567,103 @@ describe("McpHub complete paginated catalogs", () => {
 		expect(existing.server.status).toBe("connected")
 		expect(hub.getServerCatalogRevision(existing.server)).toBeDefined()
 		expect(existing.transport.close).not.toHaveBeenCalled()
+	})
+
+	it.each(["global", "project"] as const)(
+		"keeps a newer %s disable when an older enable finishes its configuration read",
+		async (source) => {
+			const disabledConfig = { ...config, disabled: true }
+			writeSettings(source, disabledConfig)
+			await hub.updateServerConnections({ shared: disabledConfig }, source)
+			const reading = deferred<void>()
+			const release = deferred<void>()
+			const readFile = mocks.readFile.getMockImplementation()!
+			mocks.readFile.mockImplementationOnce(readFile).mockImplementationOnce(async (filePath: string) => {
+				const snapshot = await readFile(filePath)
+				reading.resolve()
+				await release.promise
+				return snapshot
+			})
+			mocks.clients.push(createClient("superseded"))
+			const enabling = Promise.allSettled([hub.toggleServerDisabled("shared", false, source)])
+			await reading.promise
+			try {
+				writeSettings(source, disabledConfig)
+				await hub.updateServerConnections({ shared: disabledConfig }, source)
+				const replacement = hub.connections.find(({ server }) => server.source === source)
+				expect(replacement?.server.disabled).toBe(true)
+
+				release.resolve()
+				const result = await enabling
+
+				expect(hub.connections.find(({ server }) => server.source === source)).toBe(replacement)
+				expect(hub.getServers()).toEqual([])
+				expect(mocks.transports).toHaveLength(0)
+				expect(result).toEqual([
+					{ status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) },
+				])
+			} finally {
+				release.resolve()
+				await enabling
+			}
+		},
+	)
+
+	it("checks a newer saved disable before starting the transport even when its watcher has not run", async () => {
+		const disabledConfig = { ...config, disabled: true }
+		writeSettings("global", disabledConfig)
+		await hub.updateServerConnections({ shared: disabledConfig })
+		const preparing = deferred<void>()
+		const release = deferred<void>()
+		mocks.injectVariables.mockImplementationOnce(async (config: unknown) => {
+			preparing.resolve()
+			await release.promise
+			return config
+		})
+		const obsoleteClient = createClient("superseded")
+		mocks.clients.push(obsoleteClient)
+		const enabling = Promise.allSettled([hub.toggleServerDisabled("shared", false, "global")])
+		await preparing.promise
+		writeSettings("global", disabledConfig)
+		release.resolve()
+		const result = await enabling
+
+		expect(obsoleteClient.connect).not.toHaveBeenCalled()
+		expect(mocks.transports).toHaveLength(0)
+		expect(hub.getServers()).toEqual([])
+		expect(result).toEqual([{ status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) }])
+	})
+
+	it("keeps a newer saved enable during an older disable's transport teardown", async () => {
+		const existing = await connect()
+		const closing = deferred<void>()
+		const release = deferred<void>()
+		vi.mocked(existing.transport.close).mockImplementationOnce(async () => {
+			closing.resolve()
+			await release.promise
+		})
+		const replacement = createClient("newer")
+		mocks.clients.push(replacement)
+		vi.useFakeTimers()
+		const disabling = Promise.allSettled([hub.toggleServerDisabled("shared", true, "global")])
+		await closing.promise
+		const newerConfig = { ...config, args: ["newer.js"] }
+		writeSettings("global", newerConfig)
+		const reconciling = hub.updateServerConnections({ shared: newerConfig })
+		try {
+			await vi.advanceTimersByTimeAsync(0)
+			expect(mocks.transports).toHaveLength(1)
+		} finally {
+			release.resolve()
+			await Promise.all([disabling, reconciling])
+		}
+
+		expect(connectionFor(hub).client).toBe(replacement)
+		expect(replacement.connect).toHaveBeenCalledOnce()
+		expect(mocks.transports).toHaveLength(2)
+		expect(await disabling).toEqual([
+			{ status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) },
+		])
 	})
 
 	it("preserves global settings created after the initial existence check", async () => {
@@ -971,6 +1272,61 @@ describe("McpHub complete paginated catalogs", () => {
 		expect(client.request.mock.calls.map(([request]) => request.method)).toEqual(["tools/list"])
 	})
 
+	it.each([
+		["resources/list", listMcpResourcesTool],
+		["resources/templates/list", listMcpResourceTemplatesTool],
+	] as const)("keeps other servers' %s results when a sibling advertises only tools", async (method, tool) => {
+		const docs = createClient("guide")
+		docs.getServerCapabilities.mockReturnValue(undefined)
+		const utility = createClient()
+		utility.getServerCapabilities.mockReturnValue({ tools: {} })
+		utility.request.mockImplementation(async (request) => {
+			if (request.method !== "tools/list") throw new Error(`Method not found: ${request.method}`)
+			return catalogPage(request.method, "utility")
+		})
+		const registrations = { docs: config, utility: config }
+		mocks.files.set(settingsPath, JSON.stringify({ mcpServers: registrations }))
+		mocks.clients.push(docs, utility)
+		await hub.updateServerConnections(registrations, "global")
+		expect(
+			hub
+				.getServers()
+				.map((server) => server.name)
+				.sort(),
+		).toEqual(["docs", "utility"])
+		docs.request.mockClear()
+		utility.request.mockClear()
+		const task = { providerRef: { deref: () => ({ getMcpHub: () => hub }) } } as unknown as Task
+		const callbacks = {
+			askApproval: vi.fn().mockResolvedValue(true),
+			handleError: vi.fn(),
+			pushToolResult: vi.fn(),
+		}
+
+		await tool.execute({}, task, callbacks)
+		expect(callbacks.handleError).not.toHaveBeenCalled()
+		expect(callbacks.pushToolResult).toHaveBeenCalledWith(expect.stringContaining("fixture://guide"))
+		expect(callbacks.askApproval.mock.calls.map(([, text]) => JSON.parse(text).serverName)).toEqual(["docs"])
+		expect(docs.request.mock.calls.map(([request]) => request.method)).toEqual([method])
+		expect(utility.request).not.toHaveBeenCalled()
+
+		await tool.execute({ server: "utility" }, task, callbacks)
+		expect(utility.request.mock.calls.map(([request]) => request.method)).toEqual([method])
+		expect(callbacks.handleError).toHaveBeenCalledWith(
+			"listing MCP resources",
+			new Error(`Method not found: ${method}`),
+		)
+	})
+
+	it("preserves a tools-only project server's precedence while collecting resource catalogs", async () => {
+		await connect(createClient("global-docs"))
+		const project = createClient()
+		project.getServerCapabilities.mockReturnValue({ tools: {} })
+		await connect(project, "project")
+		expect(hub.getServers().map((server) => server.source)).toEqual(["project"])
+		expect(hub.getServers({ forResourceListing: true })).toEqual([])
+	})
+
 	it("rejects a repeated cursor without publishing a bounded prefix", async () => {
 		const client = createClient()
 		client.request.mockImplementation(async ({ method }) => catalogPage(method, "partial", "repeat"))
@@ -1168,6 +1524,64 @@ describe("McpHub complete paginated catalogs", () => {
 		await handshake.promise
 		expect(client.request).not.toHaveBeenCalled()
 		expect(hub.connections).toEqual([])
+	})
+
+	it("cancels an unanswered startup handshake when the last provider releases its lease", async () => {
+		vi.useFakeTimers()
+		const client = createClient()
+		const handshake = deferred<void>()
+		const started = deferred<AbortSignal | undefined>()
+		client.connect.mockImplementationOnce(async (_transport, options) => {
+			started.resolve(options?.signal)
+			return handshake.promise
+		})
+		mocks.clients.push(client)
+		writeSettings("global", config)
+		const acquiring = McpServerManager.getInstance(provider.context, provider)
+		const cancelled = expect(acquiring).rejects.toMatchObject({ name: "AbortError" })
+		const signal = await started.promise
+
+		try {
+			const closing = McpServerManager.unregisterProvider(provider)
+			await vi.advanceTimersByTimeAsync(0)
+			expect(signal?.aborted).toBe(true)
+			await closing
+			await cancelled
+			expect(client.close).toHaveBeenCalled()
+			expect(client.request).not.toHaveBeenCalled()
+		} finally {
+			handshake.resolve()
+			await acquiring.catch(() => undefined)
+		}
+	})
+
+	it("keeps a startup handshake alive for a second pending provider", async () => {
+		const client = createClient()
+		const handshake = deferred<void>()
+		const started = deferred<AbortSignal | undefined>()
+		client.connect.mockImplementationOnce(async (_transport, options) => {
+			started.resolve(options?.signal)
+			return handshake.promise
+		})
+		mocks.clients.push(client)
+		writeSettings("global", config)
+		const acquiring = McpServerManager.getInstance(provider.context, provider)
+		const signal = await started.promise
+		const peer = { ...provider } as AlphaProvider
+		const peerAcquiring = McpServerManager.getInstance(peer.context, peer)
+
+		try {
+			await McpServerManager.unregisterProvider(provider)
+			expect(signal?.aborted).toBe(false)
+			expect(client.close).not.toHaveBeenCalled()
+		} finally {
+			handshake.resolve()
+		}
+		const sharedHub = await peerAcquiring
+		expect(await acquiring).toBe(sharedHub)
+		expect(sharedHub.getServers()).toMatchObject([{ name: "shared", status: "connected" }])
+		await McpServerManager.unregisterProvider(peer)
+		expect(client.close).toHaveBeenCalled()
 	})
 
 	it("prevents a late enabled-state response from starting a disposed hub's connection", async () => {
@@ -1423,6 +1837,85 @@ describe("McpHub complete paginated catalogs", () => {
 			await Promise.all([disabled, startup, running])
 		}
 		expect(hub.getAllServers().map((server) => server.status)).toEqual(["disconnected", "disconnected"])
+	})
+
+	it("preserves an active MCP request when an applied enablement setting is replayed", async () => {
+		const client = createClient()
+		writeSettings("global", config)
+		mocks.clients.push(client)
+		await hub.handleMcpEnabledChange(true)
+		const connection = connectionFor(hub)
+		const request = deferred<CatalogResult>()
+		const started = deferred<AbortSignal | undefined>()
+		client.request.mockImplementationOnce(async (_request, _schema, options) => {
+			started.resolve(options?.signal)
+			return request.promise
+		})
+		const running = hub.callTool("shared", "fixture", {}, "global").catch((error: unknown) => error)
+		const signal = await started.promise
+		try {
+			await hub.handleMcpEnabledChange(true)
+			expect(mocks.transports[0].close).not.toHaveBeenCalled()
+			expect(connectionFor(hub)).toBe(connection)
+			expect(signal?.aborted).toBe(false)
+		} finally {
+			request.resolve({})
+			await running
+		}
+		expect(await running).toEqual({})
+	})
+
+	it("joins an in-flight enablement and only applies the latest setting after teardown", async () => {
+		await connect()
+		const startedClosing = deferred<void>()
+		const closed = deferred<void>()
+		mocks.transports[0].close.mockImplementationOnce(async () => {
+			startedClosing.resolve()
+			await closed.promise
+		})
+		const replacement = createClient("replacement")
+		mocks.clients.push(replacement)
+		mocks.getState.mockResolvedValue({ mcpEnabled: false })
+		const disabling = hub.handleMcpEnabledChange(false)
+		await startedClosing.promise
+		const repeated = hub.handleMcpEnabledChange(false)
+		mocks.getState.mockResolvedValue({ mcpEnabled: true })
+		const enabling = hub.handleMcpEnabledChange(true)
+		try {
+			expect(repeated).toBe(disabling)
+			expect(replacement.connect).not.toHaveBeenCalled()
+		} finally {
+			closed.resolve()
+			await Promise.all([disabling, repeated, enabling])
+		}
+		expect(replacement.connect).toHaveBeenCalledOnce()
+		expect(mocks.transports).toHaveLength(2)
+		expect(connectionFor(hub).client).toBe(replacement)
+	})
+
+	it("retries an enablement with an unreadable configuration and preserves its healthy connections", async () => {
+		const global = createClient("global")
+		const project = createClient("project")
+		writeSettings("global", config)
+		writeSettings("project", config)
+		mocks.clients.push(global, project)
+		const readFile = mocks.readFile.getMockImplementation()!
+		mocks.readFile.mockImplementation(async (file: string) => {
+			if (file === projectSettingsPath) throw new Error("project settings unavailable")
+			return readFile(file)
+		})
+		await hub.handleMcpEnabledChange(true)
+		const established = connectionFor(hub)
+		expect(established.client).toBe(global)
+		expect(project.connect).not.toHaveBeenCalled()
+		mocks.readFile.mockImplementation(readFile)
+
+		await hub.handleMcpEnabledChange(true)
+
+		expect(connectionFor(hub)).toBe(established)
+		expect(mocks.transports[0].close).not.toHaveBeenCalled()
+		expect(connectionFor(hub, "project").client).toBe(project)
+		expect(project.connect).toHaveBeenCalledOnce()
 	})
 
 	it("keeps a replacement connection healthy when an old refresh or old transport events settle later", async () => {

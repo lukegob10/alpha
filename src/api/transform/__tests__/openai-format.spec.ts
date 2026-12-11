@@ -4,6 +4,7 @@ import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI from "openai"
 
 import { convertToOpenAiMessages } from "../openai-format"
+import { convertToR1Format } from "../r1-format"
 
 const normalizeToolCallId = (id: string): string =>
 	id
@@ -12,6 +13,43 @@ const normalizeToolCallId = (id: string): string =>
 		.padEnd(9, "0")
 
 describe("convertToOpenAiMessages", () => {
+	it.each([
+		["Chat", convertToOpenAiMessages],
+		["R1", convertToR1Format],
+	] as const)("replays saved URL images and preserves caption order on %s", (_label, convert) => {
+		// The persisted history format accepts URL sources; the pinned SDK types only base64 sources.
+		const urlImage = (url: string) =>
+			({ type: "image", source: { type: "url", url } }) as unknown as Anthropic.ImageBlockParam
+		const toolUrl = "https://example.invalid/tool.png"
+		const userUrl = "https://example.invalid/user.png"
+		const history: Anthropic.MessageParam[] = [
+			{ role: "assistant", content: [{ type: "tool_use", id: "img", name: "view_image", input: {} }] },
+			{
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "img", content: [urlImage(toolUrl)] },
+					{ type: "text", text: "Compare this:" },
+					urlImage(userUrl),
+					{ type: "text", text: "With this:" },
+					{ type: "image", source: { type: "base64", media_type: "image/png", data: "cG5n" } },
+				],
+			},
+		]
+		const messages = convert(history)
+		expect(messages[1]).toMatchObject({ role: "tool", tool_call_id: "img" })
+		expect(
+			messages.flatMap((message) =>
+				message.role === "user" && Array.isArray(message.content) ? message.content : [],
+			),
+		).toEqual([
+			{ type: "image_url", image_url: { url: toolUrl } },
+			{ type: "text", text: "Compare this:" },
+			{ type: "image_url", image_url: { url: userUrl } },
+			{ type: "text", text: "With this:" },
+			{ type: "image_url", image_url: { url: "data:image/png;base64,cG5n" } },
+		])
+	})
+
 	it("preserves known source text boundaries without unsupported phase fields on Chat wire", () => {
 		const anthropicMessages = [
 			{

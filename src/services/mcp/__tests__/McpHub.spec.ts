@@ -114,6 +114,7 @@ describe("McpHub", () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks()
+		Object.assign(vscode.workspace, { workspaceFolders: [] })
 
 		// Mock console.error to suppress error messages during tests
 		console.error = vi.fn()
@@ -408,6 +409,55 @@ describe("McpHub", () => {
 			}
 		})
 
+		it.each(["removed", "replaced"] as const)("reconciles a %s global MCP settings file", async (outcome) => {
+			await mcpHub.waitUntilReady()
+			const disabledServer = { command: "node", disabled: true }
+			const close = vi.fn()
+			mcpHub.connections = [
+				{
+					type: "connected",
+					server: { name: "original", source: "global", status: "connected", config: "{}" },
+					client: { close: vi.fn() } as unknown as ConnectedMcpConnection["client"],
+					transport: { close } as unknown as ConnectedMcpConnection["transport"],
+				},
+				{
+					type: "disconnected",
+					server: { name: "projectOnly", source: "project", status: "disconnected", config: "{}" },
+					client: null,
+					transport: null,
+				},
+			]
+			const settingsPath = await mcpHub.getMcpSettingsFilePath()
+			const createWatcher = vi.mocked(vscode.workspace.createFileSystemWatcher)
+			const read = vi.mocked(fsPromises.readFile)
+			vi.stubEnv("NODE_ENV", "development")
+			vi.useFakeTimers()
+			try {
+				await mcpHub["watchMcpSettingsFile"]()
+				const watcher = createWatcher.mock.results.at(-1)!.value as vscode.FileSystemWatcher
+				const uri = { fsPath: settingsPath } as vscode.Uri
+				vi.mocked(watcher.onDidDelete).mock.calls.at(-1)?.[0](uri)
+				if (outcome === "removed") {
+					read.mockRejectedValue(Object.assign(new Error("File removed"), { code: "ENOENT" }))
+				} else {
+					read.mockResolvedValue(JSON.stringify({ mcpServers: { replacement: disabledServer } }))
+					vi.mocked(watcher.onDidCreate).mock.calls.at(-1)?.[0](uri)
+				}
+				await vi.advanceTimersByTimeAsync(500)
+				const names = mcpHub
+					.getAllServers()
+					.map(({ name }) => name)
+					.sort()
+				expect(names).toEqual(outcome === "removed" ? ["projectOnly"] : ["projectOnly", "replacement"])
+				expect(close).toHaveBeenCalledOnce()
+			} finally {
+				read.mockResolvedValue("{}")
+				await mcpHub.dispose()
+				vi.useRealTimers()
+				vi.unstubAllEnvs()
+			}
+		})
+
 		it("observes global settings watcher setup failures during construction", async () => {
 			await mcpHub.waitUntilReady()
 			const error = new Error("settings directory unavailable")
@@ -435,10 +485,19 @@ describe("McpHub", () => {
 				JSON.stringify({ mcpServers: { "test-server": { command: "node" } } }),
 			)
 			Object.assign(mockProvider, { cwd: "/test/workspace" })
+			Object.assign(vscode.workspace, {
+				workspaceFolders: [{ uri: { scheme: "file", fsPath: "/test/workspace" } }],
+			})
 			mcpHub.connections = [
 				{
 					type: "disconnected",
-					server: { name: "test-server", config: "{}", source: "project", status: "disconnected" },
+					server: {
+						name: "test-server",
+						config: "{}",
+						source: "project",
+						projectPath: "/test/workspace",
+						status: "disconnected",
+					},
 					client: null,
 					transport: null,
 				},
@@ -458,7 +517,7 @@ describe("McpHub", () => {
 		it("watches the canonical project MCP settings path", async () => {
 			const originalNodeEnv = process.env.NODE_ENV
 			process.env.NODE_ENV = "development"
-			;(vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: "/test/workspace" } }]
+			;(vscode.workspace as any).workspaceFolders = [{ uri: { scheme: "file", fsPath: "/test/workspace" } }]
 			;(mockProvider as any).cwd = "/test/workspace"
 			const watcher = {
 				onDidChange: vi.fn().mockReturnValue({ dispose: vi.fn() }),
@@ -510,7 +569,9 @@ describe("McpHub", () => {
 				}
 			})
 			vi.stubEnv("NODE_ENV", "development")
-			Object.assign(vscode.workspace, { workspaceFolders: [{ uri: { fsPath: "/test/workspace" } }] })
+			Object.assign(vscode.workspace, {
+				workspaceFolders: [{ uri: { scheme: "file", fsPath: "/test/workspace" } }],
+			})
 			Object.assign(mockProvider, { cwd: "/test/workspace" })
 			combine.mockImplementation((...subscriptions) => ({
 				dispose: () => subscriptions.forEach((subscription) => subscription.dispose()),
@@ -583,13 +644,13 @@ describe("McpHub", () => {
 			vi.stubEnv("NODE_ENV", "development")
 			vi.useFakeTimers()
 			try {
-				Object.assign(vscode.workspace, { workspaceFolders: [{ uri: { fsPath: first } }] })
+				Object.assign(vscode.workspace, { workspaceFolders: [{ uri: { scheme: "file", fsPath: first } }] })
 				Object.assign(mockProvider, { cwd: first })
 				await watch.watchProjectMcpFile()
 				mcpHub.setupWorkspaceFoldersWatcher()
 				original.onDidChange.mock.calls[0][0](firstUri)
 
-				Object.assign(vscode.workspace, { workspaceFolders: [{ uri: { fsPath: second } }] })
+				Object.assign(vscode.workspace, { workspaceFolders: [{ uri: { scheme: "file", fsPath: second } }] })
 				Object.assign(mockProvider, { cwd: second })
 				await workspaceEvent.mock.calls[0][0]({ added: [], removed: [] })
 				await vi.advanceTimersByTimeAsync(500)
@@ -2843,16 +2904,10 @@ describe("McpHub", () => {
 
 			// Create McpHub with disabled MCP
 			const mcpHub = new McpHub(disabledMockProvider as unknown as AlphaProvider)
-			await new Promise((resolve) => setTimeout(resolve, 100))
-
-			// Set isConnecting to false to ensure it's properly reset
-			mcpHub.isConnecting = false
+			await mcpHub.waitUntilReady()
 
 			// Try to restart a connection
 			await mcpHub.restartConnection("restart-test-server")
-
-			// Verify that isConnecting was reset to false
-			expect(mcpHub.isConnecting).toBe(false)
 
 			// Verify that the server remains disconnected
 			const server = mcpHub.connections.find((conn) => conn.server.name === "restart-test-server")

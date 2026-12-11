@@ -107,33 +107,40 @@ export async function searchCommits(query: string, cwd: string, signal?: AbortSi
 	}
 }
 
-export async function getCommitInfo(hash: string, cwd: string): Promise<string> {
+export async function getCommitInfo(hash: string, cwd: string, signal?: AbortSignal): Promise<string> {
 	try {
+		signal?.throwIfAborted()
 		if (!/^[a-f0-9]{4,40}$/i.test(hash)) {
 			return "Invalid commit hash"
 		}
 
-		const isInstalled = await checkGitInstalled()
+		const isInstalled = await checkGitInstalled(signal)
+		signal?.throwIfAborted()
 		if (!isInstalled) {
 			return "Git is not installed"
 		}
 
-		const isRepo = await checkGitRepo(cwd)
+		const isRepo = await checkGitRepo(cwd, signal)
+		signal?.throwIfAborted()
 		if (!isRepo) {
 			return "Not a git repository"
 		}
 
 		// Get commit info, stats, and diff separately
+		const options = { cwd, signal }
 		const { stdout: info } = await execFileAsync(
 			"git",
 			["show", "--format=%H%n%h%n%s%n%an%n%ad%n%b", "--no-patch", hash],
-			{ cwd },
+			options,
 		)
+		signal?.throwIfAborted()
 		const [fullHash, shortHash, subject, author, date, body] = info.trim().split("\n")
 
-		const { stdout: stats } = await execFileAsync("git", ["show", "--stat", "--format=", hash], { cwd })
+		const { stdout: stats } = await execFileAsync("git", ["show", "--stat", "--format=", hash], options)
+		signal?.throwIfAborted()
 
-		const { stdout: diff } = await execFileAsync("git", ["show", "--format=", hash], { cwd })
+		const { stdout: diff } = await execFileAsync("git", ["show", "--format=", hash], options)
+		signal?.throwIfAborted()
 
 		const summary = [
 			`Commit: ${shortHash} (${fullHash})`,
@@ -149,35 +156,42 @@ export async function getCommitInfo(hash: string, cwd: string): Promise<string> 
 		const output = summary + "\n\n" + diff.trim()
 		return truncateOutput(output, GIT_OUTPUT_LINE_LIMIT)
 	} catch (error) {
+		signal?.throwIfAborted()
 		console.error("Error getting commit info:", error)
 		return `Failed to get commit info: ${error instanceof Error ? error.message : String(error)}`
 	}
 }
 
-export async function getWorkingState(cwd: string): Promise<string> {
+export async function getWorkingState(cwd: string, signal?: AbortSignal): Promise<string> {
 	try {
-		const isInstalled = await checkGitInstalled()
+		const isInstalled = await checkGitInstalled(signal)
+		signal?.throwIfAborted()
 		if (!isInstalled) {
 			return "Git is not installed"
 		}
 
-		const isRepo = await checkGitRepo(cwd)
+		const isRepo = await checkGitRepo(cwd, signal)
+		signal?.throwIfAborted()
 		if (!isRepo) {
 			return "Not a git repository"
 		}
 
 		// Get status of working directory
-		const { stdout: status } = await execAsync("git status --short", { cwd })
+		const options = { cwd, signal }
+		const { stdout: status } = await execFileAsync("git", ["status", "--short"], options)
+		signal?.throwIfAborted()
 		if (!status.trim()) {
 			return "No changes in working directory"
 		}
 
 		// Get all changes (both staged and unstaged) compared to HEAD
-		const { stdout: diff } = await execAsync("git diff HEAD", { cwd })
+		const { stdout: diff } = await execFileAsync("git", ["diff", "HEAD"], options)
+		signal?.throwIfAborted()
 		const lineLimit = GIT_OUTPUT_LINE_LIMIT
 		const output = `Working directory changes:\n\n${status}\n\n${diff}`.trim()
 		return truncateOutput(output, lineLimit)
 	} catch (error) {
+		signal?.throwIfAborted()
 		console.error("Error getting working state:", error)
 		return `Failed to get working state: ${error instanceof Error ? error.message : String(error)}`
 	}

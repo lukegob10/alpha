@@ -130,6 +130,8 @@ export class WriteToFileTool extends BaseTool<"write_to_file"> {
 				diagnosticsEnabled,
 				writeDelayMs,
 				directExpectedFileState,
+				undefined,
+				callbacks.signal,
 			)
 
 			if (relPath) {

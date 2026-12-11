@@ -1,4 +1,7 @@
-import { assertNativeVertexSettings } from "../../../api/providers/utils/native-vertex-settings"
+import {
+	assertNativeVertexSettings,
+	getNativeVertexGoogleAuthOptions,
+} from "../../../api/providers/utils/native-vertex-settings"
 import { googleEmbeddingInput } from "../shared/google-embedding"
 import {
 	GoogleGenAI,
@@ -6,8 +9,6 @@ import {
 	type EmbedContentParameters,
 	type EmbedContentResponse,
 } from "@google/genai"
-import type { JWTInput } from "google-auth-library"
-import { safeJsonParse } from "@alpha-code/core"
 import type { ProviderSettings } from "@alpha-code/types"
 
 import { t } from "../../../i18n"
@@ -66,26 +67,13 @@ export class VertexGeminiEmbedder implements IEmbedder {
 
 		const project = this.getConfiguredProjectId(options)!
 		const location = this.getConfiguredLocation(options)!
-
-		if (options.vertexJsonCredentials) {
-			this.client = new GoogleGenAI({
-				vertexai: true,
-				project,
-				location,
-				googleAuthOptions: {
-					credentials: safeJsonParse<JWTInput>(options.vertexJsonCredentials, undefined),
-				},
-			})
-		} else if (options.vertexKeyFile) {
-			this.client = new GoogleGenAI({
-				vertexai: true,
-				project,
-				location,
-				googleAuthOptions: { keyFile: options.vertexKeyFile },
-			})
-		} else {
-			this.client = new GoogleGenAI({ vertexai: true, project, location })
-		}
+		const googleAuthOptions = getNativeVertexGoogleAuthOptions(options)
+		this.client = new GoogleGenAI({
+			vertexai: true,
+			project,
+			location,
+			...(googleAuthOptions && { googleAuthOptions }),
+		})
 	}
 
 	async createEmbeddings(
@@ -173,9 +161,9 @@ export class VertexGeminiEmbedder implements IEmbedder {
 		return result
 	}
 
-	async validateConfiguration(): Promise<{ valid: boolean; error?: string }> {
+	async validateConfiguration(signal?: AbortSignal): Promise<{ valid: boolean; error?: string }> {
 		return withValidationErrorHandling(async () => {
-			const response = await this.createEmbeddings(["test"])
+			const response = await this.createEmbeddings(["test"], undefined, undefined, signal)
 
 			if (!response.embeddings.length) {
 				return {

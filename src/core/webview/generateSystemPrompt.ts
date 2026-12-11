@@ -12,22 +12,21 @@ import { captureProjectInstructionDiscoveryOptions } from "../../services/config
 import { AlphaProvider } from "./AlphaProvider"
 
 export const generateSystemPrompt = async (provider: AlphaProvider, message: WebviewMessage) => {
+	const cwd = provider.cwd
 	const {
 		apiConfiguration,
 		customModePrompts,
+		customModes,
 		customInstructions,
 		mcpEnabled,
 		experiments,
 		language,
 		enableSubfolderRules,
-	} = await provider.getState()
+	} = await provider.getState({ modeWorkspacePath: cwd })
 
 	const diffStrategy = new MultiSearchReplaceDiffStrategy()
 
-	const cwd = provider.cwd
-
 	const mode = message.mode ?? defaultModeSlug
-	const customModes = await provider.customModesManager.getCustomModes()
 
 	const currentTask = provider.getCurrentTask()
 	const alphaIgnoreInstructions = currentTask?.alphaIgnoreController?.getInstructions()

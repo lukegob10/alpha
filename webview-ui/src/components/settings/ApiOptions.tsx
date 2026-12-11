@@ -10,6 +10,7 @@ import {
 	isProviderName,
 	isCuratedProvider,
 	getModelId,
+	openAiModelDiscoveryResultSchema,
 	openAiModelInfoSaneDefaults,
 	resolveModelParameterApplicability,
 } from "@alpha-code/types"
@@ -123,27 +124,40 @@ const ApiOptions = ({
 				: undefined,
 		[selectedProvider, profileIdentity, openAiBaseUrl, openAiApiKey, openAiHeaders],
 	)
-	const [modelCatalog, setModelCatalog] = useState<{
-		connection: NonNullable<typeof modelConnection>
-		models: Record<string, ModelInfo>
-	}>()
-	const openAiModels = modelCatalog?.connection === modelConnection ? (modelCatalog?.models ?? null) : null
+	const [modelCatalog, setModelCatalog] = useState<
+		{ connection: NonNullable<typeof modelConnection> } & (
+			| { status: "success"; models: Record<string, ModelInfo> }
+			| { status: "error" }
+		)
+	>()
+	const currentCatalog = modelCatalog?.connection === modelConnection ? modelCatalog : undefined
+	const openAiModels = currentCatalog?.status === "success" ? currentCatalog.models : null
 	useEffect(() => {
 		setModelCatalog(undefined)
 		if (!modelConnection) return
 
 		const requestId = crypto.randomUUID()
+		let awaitingResult = false
 		const receive = ({ data }: MessageEvent<ExtensionMessage>) => {
-			if (data?.type !== "openAiModels" || data.requestId !== requestId || !Array.isArray(data.openAiModels)) {
-				return
-			}
-			setModelCatalog({
-				connection: modelConnection,
-				models: Object.fromEntries(data.openAiModels.map((id) => [id, openAiModelInfoSaneDefaults])),
-			})
+			if (!awaitingResult || data?.type !== "openAiModels" || data.requestId !== requestId) return
+			const result = openAiModelDiscoveryResultSchema.safeParse(data.openAiModelDiscovery)
+			if (!result.success) return
+			awaitingResult = false
+			setModelCatalog(
+				result.data.status === "success"
+					? {
+							connection: modelConnection,
+							status: "success",
+							models: Object.fromEntries(
+								result.data.models.map((id) => [id, openAiModelInfoSaneDefaults]),
+							),
+						}
+					: { connection: modelConnection, status: "error" },
+			)
 		}
 		window.addEventListener("message", receive)
 		const timer = setTimeout(() => {
+			awaitingResult = true
 			vscode.postMessage({
 				type: "requestOpenAiModels",
 				requestId,
@@ -158,6 +172,7 @@ const ApiOptions = ({
 		return () => {
 			clearTimeout(timer)
 			window.removeEventListener("message", receive)
+			if (awaitingResult) vscode.postMessage({ type: "cancelOpenAiModelDiscovery", requestId })
 		}
 	}, [modelConnection])
 
@@ -403,6 +418,11 @@ const ApiOptions = ({
 						/>
 					)}
 
+					{currentCatalog?.status === "error" && (
+						<p role="status" className="text-sm text-vscode-errorForeground">
+							{t("settings:providers.openAiModelDiscoveryFailed")}
+						</p>
+					)}
 					{selectedProvider === "openai" && (
 						<OpenAICompatible
 							key={profileIdentity}

@@ -35,7 +35,7 @@
 			]),
 		),
 	})
-	const persist = () => api.setState({ target: config.target, view: capture() })
+	const persist = () => api.setState({ target: config.target, view: previousState ?? capture() })
 	const send = (action, extra = {}) =>
 		api.postMessage({ action, documentId: config.documentId, token: config.token, revision, ...extra })
 	const focusTarget = (target) => {

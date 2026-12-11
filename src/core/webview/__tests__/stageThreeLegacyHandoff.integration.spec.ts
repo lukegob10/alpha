@@ -14,6 +14,7 @@ import { GlobalFileNames } from "../../../shared/globalFileNames"
 import { safeWriteJson } from "../../../utils/safeWriteJson"
 import { getTaskDirectoryPath } from "../../../utils/storage"
 import { AgentControlStore, FileAgentControlPersistence } from "../../agent/AgentControlStore"
+import { AsyncLifecycleHooks, PendingAsyncHookContextError } from "../../agent/AsyncLifecycleHooks"
 import { EnvironmentContext } from "../../environment/EnvironmentContext"
 import { MessageQueueService } from "../../message-queue/MessageQueueService"
 import { readApiMessages, saveTaskMessages } from "../../task-persistence"
@@ -417,6 +418,40 @@ describe("Stage Three legacy delegated handoff integration", () => {
 			expect(harness.parent.resumeAfterDelegation).toHaveBeenCalledOnce()
 		},
 	)
+
+	it("restores the parent when child hook feedback becomes ready during staging", async () => {
+		const harness = await setup()
+		const hooks = new AsyncLifecycleHooks()
+		const release = deferred()
+		const context = { hook_run_id: "child-check", text: "Recheck the reported result." }
+		harness.child["asyncLifecycleHooks"] = hooks
+		hooks.schedule(
+			"PostToolUse",
+			async () => {
+				await release.promise
+				return { warnings: [], additionalContext: [context] }
+			},
+			harness.child.getTaskLifetimeCancellationSignal(),
+		)
+		harness.createParent.mockImplementationOnce(async () => {
+			const parent = await harness.stageParent()
+			release.resolve()
+			return parent
+		})
+
+		try {
+			await expect(harness.handoff()).rejects.toBeInstanceOf(PendingAsyncHookContextError)
+			await harness.assertRolledBack()
+			expect(hooks.drain()).toEqual([
+				{ event: "PostToolUse", outcome: { warnings: [], additionalContext: [context] } },
+			])
+			await harness.handoff()
+			expect(harness.parent.resumeAfterDelegation).toHaveBeenCalledOnce()
+		} finally {
+			release.resolve()
+			await hooks.shutdown()
+		}
+	})
 
 	it("commits a verified no-debt child without joining its own completion loop", async () => {
 		const harness = await setup()

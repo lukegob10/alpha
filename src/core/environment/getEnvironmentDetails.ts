@@ -7,7 +7,11 @@ import { getApiMetrics } from "../../shared/getApiMetrics"
 import { listFiles } from "../../services/glob/list-files"
 import { TerminalRegistry } from "../../integrations/terminal/TerminalRegistry"
 import { commandSessionRegistry } from "../tools/CommandSessionRegistry"
-import { MAX_TERMINAL_OUTPUT_RECEIPT_CARRY_CHARACTERS } from "../../integrations/terminal/types"
+import {
+	MAX_TERMINAL_OUTPUT_RECEIPT_CARRY_CHARACTERS,
+	type AlphaTerminal,
+	type AlphaTerminalProcess,
+} from "../../integrations/terminal/types"
 import { arePathsEqual } from "../../utils/path"
 import { formatResponse } from "../prompts/responses"
 import { getGitStatus } from "../../utils/git"
@@ -220,23 +224,30 @@ export async function captureEnvironmentDetails(
 	let outputCursor: TerminalOutputCursor | undefined
 	try {
 		const terminals = [
-			...new Set([
-				...TerminalRegistry.getTerminals(true, alphaTask.taskId),
-				...TerminalRegistry.getTerminals(false, alphaTask.taskId),
-				...TerminalRegistry.getBackgroundTerminals(true),
-				...TerminalRegistry.getBackgroundTerminals(false),
-			]),
+			...new Set([...TerminalRegistry.getTerminals(true), ...TerminalRegistry.getTerminals(false)]),
 		].filter((terminal) => !isPrivate(terminal.getCurrentWorkingDirectory()))
-		add(
-			"Terminals",
-			terminals
-				.slice(0, MAX_TERMINALS)
-				.map(
-					(terminal) =>
-						`Terminal ${terminal.id} (${terminal.busy ? "Active" : "Inactive"})\nWorking Directory: \`${terminal.getCurrentWorkingDirectory()}\`\nOriginal command: \`${terminal.getLastCommand()}\``,
-				)
-				.join("\n\n") || "(none)",
-		)
+		const visibleOrigin = (terminal: AlphaTerminal, process: AlphaTerminalProcess) => {
+			const origin = terminal.getProcessOrigin(process)
+			if (
+				origin &&
+				(origin.taskId === undefined || origin.taskId === alphaTask.taskId) &&
+				!isPrivate(origin.cwd)
+			) {
+				return origin
+			}
+			return undefined
+		}
+		const terminalFacts: string[] = []
+		for (const terminal of terminals) {
+			if (terminal.taskId !== undefined && terminal.taskId !== alphaTask.taskId) continue
+			const command = terminal.getLastCommand((process) => visibleOrigin(terminal, process) !== undefined)
+			if (!command && terminal.getLastCommand()) continue
+			terminalFacts.push(
+				`Terminal ${terminal.id} (${terminal.busy ? "Active" : "Inactive"})\nWorking Directory: \`${terminal.getCurrentWorkingDirectory()}\`\nOriginal command: \`${command}\``,
+			)
+			if (terminalFacts.length === MAX_TERMINALS) break
+		}
+		add("Terminals", terminalFacts.join("\n\n") || "(none)")
 		// The optional listing is last so retaining it never changes other fields' budgets.
 		if (listing !== undefined) add(WORKSPACE_FILES, listing)
 		if (includeTransient) {
@@ -264,10 +275,12 @@ export async function captureEnvironmentDetails(
 				) {
 					const processIndex = (startProcess + processOffset) % processes.length
 					const process = processes[processIndex]
+					const origin = visibleOrigin(terminal, process)
+					if (!origin) continue
 					// Session output belongs to write_stdin, including completed output awaiting a final poll.
 					if (commandSessionRegistry.ownsOutput(process)) continue
 					if (!process.hasUnretrievedOutput()) continue
-					const heading = `# Terminal ${terminal.id} New Output\nWorking Directory: \`${bounded(terminal.getCurrentWorkingDirectory(), 1000)}\`\nCommand: \`${bounded(process.command, 1000)}\`\n`
+					const heading = `# Terminal ${terminal.id} New Output\nWorking Directory: \`${bounded(origin.cwd, 1000)}\`\nCommand: \`${bounded(process.command, 1000)}\`\n`
 					const availableOutput =
 						outputBudget - heading.length - 2 - MAX_TERMINAL_OUTPUT_RECEIPT_CARRY_CHARACTERS
 					if (availableOutput <= 0) {
@@ -294,7 +307,7 @@ export async function captureEnvironmentDetails(
 			const files = modified.files.filter((file) => !isPrivate(file))
 			if (files.length)
 				transient.push(
-					`# Recently Modified Files\nThese files changed since you last accessed them; re-read before editing:\n${files.join("\n")}`,
+					`# Recently Modified Files\nThese files may have changed since you last accessed them. Re-read before editing:\n${files.join("\n")}`,
 				)
 		}
 		return context.prepare(identity, fields, transient.join("\n\n"), receipts, [WORKSPACE_FILES], outputCursor)

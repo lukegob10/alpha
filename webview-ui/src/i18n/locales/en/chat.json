@@ -566,7 +566,7 @@
 			"goToSettingsButton": "Go to Settings"
 		},
 		"release": {
-			"description": "Alpha saves sub-agent results together so your chat can continue sooner. The agents panel now loads its cards when you first open it."
+			"description": "Chat keeps your reading position and focus as history and background work load. Diagram previews trim empty space, and the new Mermaid design skill helps create readable diagrams."
 		}
 	},
 	"crossTasks": {
@@ -811,6 +811,8 @@
 		"url": "Paste URL to fetch contents"
 	},
 	"todo": {
+		"userEditTitle": "User Edit",
+		"userEditLabel": "User Edits",
 		"partial": "{{completed}} of {{total}} to-dos done",
 		"complete": "{{total}} to-dos done",
 		"updated": "Updated the to-do list",

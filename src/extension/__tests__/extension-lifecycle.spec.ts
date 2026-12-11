@@ -6,11 +6,13 @@ const mocks = vi.hoisted(() => {
 	const provider = {
 		contextProxy: {
 			extensionUri: {},
+			getCommittedGlobalState: vi.fn(),
 		},
 		providerSettingsManager: {},
 		customModesManager: {},
 		setScheduledTaskService: vi.fn(),
 		createTask: vi.fn().mockResolvedValue(undefined),
+		requestWorktreeDraft: vi.fn<(isCurrent: () => boolean) => Promise<boolean>>().mockResolvedValue(true),
 		dispose: vi.fn().mockResolvedValue(undefined),
 	}
 
@@ -28,11 +30,13 @@ const mocks = vi.hoisted(() => {
 		providerConstructed: vi.fn(),
 		startMemory: vi.fn(),
 		constructApi: vi.fn(),
+		stopModelProbes: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
 		initializeScheduledTasks: vi.fn().mockResolvedValue(undefined),
 		disposeScheduledTasks: vi.fn().mockResolvedValue(undefined),
-		getCodeIndexManager: vi.fn(),
+		startIndexLifecycle: vi.fn(),
+		stopIndexLifecycle: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
 		registerCommands: vi.fn(),
-		workspaceFolders: undefined as undefined | Array<{ uri: { fsPath: string } }>,
+		workspaceFolders: undefined as undefined | Array<{ uri: { scheme: string; fsPath: string } }>,
 		registerUriHandler: vi.fn((_handler: { handleUri: (uri: unknown) => unknown }) => ({
 			dispose: vi.fn(),
 		})),
@@ -91,7 +95,9 @@ vi.mock("../../services/mcp/McpServerManager", () => ({
 	McpServerManager: { cleanup: mocks.cleanupMcp },
 }))
 vi.mock("../../services/code-index/manager", () => ({
-	CodeIndexManager: { getInstance: mocks.getCodeIndexManager },
+	CodeIndexManager: {
+		startWorkspaceLifecycle: mocks.startIndexLifecycle.mockReturnValue({ dispose: mocks.stopIndexLifecycle }),
+	},
 }))
 vi.mock("../../services/scheduled-tasks", () => ({
 	ScheduledTaskService: vi.fn(function () {
@@ -108,6 +114,7 @@ vi.mock("../../utils/autoImportSettings", () => ({ autoImportSettings: mocks.aut
 vi.mock("../api", () => ({
 	API: vi.fn(function () {
 		mocks.constructApi()
+		return { stopModelProbes: mocks.stopModelProbes }
 	}),
 }))
 vi.mock("../../activate", () => {
@@ -121,6 +128,7 @@ vi.mock("../../i18n", () => ({ initializeI18n: vi.fn() }))
 import type * as vscode from "vscode"
 import { commands, window, workspace } from "vscode"
 import { activate, deactivate } from "../../extension"
+import { Terminal } from "../../integrations/terminal/Terminal"
 import { ChatGptAuthService } from "../../services/chatgpt/ChatGptAuthService"
 
 function createSecretStorage() {
@@ -210,16 +218,20 @@ describe("extension lifecycle", () => {
 			mocks.providerConstructed.mockImplementationOnce((ready: Promise<void> = Promise.resolve()) => {
 				void ready.then(() => mocks.startMemory()).catch(() => undefined)
 			})
+			const previousShell = Terminal.getExecaShellPath()
+			mocks.provider.contextProxy.getCommittedGlobalState.mockImplementation((key: string) =>
+				key === "execaShellPath" ? "fixture-shell" : undefined,
+			)
+			const readScheduledShell = vi.fn()
 			mocks.initializeScheduledTasks.mockImplementationOnce(async () => {
+				readScheduledShell(Terminal.getExecaShellPath())
 				await mocks.provider.createTask("scheduled task")
 			})
 			vi.mocked(window.registerWebviewViewProvider).mockImplementationOnce(() => {
 				void mocks.provider.createTask("restored sidebar task")
 				return { dispose: vi.fn() }
 			})
-			const initializeIndex = vi.fn().mockResolvedValue({ requiresRestart: false })
-			mocks.getCodeIndexManager.mockReturnValueOnce({ initialize: initializeIndex, dispose: vi.fn() })
-			mocks.workspaceFolders = [{ uri: { fsPath: "/workspace" } }]
+			mocks.workspaceFolders = [{ uri: { scheme: "file", fsPath: "/workspace" } }]
 			const context = {
 				extensionPath: "/extension",
 				extensionUri: {},
@@ -236,27 +248,85 @@ describe("extension lifecycle", () => {
 				expect(mocks.initializeScheduledTasks).not.toHaveBeenCalled()
 				expect(window.registerWebviewViewProvider).not.toHaveBeenCalled()
 				expect(mocks.registerCommands).not.toHaveBeenCalled()
-				expect(initializeIndex).not.toHaveBeenCalled()
+				expect(mocks.startIndexLifecycle).not.toHaveBeenCalled()
 
 				settleImport()
 				await activating
 				expect(mocks.startMemory).toHaveBeenCalledOnce()
 				expect(mocks.initializeScheduledTasks).toHaveBeenCalledOnce()
+				expect(readScheduledShell).toHaveBeenCalledExactlyOnceWith("fixture-shell")
 				expect(window.registerWebviewViewProvider).toHaveBeenCalledOnce()
 				expect(mocks.registerCommands).toHaveBeenCalledOnce()
 				expect(mocks.provider.createTask).toHaveBeenCalledWith("scheduled task")
 				expect(mocks.provider.createTask).toHaveBeenCalledWith("restored sidebar task")
-				expect(initializeIndex).toHaveBeenCalledWith(mocks.provider.contextProxy, { refreshSecrets: false })
+				expect(mocks.startIndexLifecycle).toHaveBeenCalledExactlyOnceWith(
+					context,
+					mocks.provider.contextProxy,
+					expect.any(Function),
+				)
 			} finally {
 				settleImport()
 				await activating
 				await deactivate()
+				mocks.provider.contextProxy.getCommittedGlobalState.mockReset()
+				Terminal.setExecaShellPath(previousShell)
 			}
 		},
 	)
 
+	it("keeps worktree auto-open scoped to the file-backed workspace", async () => {
+		mocks.workspaceFolders = [
+			{ uri: { scheme: "example-fs", fsPath: "/virtual-workspace" } },
+			{ uri: { scheme: "file", fsPath: "/native-workspace" } },
+		]
+		const context = {
+			extensionPath: "/extension",
+			extensionUri: {},
+			globalStorageUri: { fsPath: "/storage" },
+			secrets: createSecretStorage(),
+			globalState: {
+				get: vi.fn((key: string) => (key === "worktreeAutoOpenPath" ? "/virtual-workspace" : undefined)),
+				update: vi.fn().mockResolvedValue(undefined),
+			},
+			subscriptions: [],
+		} as unknown as vscode.ExtensionContext
+		await activate(context)
+		try {
+			expect(mocks.provider.requestWorktreeDraft).not.toHaveBeenCalled()
+			expect(context.globalState.update).not.toHaveBeenCalledWith("worktreeAutoOpenPath", undefined)
+		} finally {
+			await deactivate()
+		}
+	})
+
+	it("waits for workspace index shutdown independently of provider cleanup", async () => {
+		let finishIndexShutdown!: () => void
+		mocks.stopIndexLifecycle.mockReturnValueOnce(new Promise<void>((resolve) => (finishIndexShutdown = resolve)))
+		mocks.disposeProviders.mockRejectedValueOnce(new Error("Task cleanup failed"))
+		const context = {
+			extensionPath: "/extension",
+			extensionUri: {},
+			globalStorageUri: { fsPath: "/storage" },
+			secrets: createSecretStorage(),
+			globalState: { get: vi.fn(), update: vi.fn().mockResolvedValue(undefined) },
+			subscriptions: [],
+		} as unknown as vscode.ExtensionContext
+		await activate(context)
+		const shutdown = deactivate()
+		try {
+			expect(mocks.stopIndexLifecycle).toHaveBeenCalledOnce()
+			await new Promise<void>((resolve) => setImmediate(resolve))
+			expect(mocks.disposeProviders).toHaveBeenCalledOnce()
+			expect(mocks.cleanupTerminal).not.toHaveBeenCalled()
+		} finally {
+			finishIndexShutdown()
+			await shutdown
+		}
+		expect(mocks.cleanupTerminal).toHaveBeenCalledOnce()
+	})
+
 	it("rolls back services and registrations when activation fails after the import", async () => {
-		mocks.workspaceFolders = [{ uri: { fsPath: "/worktree" } }]
+		mocks.workspaceFolders = [{ uri: { scheme: "file", fsPath: "/worktree" } }]
 		const initializationError = new Error("API initialization failed")
 		const existing = { dispose: vi.fn() }
 		const command = { dispose: vi.fn() }
@@ -327,10 +397,9 @@ describe("extension lifecycle", () => {
 		expect(context.subscriptions).toEqual([])
 	})
 
-	it.each([false, true])(
-		"opens the worktree sidebar outside the activation join (superseded: %s)",
-		async (superseded) => {
-			vi.useFakeTimers()
+	it.each(["current", "rejected", "superseded", "deactivated"])(
+		"opens the worktree sidebar outside the activation join (%s)",
+		async (outcome) => {
 			let finishImport!: () => void
 			let startImport!: () => void
 			const importStarted = new Promise<void>((resolve) => (startImport = resolve))
@@ -338,57 +407,60 @@ describe("extension lifecycle", () => {
 				startImport()
 				return new Promise<void>((resolve) => (finishImport = resolve))
 			})
-			mocks.workspaceFolders = [{ uri: { fsPath: "/worktree" } }]
-			let worktreeAutoOpenPath = "/worktree"
+			mocks.workspaceFolders = [{ uri: { scheme: "file", fsPath: "/worktree" } }]
+			let marker = { path: "/worktree", requestId: "first" }
 			const context = {
 				extensionPath: "/extension",
 				extensionUri: {},
 				globalStorageUri: { fsPath: "/storage" },
 				secrets: createSecretStorage(),
 				globalState: {
-					get: vi.fn((key: string) => (key === "worktreeAutoOpenPath" ? worktreeAutoOpenPath : undefined)),
+					get: vi.fn((key: string) => (key === "worktreeAutoOpenPath" ? marker : undefined)),
 					update: vi.fn().mockResolvedValue(undefined),
 				},
 				subscriptions: [],
 			} as unknown as vscode.ExtensionContext
-			let finishDispatch!: () => void
-			const dispatch = new Promise<void>((resolve) => (finishDispatch = resolve))
-			await vi.mocked(commands.executeCommand).withImplementation(
-				async (command) => {
-					if (command === "alpha.plusButtonClicked") {
-						expect(mocks.registerCommands).toHaveBeenCalledOnce()
-						expect(mocks.constructApi).toHaveBeenCalledOnce()
-						await dispatch
-					}
-				},
-				async () => {
-					const activating = activate(context)
-					try {
-						await importStarted
-						expect(commands.executeCommand).not.toHaveBeenCalled()
-						finishImport()
-						await activating
-						expect(commands.executeCommand).toHaveBeenCalledWith("alpha.plusButtonClicked", "sidebar")
-						expect(context.globalState.update).not.toHaveBeenCalled()
-						if (superseded) worktreeAutoOpenPath = "/next-worktree"
-						finishDispatch()
-						await dispatch
-						await Promise.resolve()
-						if (superseded) expect(context.globalState.update).not.toHaveBeenCalled()
-						else expect(context.globalState.update).toHaveBeenCalledWith("worktreeAutoOpenPath", undefined)
-					} finally {
-						finishImport()
-						finishDispatch()
-						await activating
-						await deactivate()
-					}
-				},
-			)
+			let acknowledge!: (opened: boolean) => void
+			const receipt = new Promise<boolean>((resolve) => (acknowledge = resolve))
+			mocks.provider.requestWorktreeDraft.mockImplementationOnce((isCurrent) => {
+				expect(mocks.registerCommands).toHaveBeenCalledOnce()
+				expect(mocks.constructApi).toHaveBeenCalledOnce()
+				expect(isCurrent()).toBe(true)
+				return receipt
+			})
+			const activating = activate(context)
+			try {
+				await importStarted
+				expect(mocks.provider.requestWorktreeDraft).not.toHaveBeenCalled()
+				finishImport()
+				await activating
+				expect(mocks.provider.requestWorktreeDraft).toHaveBeenCalledOnce()
+				expect(context.globalState.update).not.toHaveBeenCalled()
+				if (outcome === "superseded") marker = { ...marker, requestId: "newer-for-the-same-worktree" }
+				if (outcome === "deactivated") await deactivate()
+				const [isCurrent] = mocks.provider.requestWorktreeDraft.mock.calls[0]
+				expect(isCurrent()).toBe(outcome === "current" || outcome === "rejected")
+				acknowledge(outcome !== "rejected")
+				await receipt
+				if (outcome === "current") {
+					expect(context.globalState.update).toHaveBeenCalledExactlyOnceWith(
+						"worktreeAutoOpenPath",
+						undefined,
+					)
+				} else {
+					expect(context.globalState.update).not.toHaveBeenCalled()
+				}
+			} finally {
+				finishImport()
+				acknowledge(false)
+				await activating
+				await deactivate()
+			}
 		},
 	)
 
-	it("retains the worktree marker when the sidebar command rejects", async () => {
-		mocks.workspaceFolders = [{ uri: { fsPath: "/worktree" } }]
+	it("retains the worktree marker when sidebar activation rejects", async () => {
+		mocks.workspaceFolders = [{ uri: { scheme: "file", fsPath: "/worktree" } }]
 		const context = {
 			extensionPath: "/extension",
 			extensionUri: {},
@@ -400,27 +472,21 @@ describe("extension lifecycle", () => {
 			},
 			subscriptions: [],
 		} as unknown as vscode.ExtensionContext
-		await vi.mocked(commands.executeCommand).withImplementation(
-			async (command) => {
-				if (command === "alpha.plusButtonClicked") throw new Error("Sidebar unavailable")
-			},
-			async () => {
-				try {
-					await activate(context)
-					expect(commands.executeCommand).toHaveBeenCalledWith("alpha.plusButtonClicked", "sidebar")
-					expect(context.globalState.update).not.toHaveBeenCalledWith("worktreeAutoOpenPath", undefined)
-				} finally {
-					await deactivate()
-				}
-			},
-		)
+		mocks.provider.requestWorktreeDraft.mockRejectedValueOnce(new Error("Sidebar unavailable"))
+		try {
+			await activate(context)
+			expect(mocks.provider.requestWorktreeDraft).toHaveBeenCalledOnce()
+			expect(context.globalState.update).not.toHaveBeenCalledWith("worktreeAutoOpenPath", undefined)
+		} finally {
+			await deactivate()
+		}
 	})
 
 	it("uses native case and separator rules to match the pending worktree", async () => {
 		const isWindows = process.platform === "win32"
 		const currentPath = isWindows ? "C:\\Worktrees\\Feature\\" : "/worktrees/Feature"
 		const pendingPath = isWindows ? "c:/worktrees/feature" : "/worktrees/feature"
-		mocks.workspaceFolders = [{ uri: { fsPath: currentPath } }]
+		mocks.workspaceFolders = [{ uri: { scheme: "file", fsPath: currentPath } }]
 		const update = vi.fn().mockResolvedValue(undefined)
 		const context = {
 			extensionPath: "/extension",
@@ -439,10 +505,10 @@ describe("extension lifecycle", () => {
 			await Promise.resolve()
 			if (isWindows) {
 				expect(update).toHaveBeenCalledWith("worktreeAutoOpenPath", undefined)
-				expect(commands.executeCommand).toHaveBeenCalledWith("alpha.plusButtonClicked", "sidebar")
+				expect(mocks.provider.requestWorktreeDraft).toHaveBeenCalledOnce()
 			} else {
 				expect(update).not.toHaveBeenCalled()
-				expect(commands.executeCommand).not.toHaveBeenCalledWith("alpha.plusButtonClicked", "sidebar")
+				expect(mocks.provider.requestWorktreeDraft).not.toHaveBeenCalled()
 			}
 		} finally {
 			await deactivate()
@@ -555,10 +621,50 @@ describe("extension lifecycle", () => {
 		expect(mocks.cleanupTerminal).toHaveBeenCalledOnce()
 	})
 
+	it("cancels and joins public model probes during a single shutdown", async () => {
+		let finishProbes!: () => void
+		const probes = new Promise<void>((resolve) => (finishProbes = resolve))
+		let startProviderCleanup!: () => void
+		const providerCleanup = new Promise<void>((resolve) => (startProviderCleanup = resolve))
+		mocks.disposeProviders.mockImplementationOnce(async () => {
+			startProviderCleanup()
+			await mocks.provider.dispose()
+		})
+		let reentrantShutdown: Promise<void> | undefined
+		mocks.stopModelProbes.mockImplementationOnce(() => {
+			reentrantShutdown = deactivate()
+			return probes
+		})
+		await activate({
+			extensionPath: "/extension",
+			extensionUri: {},
+			globalStorageUri: { fsPath: "/storage" },
+			secrets: createSecretStorage(),
+			globalState: { get: vi.fn(), update: vi.fn().mockResolvedValue(undefined) },
+			subscriptions: [],
+		} as unknown as vscode.ExtensionContext)
+		const shuttingDown = deactivate()
+		try {
+			expect(reentrantShutdown).toBe(shuttingDown)
+			expect(mocks.stopModelProbes).toHaveBeenCalledOnce()
+			await providerCleanup
+			expect(mocks.disposeProviders).toHaveBeenCalledOnce()
+			await mocks.disposeProviders.mock.results[0].value
+			expect(mocks.shutdownGlobalStores).not.toHaveBeenCalled()
+		} finally {
+			finishProbes()
+			await shuttingDown
+		}
+		expect(mocks.shutdownGlobalStores).toHaveBeenCalledOnce()
+	})
+
 	it("keeps shared services running until an editor provider finishes cleanup", async () => {
 		let finishEditor!: () => void
 		const editorCleanup = new Promise<void>((resolve) => (finishEditor = resolve))
+		let startProviderCleanup!: () => void
+		const providerCleanup = new Promise<void>((resolve) => (startProviderCleanup = resolve))
 		mocks.disposeProviders.mockImplementationOnce(async () => {
+			startProviderCleanup()
 			await Promise.all([mocks.provider.dispose(), editorCleanup])
 		})
 		await activate({
@@ -571,7 +677,7 @@ describe("extension lifecycle", () => {
 		} as unknown as vscode.ExtensionContext)
 		const deactivating = deactivate()
 		try {
-			await Promise.resolve()
+			await providerCleanup
 			expect(mocks.disposeProviders).toHaveBeenCalledOnce()
 			expect(mocks.shutdownGlobalStores).not.toHaveBeenCalled()
 			expect(mocks.cleanupMcp).not.toHaveBeenCalled()

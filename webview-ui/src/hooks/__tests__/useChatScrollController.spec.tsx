@@ -339,6 +339,19 @@ describe("useChatScrollController", () => {
 		expect(scroller.scrollTop).toBe(700)
 	})
 
+	it("stays in browsing mode when a collapsing row clamps the scrollbar to the bottom", () => {
+		const { result, scroller } = createHarness()
+		flushFrame()
+		act(() => result.current.releaseFollow("user-scroll"))
+		scroller.scrollTop = 450
+		emitScroll(result, scroller)
+		setScrollGeometry(scroller, { scrollHeight: 700, clientHeight: 400, scrollTop: 300 })
+		emitScroll(result, scroller)
+		act(() => resizeObserverCallback?.([], {} as ResizeObserver))
+		flushFrame()
+		expect(result.current.scrollMode).toBe("BROWSING")
+	})
+
 	it.each([1.01, 9, 12])("preserves a reading position %spx above the native bottom", (remaining) => {
 		const { result, rerender, initialProps, scroller } = createHarness()
 		// Match the narrow question fixture: its aligned header leaves 9px below the viewport.

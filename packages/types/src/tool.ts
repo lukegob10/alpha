@@ -107,11 +107,15 @@ export interface CommandToolResult {
 	output: string
 	exit_code?: number
 	session_id?: number
+	/** The launcher exited while its output session still owns open pipes and pending effects. */
+	leader_exit?: { exit_code: number } | { signal: string }
 	/** The session retains unread output beyond this bounded receipt, even after process exit. */
 	has_more_output?: boolean
 	original_token_count?: number
 	/** Preserves the read handle when large command output was spilled to an artifact. */
 	artifact_id?: string
+	/** The terminal could not finish its command-output artifact. */
+	output_archive_interrupted?: boolean
 }
 
 /**

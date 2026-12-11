@@ -17,12 +17,12 @@ import { getCostBreakdownIfNeeded } from "@src/utils/costFormatting"
 
 import type {
 	AlphaAsk,
-	AlphaSayTool,
 	AlphaMessage,
 	RequestUserInputAnswerMap,
 	ToolApprovalDecision,
 	ToolApprovalPrompt,
 	ExtensionMessage,
+	NativeChatInputTarget,
 	AudioType,
 	QueuedMessage,
 	ApprovalMode,
@@ -64,6 +64,7 @@ import { CrossTaskPanel } from "./CrossTaskPanel"
 import Announcement from "./Announcement"
 import ChatRow, { type ChatRowDisclosureFacet, type ChatRowDisclosureState, type ChatRowEnvironment } from "./ChatRow"
 import WarningRow from "./WarningRow"
+import { InProgressRow } from "./context-management/InProgressRow"
 import { ChatTextArea } from "./ChatTextArea"
 import TaskHeader, { type TaskHeaderProps } from "./TaskHeader"
 import { CheckpointWarning } from "./CheckpointWarning"
@@ -73,7 +74,7 @@ import FileChangesPanel from "./FileChangesPanel"
 import { ActivityTraceToggle, CommandWaitLabel } from "./ActivityTraceToggle"
 import { getActionActivity, getCompletedTurnActivity, type ActionActivity } from "./actionActivity"
 import { fileChangeTurnsFromMessages, type FileChangeTurn } from "./utils/fileChangesFromMessages"
-import { createMessagePayloadSelector } from "./utils/messagePayload"
+import { getToolPresentation } from "./utils/toolPresentation"
 import { useProgressiveTranscript } from "./hooks/useProgressiveTranscript"
 import { useTaskComposer, type ComposerSubmission } from "./hooks/useTaskComposer"
 import {
@@ -91,9 +92,10 @@ export interface ChatViewProps {
 }
 
 export interface ChatViewRef {
-	acceptInput: () => void
+	acceptInput: (target: NativeChatInputTarget) => void
+	pressButton: (button: "primaryButtonClick" | "secondaryButtonClick", target: NativeChatInputTarget) => void
 	sendAndSteer: (taskId?: string) => void
-	steerNextQueuedMessage: (taskId?: string) => void
+	steerNextQueuedMessage: (taskId: string, expectedTurnId: string) => void
 	startNewChat: () => void
 }
 
@@ -114,7 +116,6 @@ const MAX_PENDING_HOST_SENDS = 16
 const EMPTY_CHAT_MESSAGES: AlphaMessage[] = []
 const MAX_DISCLOSURE_TASKS = 16
 const MAX_DISCLOSURES_PER_KIND = 2_048
-const getBatchToolPayload = createMessagePayloadSelector((payload) => payload as AlphaSayTool | undefined)
 
 type PendingHostSend = { taskId: string; text: string; images: string[] }
 
@@ -133,6 +134,13 @@ const activityRowId = (taskKey: string | undefined, messageTs: number, parent = 
 	`${parent ? "turn" : "action"}-row-${encodeURIComponent(taskKey ?? "draft")}-${messageTs}`
 
 const isCompletedTaskResponseAsk = (ask: AlphaAsk | undefined) => Boolean(ask && completedTaskResponseAskTypes.has(ask))
+
+const getCurrentInputBoundary = (messages: AlphaMessage[]) =>
+	messages.findLast(
+		(message) =>
+			message.type === "ask" ||
+			(message.type === "say" && (message.say === "api_req_started" || message.say === "user_feedback")),
+	)
 
 /**
  * Recognizes an explicit user request to run context condensation without
@@ -408,6 +416,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	const [isBlankTaskView, setIsBlankTaskView] = useState(false)
 	const [draftApprovalMode, setDraftApprovalMode] = useState<ApprovalMode | undefined>()
 	const blankTaskSourceIdRef = useRef<string | undefined>(undefined)
+	const supersededDraftIdRef = useRef<string | undefined>(undefined)
 	const hasSeenProviderDraftRef = useRef(false)
 	const lastFocusedTaskIdRef = useRef<string | undefined>(currentTaskId)
 	const isProviderDraftView = currentView?.type === "newTaskDraft" && !currentTaskId && messages.length === 0
@@ -445,7 +454,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	)
 	const latestHistoryOpenRequest = useRef<{ taskId: string; requestId: string }>()
 	const openTaskWithCache = useCallback(
-		(taskId: string, requestId: string = crypto.randomUUID()) => {
+		(taskId: string, requestId?: string) => {
 			// Explicitly reopening the loaded chat supersedes the local home overlay,
 			// even when its draft snapshot has not arrived from the host yet.
 			if (taskId === currentTaskId) {
@@ -454,11 +463,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			}
 			const cachedTranscriptRevision = getCachedTranscriptRevision(taskId)
 			setRequestedChatId(taskId)
-			latestHistoryOpenRequest.current = { taskId, requestId }
+			latestHistoryOpenRequest.current = requestId === undefined ? undefined : { taskId, requestId }
 			vscode.postMessage({
 				type: "showTaskWithId",
-				requestId,
 				text: taskId,
+				...(requestId === undefined ? {} : { requestId }),
 				...(cachedTranscriptRevision === undefined ? {} : { values: { cachedTranscriptRevision } }),
 			})
 		},
@@ -917,7 +926,28 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	// of these messages, we are deep comparing) i.e. the button state after
 	// hitting button sets enableButtons to false,  and this effect otherwise
 	// would have to true again even if messages didn't change.
+	const activeAskTs =
+		!visibleLiveTask && extensionState.taskStateSeq !== undefined && liveTasksById
+			? null
+			: visibleLiveTask?.activeAskTs
 	const [lastMessage, secondLastMessage] = useMemo(() => {
+		// Background output can follow a pending approval or recovery request without settling it.
+		if (typeof activeAskTs === "number") {
+			const boundary = getCurrentInputBoundary(activeMessages)
+			if (
+				boundary?.ts === activeAskTs &&
+				boundary.type === "ask" &&
+				boundary.ask &&
+				(approvalAskTypes.has(boundary.ask) ||
+					boundary.ask === "api_req_failed" ||
+					boundary.ask === "mistake_limit_reached") &&
+				(!boundary.toolApprovalRequest || boundary.toolApprovalRequest.taskId === visibleCurrentTaskId) &&
+				!boundary.partial &&
+				!boundary.isAnswered
+			) {
+				return [boundary]
+			}
+		}
 		const controls: AlphaMessage[] = []
 		for (let index = activeMessages.length - 1; index >= 0 && controls.length < 2; index--) {
 			const message = activeMessages[index]
@@ -925,7 +955,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			if (message.type !== "say" || message.say !== "agent_message") controls.push(message)
 		}
 		return controls
-	}, [activeMessages])
+	}, [activeMessages, activeAskTs, visibleCurrentTaskId])
 	const isLastFollowUpAnswered = lastMessage?.ask === "followup" && lastMessage.isAnswered === true
 
 	const volume = typeof soundVolume === "number" ? soundVolume : 0.5
@@ -966,7 +996,13 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	)
 
 	useDeepCompareEffect(() => {
-		if (approvalTaskIdRef.current !== visibleCurrentTaskId) {
+		if (
+			approvalTaskIdRef.current !== visibleCurrentTaskId ||
+			(lastMessage?.type !== "ask" &&
+				activeAskTs !== undefined &&
+				alphaAskRef.current &&
+				approvalAskTypes.has(alphaAskRef.current))
+		) {
 			approvalTaskIdRef.current = visibleCurrentTaskId
 			setToolApprovalRequest(undefined)
 			setTertiaryButtonText(undefined)
@@ -987,18 +1023,15 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			switch (lastMessage.type) {
 				case "ask":
 					if (
-						lastMessage.toolApprovalRequest &&
-						lastMessage.toolApprovalRequest.taskId !== visibleCurrentTaskId
+						lastMessage.isAnswered ||
+						(lastMessage.toolApprovalRequest &&
+							lastMessage.toolApprovalRequest.taskId !== visibleCurrentTaskId) ||
+						(!lastMessage.partial &&
+							lastMessage.ask &&
+							approvalAskTypes.has(lastMessage.ask) &&
+							activeAskTs !== undefined &&
+							lastMessage.ts !== activeAskTs)
 					) {
-						setToolApprovalRequest(undefined)
-						setTertiaryButtonText(undefined)
-						setAlphaAsk(undefined)
-						setEnableButtons(false)
-						setPrimaryButtonText(undefined)
-						setSecondaryButtonText(undefined)
-						break
-					}
-					if (lastMessage.isAnswered) {
 						setToolApprovalRequest(undefined)
 						setTertiaryButtonText(undefined)
 						setAlphaAsk(undefined)
@@ -1062,12 +1095,17 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								setTertiaryButtonText(t("chat:approvalAbort.title"))
 								break
 							}
-							const tool = JSON.parse(lastMessage.text || "{}") as AlphaSayTool
+							const tool = getToolPresentation(lastMessage)
+							if (!tool) {
+								setPrimaryButtonText(undefined)
+								setSecondaryButtonText(t("chat:reject.title"))
+								break
+							}
 							switch (tool.tool) {
 								case "editedExistingFile":
 								case "appliedDiff":
 								case "newFileCreated":
-									if (tool.batchDiffs && Array.isArray(tool.batchDiffs)) {
+									if (tool.batchDiffs) {
 										setPrimaryButtonText(t("chat:edit-batch.approve.title"))
 										setSecondaryButtonText(t("chat:edit-batch.deny.title"))
 									} else {
@@ -1089,7 +1127,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 									setSecondaryButtonText(undefined)
 									break
 								case "readFile":
-									if (tool.batchFiles && Array.isArray(tool.batchFiles)) {
+									if (tool.batchFiles) {
 										setPrimaryButtonText(t("chat:read-batch.approve.title"))
 										setSecondaryButtonText(t("chat:read-batch.deny.title"))
 									} else {
@@ -1099,7 +1137,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 									break
 								case "listFilesTopLevel":
 								case "listFilesRecursive":
-									if (tool.batchDirs && Array.isArray(tool.batchDirs)) {
+									if (tool.batchDirs) {
 										setPrimaryButtonText(t("chat:list-batch.approve.title"))
 										setSecondaryButtonText(t("chat:list-batch.deny.title"))
 									} else {
@@ -1235,7 +1273,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					break
 			}
 		}
-	}, [lastMessage, secondLastMessage, isVisibleTaskCompleted, visibleCurrentTaskId])
+	}, [lastMessage, secondLastMessage, activeAskTs, isVisibleTaskCompleted, visibleCurrentTaskId])
 
 	// Update button text when messages change (e.g., completion_result is added) for subtasks in resume_task state
 	useEffect(() => {
@@ -1429,8 +1467,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	}, [setInputValue, setSelectedImages])
 
 	const enterBlankTaskView = useCallback(() => {
-		latestHistoryOpenRequest.current = undefined
 		setRequestedChatId(undefined)
+		latestHistoryOpenRequest.current = undefined
 		setShowRetiredProviderWarning(false)
 		blankTaskSourceIdRef.current = currentTaskId ?? lastFocusedTaskIdRef.current
 		hasSeenProviderDraftRef.current = currentView?.type === "newTaskDraft"
@@ -1478,6 +1516,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	const startNewTask = useCallback(
 		(text?: string, images: string[] = []) => {
 			const trimmedInput = text?.trim() ?? ""
+			if (currentView?.type === "newTaskDraft") supersededDraftIdRef.current = currentView.draftId
 			enterBlankTaskView()
 
 			if (trimmedInput || images.length > 0) {
@@ -1487,7 +1526,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			vscode.postMessage({ type: "startBlankTask" })
 			return true
 		},
-		[enterBlankTaskView, postNewTaskSubmission],
+		[currentView, enterBlankTaskView, postNewTaskSubmission],
 	)
 	const startBlankTask = useCallback(() => startNewTask(), [startNewTask])
 	const restoreNewTaskSubmission = useCallback(
@@ -1711,11 +1750,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				return startNewTask(text, images)
 			}
 
-			const currentInputBoundary = messagesRef.current.findLast(
-				(message) =>
-					message.type === "ask" ||
-					(message.type === "say" && (message.say === "api_req_started" || message.say === "user_feedback")),
-			)
+			const currentInputBoundary = getCurrentInputBoundary(messagesRef.current)
 			const isFollowUpLocallyAnswered =
 				currentInputBoundary?.ask === "followup" &&
 				submittedFollowUpRef.current?.taskId === visibleCurrentTaskId &&
@@ -2065,6 +2100,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			if (
 				!toolApprovalRequest ||
 				!visibleCurrentTaskId ||
+				toolApprovalRequest.taskId !== visibleCurrentTaskId ||
 				!toolApprovalRequest.availableDecisions.includes(decision)
 			) {
 				return false
@@ -2215,7 +2251,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 	const handleSecondaryButtonClick = useCallback(() => {
 		if (isVisibleTaskFailedOrClosed) return
-		if (isStreaming && !toolApprovalRequest) {
+		if (isStreaming && !toolApprovalRequest && alphaAsk !== "command_output") {
 			vscode.postMessage({
 				type: "cancelTask",
 				...visibleTaskPayload,
@@ -2249,13 +2285,17 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					...visibleTaskPayload,
 				})
 				break
-			case "command_output":
+			case "command_output": {
+				const askMessageTs = getCurrentAskMessageTs()
+				if (askMessageTs === undefined) return
 				vscode.postMessage({
 					type: "terminalOperation",
 					terminalOperation: "abort",
+					askMessageTs,
 					...visibleTaskPayload,
 				})
 				break
+			}
 		}
 		setSendingDisabled(true)
 		setAlphaAsk(undefined)
@@ -2332,6 +2372,12 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	const shouldDisableImages =
 		!model?.supportsImages || selectedImages.length >= MAX_IMAGES_PER_MESSAGE || pendingEditRequest !== null
 
+	const focusUnclaimedComposer = useCallback(() => {
+		if (isHidden || sendingDisabled || enableButtons || showChatsPanel || !document.hasFocus()) return
+		const focused = document.activeElement
+		if (!focused || focused === document.body || focused === document.documentElement) textAreaRef.current?.focus()
+	}, [isHidden, sendingDisabled, enableButtons, showChatsPanel])
+
 	const handleMessage = useCallback(
 		(e: MessageEvent) => {
 			const message: ExtensionMessage = e.data
@@ -2340,9 +2386,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				case "action":
 					switch (message.action!) {
 						case "didBecomeVisible":
-							if (!isHidden && !sendingDisabled && !enableButtons) {
-								textAreaRef.current?.focus()
-							}
+							focusUnclaimedComposer()
 							break
 						case "focusInput":
 							textAreaRef.current?.focus()
@@ -2354,6 +2398,30 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						case "newChat":
 							enterBlankTaskView()
 							break
+						case "sendToDraft": {
+							if (!message.requestId) break
+							const request = { type: "apiDraftSendResponse", requestId: message.requestId } as const
+							const target = message.nativeChatInputTarget
+							if (
+								target?.kind !== "draft" ||
+								switchingChats ||
+								!isProviderDraftView ||
+								currentView?.type !== "newTaskDraft" ||
+								target.draftId !== currentView.draftId ||
+								target.draftId === supersededDraftIdRef.current
+							) {
+								vscode.postMessage({ ...request, status: "replaced" })
+							} else if (getTaskDraft(undefined).pendingNewTaskRequest) {
+								vscode.postMessage({ ...request, status: "busy" })
+							} else {
+								vscode.postMessage({
+									...request,
+									status: "accepted",
+									taskApprovalMode: draftTaskApprovalMode,
+								})
+							}
+							break
+						}
 						case "sendMessage":
 							const hostOwner = message.taskId ?? visibleCurrentTaskId
 							const hostDraft = getTaskDraft(hostOwner)
@@ -2389,12 +2457,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 							break
 						case "setChatBoxMessage":
 							handleSetChatBoxMessage(message.text ?? "", message.images ?? [], message.taskId)
-							break
-						case "primaryButtonClick":
-							handlePrimaryButtonClick(message.text ?? "", message.images ?? [])
-							break
-						case "secondaryButtonClick":
-							handleSecondaryButtonClick()
 							break
 					}
 					break
@@ -2603,13 +2665,10 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					}
 					break
 				}
-				case "taskOpenResult": {
-					if (typeof message.success !== "boolean") break
-					const pending = latestHistoryOpenRequest.current
-					if (pending || message.requestId !== undefined) {
-						// A delayed or legacy receipt cannot retire a newer open of the same chat.
-						if (!pending || pending.requestId !== message.requestId || pending.taskId !== message.taskId)
-							break
+				case "taskOpenResult":
+					if (message.requestId !== undefined) {
+						const pending = latestHistoryOpenRequest.current
+						if (pending?.requestId !== message.requestId || pending.taskId !== message.taskId) break
 						latestHistoryOpenRequest.current = undefined
 					}
 					if (message.success === false) {
@@ -2629,7 +2688,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						)
 					}
 					break
-				}
 				case "checkpointInitWarning":
 					// Concurrent and recently viewed tasks share this message channel.
 					// Never project one task's checkpoint state onto another task.
@@ -2668,18 +2726,19 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			updateTaskDraft,
 			setChatCommandError,
 			isTaskTranscriptPending,
+			switchingChats,
 			historyFocusRequest,
-			isHidden,
 			sendingDisabled,
-			enableButtons,
+			focusUnclaimedComposer,
 			enterBlankTaskView,
 			handleSetChatBoxMessage,
 			restoreNewTaskSubmission,
-			handlePrimaryButtonClick,
-			handleSecondaryButtonClick,
 			setCheckpointWarningState,
 			playSound,
 			visibleCurrentTaskId,
+			currentView,
+			isProviderDraftView,
+			draftTaskApprovalMode,
 			t,
 		],
 	)
@@ -2787,9 +2846,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		return newVisibleMessages
 	}, [modifiedMessages, isReadPreview, readingMessages])
 
-	useEffect(() => {
-		if (!isHidden && !sendingDisabled && !enableButtons) textAreaRef.current?.focus()
-	}, [isHidden, sendingDisabled, enableButtons])
+	useEffect(focusUnclaimedComposer, [focusUnclaimedComposer])
 
 	const groupedMessages = useMemo(() => {
 		const filtered: AlphaMessage[] = visibleMessages
@@ -2812,7 +2869,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		type BatchKind = "read" | "list" | "edit"
 		const getBatchKind = (message: AlphaMessage): BatchKind | undefined => {
 			if (!isCompletedToolAsk(message)) return undefined
-			const tool = getBatchToolPayload(message)
+			const tool = getToolPresentation(message)
 			if (tool?.tool === "readFile" && !tool.batchFiles) return "read"
 			if ((tool?.tool === "listFilesTopLevel" || tool?.tool === "listFilesRecursive") && !tool.batchDirs) {
 				return "list"
@@ -2824,7 +2881,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		// Synthesize a batch of consecutive read_file asks into a single message
 		const synthesizeReadFileBatch = (batch: AlphaMessage[]): AlphaMessage => {
 			const batchFiles = batch.map((batchMsg) => {
-				const tool = getBatchToolPayload(batchMsg)
+				const tool = getToolPresentation(batchMsg)
 				return {
 					path: tool?.path || "",
 					lineSnippet: tool?.reason || "",
@@ -2834,7 +2891,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				}
 			})
 
-			const firstTool = getBatchToolPayload(batch[0])
+			const firstTool = getToolPresentation(batch[0])
 			if (!firstTool) return batch[0]
 			return {
 				...batch[0],
@@ -2845,7 +2902,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		// Synthesize a batch of consecutive list_files asks into a single message
 		const synthesizeListFilesBatch = (batch: AlphaMessage[]): AlphaMessage => {
 			const batchDirs = batch.map((batchMsg) => {
-				const tool = getBatchToolPayload(batchMsg)
+				const tool = getToolPresentation(batchMsg)
 				return {
 					path: tool?.path || "",
 					recursive: tool?.tool === "listFilesRecursive",
@@ -2854,7 +2911,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				}
 			})
 
-			const firstTool = getBatchToolPayload(batch[0])
+			const firstTool = getToolPresentation(batch[0])
 			if (!firstTool) return batch[0]
 			return {
 				...batch[0],
@@ -2865,7 +2922,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		// Synthesize a batch of consecutive file-edit asks into a single message
 		const synthesizeEditFileBatch = (batch: AlphaMessage[]): AlphaMessage => {
 			const batchDiffs = batch.map((batchMsg) => {
-				const tool = getBatchToolPayload(batchMsg)
+				const tool = getToolPresentation(batchMsg)
 				return {
 					path: tool?.path || "",
 					changeCount: 1,
@@ -2877,7 +2934,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				}
 			})
 
-			const firstTool = getBatchToolPayload(batch[0])
+			const firstTool = getToolPresentation(batch[0])
 			if (!firstTool) return batch[0]
 			return {
 				...batch[0],
@@ -2910,17 +2967,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			else result.push(message)
 		}
 		flushBatch()
-
-		if (isCondensing) {
-			result.push({
-				type: "say",
-				say: "condense_context",
-				ts: Date.now(),
-				partial: true,
-			} as AlphaMessage)
-		}
 		return result
-	}, [isCondensing, visibleMessages])
+	}, [visibleMessages])
 	const fileChangeTurns = useMemo(
 		() =>
 			fileChangeTurnsFromMessages(
@@ -2936,7 +2984,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	)
 	const transcriptRootMessageTs = readingMessages.at(0)?.ts
 	const transcriptTaskKey = transcriptIdentity
-	const isPartialTranscript = isTaskTranscriptPending || extensionState.alphaMessagesPreview === true
+	// A switch request disables input immediately. Keep the current reading window until its replacement arrives.
+	const isPartialTranscript = isReadPreview || (Boolean(visibleCurrentTaskId) && readingMessages.length === 0)
 	const transcriptWindowKey = transcriptIdentity
 		? `${transcriptIdentity}:${transcriptRootMessageTs ?? "pending"}:${isPartialTranscript ? "preview" : "full"}`
 		: undefined
@@ -3056,6 +3105,21 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	useLayoutEffect(() => {
 		olderPageRequested.current = false
 	}, [transcriptWindowKey, transcriptStartIndex])
+	const nestedScrollerCanScroll = (event: React.UIEvent<HTMLElement>, older: boolean) => {
+		for (
+			let child = event.target instanceof Element ? event.target : null;
+			child && child !== event.currentTarget;
+			child = child.parentElement
+		) {
+			const remaining = older ? child.scrollTop : child.scrollHeight - child.clientHeight - child.scrollTop
+			if (
+				remaining > CHAT_BOTTOM_EPSILON_PX &&
+				(older || ["auto", "scroll", "overlay"].includes(getComputedStyle(child).overflowY))
+			)
+				return true
+		}
+		return false
+	}
 	const readTranscriptPage = (event: React.UIEvent<HTMLElement>, direction: "older" | "newer") => {
 		const older = direction === "older"
 		if (
@@ -3066,18 +3130,10 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		)
 			return
 		const scroller = event.currentTarget
-		const canScrollFurther = (element: Element) =>
-			(older ? element.scrollTop : element.scrollHeight - element.clientHeight - element.scrollTop) >
-			CHAT_BOTTOM_EPSILON_PX
-		if (canScrollFurther(scroller)) return
-		for (
-			let child = event.target instanceof Element ? event.target : null;
-			child && child !== scroller;
-			child = child.parentElement
-		) {
-			if (!canScrollFurther(child)) continue
-			if (older || ["auto", "scroll", "overlay"].includes(getComputedStyle(child).overflowY)) return
-		}
+		const remaining = older
+			? scroller.scrollTop
+			: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop
+		if (remaining > CHAT_BOTTOM_EPSILON_PX || nestedScrollerCanScroll(event, older)) return
 		if (older) {
 			if (olderPageRequested.current) return
 			olderPageRequested.current = true
@@ -3492,21 +3548,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						isVisibleTaskCompleted
 					}
 					isFollowUpAutoApprovalPaused={isFollowUpAutoApprovalPaused}
-					editable={
-						messageOrGroup.type === "ask" &&
-						messageOrGroup.ask === "tool" &&
-						(() => {
-							let tool: any = {}
-							try {
-								tool = JSON.parse(messageOrGroup.text || "{}")
-							} catch (_) {
-								if (messageOrGroup.text?.includes("updateTodoList")) {
-									tool = { tool: "updateTodoList" }
-								}
-							}
-							return tool.tool === "updateTodoList" && enableButtons && !!primaryButtonText
-						})()
-					}
 					hasCheckpoint={hasLatestCheckpoint}
 					onJumpToPreviousCheckpoint={handleScrollToLatestCheckpoint}
 				/>
@@ -3537,8 +3578,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			currentFollowUpTs,
 			isVisibleTaskCompleted,
 			isFollowUpAutoApprovalPaused,
-			enableButtons,
-			primaryButtonText,
 			handleScrollToLatestCheckpoint,
 			hasLatestCheckpoint,
 		],
@@ -3550,13 +3589,35 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		!tertiaryButtonText &&
 		!toolApprovalRequest
 
+	const matchesNativeChatInputTarget = (target: NativeChatInputTarget): boolean => {
+		if (isHidden || isTaskTranscriptPending) return false
+		if (target.kind === "draft") {
+			return (
+				currentView?.type === "newTaskDraft" &&
+				isProviderDraftView &&
+				target.draftId === currentView.draftId &&
+				target.draftId !== supersededDraftIdRef.current
+			)
+		}
+		if (
+			target.taskId !== visibleCurrentTaskId ||
+			target.instanceId !== visibleLiveTask?.instanceId ||
+			target.turnId !== visibleTurnId
+		)
+			return false
+		const boundary = getCurrentInputBoundary(messagesRef.current)
+		const askMessageTs =
+			boundary?.type === "ask" && !boundary.partial && !boundary.isAnswered ? boundary.ts : undefined
+		return target.askMessageTs === askMessageTs
+	}
+
 	useImperativeHandle(ref, () => ({
 		startNewChat: () => startNewTask(),
-		steerNextQueuedMessage: (taskId) => {
+		steerNextQueuedMessage: (taskId, expectedTurnId) => {
 			if (
-				!taskId ||
 				isTaskTranscriptPending ||
 				taskId !== visibleCurrentTaskId ||
+				(visibleTurnId !== undefined && expectedTurnId !== visibleTurnId) ||
 				isHidden ||
 				isManagedSubagent ||
 				isProfileDisabled ||
@@ -3575,7 +3636,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			vscode.postMessage({
 				type: "steerNextQueuedMessage",
 				...request,
-				...(visibleTurnId ? { expectedTurnId: visibleTurnId } : {}),
+				expectedTurnId,
 			})
 		},
 		sendAndSteer: (taskId) => {
@@ -3596,8 +3657,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				return
 			if (!handleComposerFork()) handleSendMessage(inputValue, selectedImages, undefined, true)
 		},
-		acceptInput: () => {
-			if (isTaskTranscriptPending || pendingImageReads.current.has(visibleCurrentTaskId)) return
+		acceptInput: (target) => {
+			if (!matchesNativeChatInputTarget(target) || pendingImageReads.current.has(visibleCurrentTaskId)) return
 			const hasInput = inputValue.trim() || selectedImages.length > 0
 
 			if (hasInput) {
@@ -3607,8 +3668,27 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				return
 			}
 
-			if (enableButtons && primaryButtonText && !isStandaloneNewTaskAction) {
+			if (
+				target.kind === "task" &&
+				target.askMessageTs !== undefined &&
+				target.askMessageTs === getCurrentAskMessageTs() &&
+				enableButtons &&
+				primaryButtonText &&
+				!isStandaloneNewTaskAction
+			) {
 				handlePrimaryButtonClick(inputValue, selectedImages)
+			}
+		},
+		pressButton: (button, target) => {
+			if (target.kind !== "task" || !matchesNativeChatInputTarget(target)) return
+			const hasCurrentAsk = target.askMessageTs !== undefined && target.askMessageTs === getCurrentAskMessageTs()
+			if (button === "primaryButtonClick") {
+				if (hasCurrentAsk && enableButtons && primaryButtonText) handlePrimaryButtonClick()
+			} else if (
+				(hasCurrentAsk && enableButtons && secondaryButtonText) ||
+				(isStreaming && alphaAsk !== "command_output")
+			) {
+				handleSecondaryButtonClick()
 			}
 		},
 	}))
@@ -3753,7 +3833,10 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						data-chat-has-newer={hasNewerTranscript || undefined}
 						tabIndex={0}
 						className="scrollable h-full min-h-0 w-full overflow-y-auto overscroll-contain"
-						style={{ overflowAnchor: "none", scrollbarGutter: "stable both-edges" }}
+						style={{
+							overflowAnchor: scrollMode === "BROWSING" ? "auto" : "none",
+							scrollbarGutter: "stable both-edges",
+						}}
 						onScroll={(event) =>
 							handleScrollerScroll(
 								event,
@@ -3764,7 +3847,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 							if (
 								event.defaultPrevented ||
 								event.ctrlKey ||
-								Math.abs(event.deltaY) <= Math.abs(event.deltaX)
+								Math.abs(event.deltaY) <= Math.abs(event.deltaX) ||
+								nestedScrollerCanScroll(event, event.deltaY < 0)
 							)
 								return
 							handleScrollerWheel(event)
@@ -3787,7 +3871,10 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								event.key === "PageUp" ||
 								(event.key === " " && event.shiftKey)
 							) {
+								releaseFollow("user-scroll")
 								readTranscriptPage(event, "older")
+							} else if (event.key === "Home") {
+								releaseFollow("user-scroll")
 							} else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === " ") {
 								readTranscriptPage(event, "newer")
 							}
@@ -3849,6 +3936,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								loadOlderLabel={t("chat:transcript.loadOlder")}
 								loadAllLabel={t("chat:transcript.loadAll")}
 							/>
+							{!isHidden && !isReadPreview && isCondensing && !hasNewerTranscript && (
+								<div role="status" data-testid="chat-condensing" className="px-[15px] py-1.5">
+									<InProgressRow eventType="condense_context" />
+								</div>
+							)}
 						</div>
 					</div>
 					{showScrollToBottom && (

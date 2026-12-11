@@ -43,7 +43,8 @@ export const useTaskSearch = () => {
 		if (!searchQuery || !fzf) return presentableTasks
 
 		return fzf.find(searchQuery).map((result) => {
-			const displayName = getTaskDisplayName(result.item)
+			// Fzf returns UTF-16 offsets into its NFC-normalized selector string.
+			const displayName = getTaskDisplayName(result.item).normalize()
 			const positions = Array.from(result.positions).filter((position) => position < displayName.length)
 
 			return {

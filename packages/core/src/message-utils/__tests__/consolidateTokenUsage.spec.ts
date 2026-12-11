@@ -399,6 +399,37 @@ describe("consolidateTokenUsage", () => {
 	})
 
 	describe("invalid data handling", () => {
+		it.each([true, false])("keeps valid usage fields in a malformed request (partial=%s)", (partial) => {
+			const message: AlphaMessage = {
+				ts: 1,
+				type: "say",
+				say: "api_req_started",
+				partial,
+				text: '{"tokensIn":"100","tokensOut":5,"cacheReads":0,"cacheWrites":-2,"cost":0.125}',
+			}
+			expect(consolidateTokenUsage([message])).toEqual({
+				totalTokensIn: 0,
+				totalTokensOut: 5,
+				totalCacheReads: 0,
+				totalCacheWrites: undefined,
+				totalCost: 0.125,
+				contextTokens: 5,
+			})
+		})
+
+		it("retains the previous context and cost when a later request contains invalid numbers", () => {
+			const first = createApiReqMessage(1, { tokensIn: 20, tokensOut: 3, cost: 0.25 })
+			const later = { ...first, ts: 2, text: '{"tokensIn":1e400,"tokensOut":-3,"cacheWrites":0,"cost":1e400}' }
+			expect(consolidateTokenUsage([first, later])).toEqual({
+				totalTokensIn: 20,
+				totalTokensOut: 3,
+				totalCacheReads: undefined,
+				totalCacheWrites: 0,
+				totalCost: 0.25,
+				contextTokens: 23,
+			})
+		})
+
 		it("should handle messages with invalid JSON", () => {
 			const messages: AlphaMessage[] = [{ ts: 1000, type: "say", say: "api_req_started", text: "invalid json" }]
 

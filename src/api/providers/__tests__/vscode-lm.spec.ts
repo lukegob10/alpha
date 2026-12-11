@@ -194,6 +194,11 @@ describe("VsCodeLmHandler", () => {
 		},
 	}
 
+	function replaceHandler(options: ApiHandlerOptions) {
+		handler.dispose()
+		handler = new VsCodeLmHandler(options)
+	}
+
 	beforeEach(() => {
 		vi.clearAllMocks()
 		mockCancellationSources.length = 0
@@ -261,7 +266,7 @@ describe("VsCodeLmHandler", () => {
 				),
 			}
 			;(vscode.lm.selectChatModels as Mock).mockResolvedValue([model])
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				vsCodeLmModelSelector: { vendor: model.vendor, family: model.family, id: model.id },
 				vsCodeLmContextSize: contextWindow,
 			})
@@ -876,39 +881,121 @@ describe("VsCodeLmHandler", () => {
 			}
 		})
 
-		it("hard-caps never-settling selector churn without cancelling retained pending waiters", async () => {
+		it("bounds pending host selections, shares an admitted selector, and releases capacity on settlement", async () => {
 			const cacheHandlers: VsCodeLmHandler[] = []
-			;(vscode.lm.selectChatModels as Mock).mockImplementation(() => new Promise(() => undefined))
+			const releaseModels = new Map<string, () => void>()
+			vi.mocked(vscode.lm.selectChatModels).mockImplementation(
+				({ id } = {}) =>
+					new Promise((resolve) => {
+						const modelId = id ?? ""
+						releaseModels.set(modelId, () => resolve([{ ...mockLanguageModelChat, id: modelId }]))
+					}),
+			)
+			const buildHandler = (index: number) => {
+				const cacheHandler = new VsCodeLmHandler({ vsCodeLmModelSelector: { id: `pending-model-${index}` } })
+				cacheHandlers.push(cacheHandler)
+				return cacheHandler
+			}
 
+			const initializations = Array.from({ length: 64 }, (_, index) => buildHandler(index).initializeClient())
 			try {
-				for (let index = 0; index <= 64; index++) {
-					const cacheHandler = new VsCodeLmHandler({
-						vsCodeLmModelSelector: { id: `never-settling-model-${index}` },
-					})
-					cacheHandlers.push(cacheHandler)
-					void cacheHandler.initializeClient()
-				}
-				await vi.waitFor(() => expect(vscode.lm.selectChatModels).toHaveBeenCalledTimes(65))
-
-				const retainedPendingHandler = new VsCodeLmHandler({
-					vsCodeLmModelSelector: { id: "never-settling-model-64" },
+				const overflow = buildHandler(64)
+				await expect(overflow.initializeClient()).rejects.toMatchObject({
+					code: "ModelSelectionBusy",
+					retryable: true,
 				})
-				cacheHandlers.push(retainedPendingHandler)
-				void retainedPendingHandler.initializeClient()
+				const peer = buildHandler(0)
+				const shared = peer.initializeClient()
+				expect(vscode.lm.selectChatModels).toHaveBeenCalledTimes(64)
+
+				releaseModels.get("pending-model-0")?.()
+				await Promise.all([initializations[0], shared])
+				expect(peer.getModel().id).toBe("pending-model-0")
+				const recovered = overflow.initializeClient()
 				await Promise.resolve()
 				expect(vscode.lm.selectChatModels).toHaveBeenCalledTimes(65)
-
-				// Only the cache mapping was evicted. Existing callers of selector zero
-				// remain attached to their original promise, while a new caller reselects.
-				const evictedPendingHandler = new VsCodeLmHandler({
-					vsCodeLmModelSelector: { id: "never-settling-model-0" },
-				})
-				cacheHandlers.push(evictedPendingHandler)
-				void evictedPendingHandler.initializeClient()
-				await vi.waitFor(() => expect(vscode.lm.selectChatModels).toHaveBeenCalledTimes(66))
+				releaseModels.get("pending-model-64")?.()
+				await recovered
+				expect(overflow.getModel().id).toBe("pending-model-64")
 			} finally {
+				for (const release of releaseModels.values()) release()
+				await Promise.allSettled(initializations)
 				for (const cacheHandler of cacheHandlers) cacheHandler.dispose()
 			}
+		})
+
+		it("keeps one live host selection when abandoned callers cancel or time out", async () => {
+			vi.useFakeTimers()
+			vi.mocked(vscode.lm.selectChatModels).mockReset()
+			const selector = { vsCodeLmModelSelector: { id: "shared-model" } }
+			const model = { ...mockLanguageModelChat, id: "shared-model" }
+			let releaseModels!: () => void
+			vi.mocked(vscode.lm.selectChatModels).mockImplementation(
+				() => new Promise((resolve) => (releaseModels = () => resolve([model]))),
+			)
+			try {
+				// No handler owns the catalog between abandoned callers.
+				handler.dispose()
+				for (let index = 0; index < 8; index++) {
+					const temporary = new VsCodeLmHandler(selector)
+					const caller = new AbortController()
+					const rejected = expect(temporary.prepareModel({ signal: caller.signal })).rejects.toThrow()
+					await Promise.resolve()
+					caller.abort()
+					await rejected
+					temporary.dispose()
+				}
+
+				mockGetApiRequestTimeoutSetting.mockReturnValue(1)
+				const timed = new VsCodeLmHandler(selector)
+				const timedOut = expect(timed.prepareModel()).rejects.toMatchObject({ code: "ProviderTimeout" })
+				await vi.advanceTimersByTimeAsync(1_000)
+				await timedOut
+				timed.dispose()
+
+				replaceHandler(selector)
+				const prepared = handler.prepareModel()
+				expect(vscode.lm.selectChatModels).toHaveBeenCalledOnce()
+				releaseModels()
+				await prepared
+				expect(handler.getModel().id).toBe("shared-model")
+				expect(vi.getTimerCount()).toBe(0)
+			} finally {
+				releaseModels?.()
+				vi.useRealTimers()
+			}
+		})
+
+		it("observes catalog changes while an abandoned host selection still owns its slot", async () => {
+			const options = { vsCodeLmModelSelector: { vendor: "test-vendor" } }
+			const stale = { ...mockLanguageModelChat, id: "stale-model" }
+			const fresh = { ...mockLanguageModelChat, id: "fresh-model" }
+			let resolveStale!: (models: vscode.LanguageModelChat[]) => void
+			vi.mocked(vscode.lm.selectChatModels)
+				.mockReset()
+				.mockImplementationOnce(() => new Promise((resolve) => (resolveStale = resolve)))
+				.mockResolvedValueOnce([fresh])
+
+			replaceHandler(options)
+			try {
+				const abandoned = expect(handler.prepareModel()).rejects.toThrow()
+				const modelChanges = vi.mocked(vscode.lm.onDidChangeChatModels)
+				const modelsChanged = modelChanges.mock.calls.at(-1)?.[0]
+				const subscription = modelChanges.mock.results.at(-1)?.value
+				handler.dispose()
+				await abandoned
+				expect(subscription?.dispose).not.toHaveBeenCalled()
+
+				modelsChanged?.()
+				replaceHandler(options)
+				await handler.prepareModel()
+				expect(vscode.lm.selectChatModels).toHaveBeenCalledTimes(2)
+				expect(handler.getModel().id).toBe(fresh.id)
+			} finally {
+				resolveStale?.([stale])
+				await Promise.resolve()
+			}
+			expect(handler.getModel().id).toBe(fresh.id)
 		})
 
 		it("re-queries after the VS Code 1.122 model-change event invalidates retained clients", async () => {
@@ -2044,7 +2131,7 @@ describe("VsCodeLmHandler", () => {
 
 		it("should route reasoning effort through both public and VS Code 1.122 Copilot options", async () => {
 			mockVsCodeVersion.value = "1.125.0"
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "high",
@@ -2081,7 +2168,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should apply live reasoning options to the next VS Code LM request", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "high",
@@ -2116,7 +2203,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass selected extra-high reasoning effort through request options", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "xhigh",
@@ -2148,7 +2235,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass maximum reasoning and extended context through both model option routes", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "max",
@@ -2183,7 +2270,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass maximum reasoning to the discovered GPT-6 Luna Copilot model", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "max",
@@ -2223,8 +2310,7 @@ describe("VsCodeLmHandler", () => {
 			"passes GPT-6.1 Sol maximum reasoning for live ID %s on VS Code 1.125.0 without inventing context options",
 			async (id) => {
 				mockVsCodeVersion.value = "1.125.0"
-				handler.dispose()
-				handler = new VsCodeLmHandler({
+				replaceHandler({
 					vsCodeLmModelSelector: { vendor: "copilot", family: "gpt-6.1-sol", id },
 					enableReasoningEffort: true,
 					reasoningEffort: "max",
@@ -2304,7 +2390,7 @@ describe("VsCodeLmHandler", () => {
 					apiProvider: "vscode-lm",
 					vsCodeLmModelSelector: { vendor: model.vendor, family, id: model.id },
 				}
-				handler = new VsCodeLmHandler(profile)
+				replaceHandler(profile)
 				handler["client"] = model as unknown as vscode.LanguageModelChat
 
 				for (const effort of efforts) {
@@ -2350,7 +2436,7 @@ describe("VsCodeLmHandler", () => {
 				enableReasoningEffort: true,
 				reasoningEffort: "none",
 			}
-			handler = new VsCodeLmHandler(profile)
+			replaceHandler(profile)
 			const model = {
 				...mockLanguageModelChat,
 				id: `copilot/${family}/opaque-route`,
@@ -2393,8 +2479,7 @@ describe("VsCodeLmHandler", () => {
 			["1.141.0", true],
 		] as const)("uses the verified Claude thinking bridge on host %s", async (version, enableThinking) => {
 			mockVsCodeVersion.value = version
-			handler.dispose()
-			handler = new VsCodeLmHandler({ ...defaultOptions, enableReasoningEffort: true, reasoningEffort: "high" })
+			replaceHandler({ ...defaultOptions, enableReasoningEffort: true, reasoningEffort: "high" })
 			handler["client"] = mockCopilotClaudeOpus5LanguageModelChat as unknown as vscode.LanguageModelChat
 			mockCopilotClaudeOpus5LanguageModelChat.sendRequest.mockResolvedValueOnce({
 				stream: (async function* () {
@@ -2409,7 +2494,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass Claude's 1M-tier input budget through both model option routes", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "max",
@@ -2447,7 +2532,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass Claude Opus 5 reasoning and context through both model option routes", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "max",
@@ -2480,7 +2565,7 @@ describe("VsCodeLmHandler", () => {
 			["claude-opus-5.5", "medium"],
 		] as const)("enables %s's required default effort through the task resolver", async (family, effort) => {
 			mockVsCodeVersion.value = "1.138.0"
-			handler = new VsCodeLmHandler(defaultOptions)
+			replaceHandler(defaultOptions)
 			handler["client"] = {
 				...mockCopilotClaudeOpus5LanguageModelChat,
 				id: `copilot-${family}`,
@@ -2516,7 +2601,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass Grok 4.6 reasoning and context through both model option routes", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "xhigh",
@@ -2545,7 +2630,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass the selected standard context through both model option routes", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				vsCodeLmContextSize: 272_000,
 			})
@@ -2574,7 +2659,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass selected high reasoning effort through request options for Copilot GPT-5.3 Codex", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "high",
@@ -2608,7 +2693,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should omit stale reasoning effort model options for models without reasoning support", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "high",
@@ -2655,7 +2740,7 @@ describe("VsCodeLmHandler", () => {
 				family: "unknown-reasoning-model",
 				version: "2026-09-20",
 			}
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "high",
@@ -2679,7 +2764,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should omit reasoning effort model options when disabled", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: false,
 				reasoningEffort: "high",
@@ -3088,9 +3173,12 @@ describe("VsCodeLmHandler", () => {
 			}
 		})
 
-		it("cancels stalled model acquisition without poisoning the next selection", async () => {
+		it("cancels stalled model acquisition without disrupting another caller for that selector", async () => {
 			handler["client"] = null
-			;(vscode.lm.selectChatModels as Mock).mockReset().mockImplementationOnce(() => new Promise(() => undefined))
+			let releaseModels!: (models: vscode.LanguageModelChat[]) => void
+			vi.mocked(vscode.lm.selectChatModels)
+				.mockReset()
+				.mockImplementationOnce(() => new Promise((resolve) => (releaseModels = resolve)))
 			const taskCancellation = new AbortController()
 			const removeAbortListener = vi.spyOn(taskCancellation.signal, "removeEventListener")
 			const stream = handler.createMessage("System", [{ role: "user", content: "Hello" }], {
@@ -3107,17 +3195,18 @@ describe("VsCodeLmHandler", () => {
 			expect(mockCancellationSources[0]?.cancel).toHaveBeenCalledOnce()
 			expect(mockCancellationSources[0]?.dispose).toHaveBeenCalledOnce()
 			expect(removeAbortListener).toHaveBeenCalledWith("abort", expect.any(Function))
-			;(vscode.lm.selectChatModels as Mock).mockResolvedValueOnce([mockLanguageModelChat])
 			mockLanguageModelChat.sendRequest.mockResolvedValueOnce({
 				stream: (async function* () {
 					yield new vscode.LanguageModelTextPart("Healthy follow-up")
 				})(),
 			})
 			const followUp = handler.createMessage("System", [{ role: "user", content: "Follow up" }])
-			await expect(followUp.next()).resolves.toMatchObject({
+			const followUpRead = followUp.next()
+			releaseModels([mockLanguageModelChat])
+			await expect(followUpRead).resolves.toMatchObject({
 				value: { type: "text", text: "Healthy follow-up" },
 			})
-			expect(vscode.lm.selectChatModels).toHaveBeenCalledTimes(2)
+			expect(vscode.lm.selectChatModels).toHaveBeenCalledOnce()
 		})
 
 		it("reuses the stream timer for 100 host reads after the first text part", async () => {
@@ -3319,8 +3408,7 @@ describe("VsCodeLmHandler", () => {
 	describe("getModel", () => {
 		it("resolves a cold model before capture and retains it through catalog refresh until the next step", async () => {
 			vi.mocked(vscode.lm.selectChatModels).mockReset()
-			handler.dispose()
-			handler = new VsCodeLmHandler({ vsCodeLmModelSelector: { vendor: "copilot" } })
+			replaceHandler({ vsCodeLmModelSelector: { vendor: "copilot" } })
 			const response = () => ({
 				stream: (async function* () {
 					yield new vscode.LanguageModelTextPart("Done")
@@ -3388,8 +3476,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("cancels catalog-family binding and ignores its late route before a healthy follow-up", async () => {
-			handler.dispose()
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				vsCodeLmModelSelector: { vendor: "copilot", family: "gpt-6.1-sol" },
 			})
 			let bind!: (models: vscode.LanguageModelChat[]) => void
@@ -3430,15 +3517,15 @@ describe("VsCodeLmHandler", () => {
 
 		it("applies the preparation deadline across catalog-family binding and releases its timer", async () => {
 			vi.useFakeTimers()
+			let releaseModels!: (models: vscode.LanguageModelChat[]) => void
 			try {
-				handler.dispose()
-				handler = new VsCodeLmHandler({
+				replaceHandler({
 					vsCodeLmModelSelector: { vendor: "copilot", family: "gpt-6.1-sol" },
 				})
 				mockGetApiRequestTimeoutSetting.mockReturnValue(0)
 				vi.mocked(vscode.lm.selectChatModels)
 					.mockReset()
-					.mockImplementationOnce(() => new Promise(() => undefined))
+					.mockImplementationOnce(() => new Promise((resolve) => (releaseModels = resolve)))
 				const rejected = expect(handler.prepareModel({ deadline: Date.now() + 100 })).rejects.toMatchObject({
 					name: "ApiStreamDeadlineError",
 				})
@@ -3449,6 +3536,8 @@ describe("VsCodeLmHandler", () => {
 				expect(mockLanguageModelChat.sendRequest).not.toHaveBeenCalled()
 				expect(vi.getTimerCount()).toBe(0)
 			} finally {
+				releaseModels?.([])
+				await Promise.resolve()
 				vi.useRealTimers()
 			}
 		})
@@ -3560,7 +3649,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should report the selected extended input window", () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				vsCodeLmContextSize: 922_000,
 			})
@@ -3572,7 +3661,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("preserves the selected context while waiting for live model discovery", () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				vsCodeLmModelSelector: { vendor: "copilot", family: "claude-opus-4.7" },
 				vsCodeLmContextSize: 936_000,
 			})
@@ -3581,7 +3670,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should ignore a stale extended setting when the live selector only advertises the standard tier", () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				vsCodeLmContextSize: 922_000,
 			})
@@ -3595,7 +3684,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should hard-cap the reported context window to the finite live input limit", () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				vsCodeLmContextSize: 922_000,
 			})
@@ -3882,6 +3971,47 @@ describe("VsCodeLmHandler", () => {
 		})
 	})
 
+	describe("handler disposal", () => {
+		it.each(["token count", "single completion"] as const)(
+			"cancels an admitted %s when its handler is disposed",
+			async (operation) => {
+				handler["client"] = mockLanguageModelChat
+				const caller = new AbortController()
+				const metadata = { signal: caller.signal }
+				let enter!: () => void
+				const entered = new Promise<void>((resolve) => (enter = resolve))
+				const stall = () => {
+					enter()
+					return new Promise<never>(() => undefined)
+				}
+				const close = vi.fn().mockResolvedValue({ done: true })
+				if (operation === "token count") {
+					mockLanguageModelChat.countTokens.mockImplementationOnce(stall)
+				} else {
+					mockLanguageModelChat.sendRequest.mockResolvedValueOnce({
+						stream: { [Symbol.asyncIterator]: () => ({ next: stall, return: close }) },
+					})
+				}
+				const pending =
+					operation === "token count"
+						? handler.countTokens([{ type: "text", text: "Measure for compaction" }], metadata)
+						: handler.completePrompt("Summarize this prompt", metadata)
+				const outcome = pending.catch((error: unknown) => error)
+				await entered
+				try {
+					handler.dispose()
+					expect(mockCancellationSources[0]?.cancel).toHaveBeenCalledOnce()
+					expect(await outcome).toMatchObject({ name: "AbortError" })
+					expect(mockCancellationSources[0]?.dispose).toHaveBeenCalledOnce()
+					if (operation === "single completion") expect(close).toHaveBeenCalledOnce()
+				} finally {
+					caller.abort()
+					await outcome
+				}
+			},
+		)
+	})
+
 	describe("completePrompt", () => {
 		it.each(["chat", "enhancement"] as const)(
 			"closes a %s response admitted after caller cancellation",
@@ -4044,7 +4174,7 @@ describe("VsCodeLmHandler", () => {
 		})
 
 		it("should pass selected reasoning effort through single prompt completion request options", async () => {
-			handler = new VsCodeLmHandler({
+			replaceHandler({
 				...defaultOptions,
 				enableReasoningEffort: true,
 				reasoningEffort: "medium",
@@ -4212,37 +4342,36 @@ describe("getVsCodeLmModels", () => {
 		expect(selectChatModels).toHaveBeenCalledTimes(2)
 	})
 
-	it("releases a timed out discovery and ignores its late result during the next refresh", async () => {
+	it("shares a pending host discovery across timeouts and refreshes again after settlement", async () => {
 		vi.useFakeTimers()
 		mockGetApiRequestTimeoutSetting.mockReturnValue(1)
 		try {
-			let resolveStaleModels!: (models: (typeof mockLanguageModelChat)[]) => void
-			let resolveFreshModels!: (models: (typeof mockLanguageModelChat)[]) => void
-			const staleSelection = new Promise<(typeof mockLanguageModelChat)[]>((resolve) => {
-				resolveStaleModels = resolve
-			})
-			const freshSelection = new Promise<(typeof mockLanguageModelChat)[]>((resolve) => {
-				resolveFreshModels = resolve
+			let resolveModels!: (models: (typeof mockLanguageModelChat)[]) => void
+			const selection = new Promise<(typeof mockLanguageModelChat)[]>((resolve) => {
+				resolveModels = resolve
 			})
 			const selectChatModels = vscode.lm.selectChatModels as Mock
-			selectChatModels.mockReset().mockReturnValueOnce(staleSelection).mockReturnValue(freshSelection)
+			selectChatModels
+				.mockReset()
+				.mockReturnValueOnce(selection)
+				.mockResolvedValueOnce([mockCopilotGpt56TerraLanguageModelChat])
 
 			const timedOutRefresh = getVsCodeLmModels()
 			await vi.advanceTimersByTimeAsync(1_000)
 			await expect(timedOutRefresh).resolves.toEqual([])
 
-			const freshRefresh = getVsCodeLmModels()
-			resolveStaleModels([mockCopilotGpt55LanguageModelChat])
-			await Promise.resolve()
+			const retryRefresh = getVsCodeLmModels()
 			const concurrentRefresh = getVsCodeLmModels()
-			const selectionCount = selectChatModels.mock.calls.length
-			resolveFreshModels([mockCopilotGpt56TerraLanguageModelChat])
-
-			const results = await Promise.all([freshRefresh, concurrentRefresh])
-			expect(selectionCount).toBe(2)
+			resolveModels([mockCopilotGpt55LanguageModelChat])
+			const results = await Promise.all([retryRefresh, concurrentRefresh])
+			expect(selectChatModels).toHaveBeenCalledOnce()
 			for (const models of results) {
-				expect(models).toEqual([expect.objectContaining({ id: mockCopilotGpt56TerraLanguageModelChat.id })])
+				expect(models).toEqual([expect.objectContaining({ id: mockCopilotGpt55LanguageModelChat.id })])
 			}
+			await expect(getVsCodeLmModels()).resolves.toEqual([
+				expect.objectContaining({ id: mockCopilotGpt56TerraLanguageModelChat.id }),
+			])
+			expect(selectChatModels).toHaveBeenCalledTimes(2)
 			expect(vi.getTimerCount()).toBe(0)
 		} finally {
 			mockGetApiRequestTimeoutSetting.mockReturnValue(600)

@@ -140,14 +140,14 @@ describe("AlphaProvider Worker change-set actions", () => {
 		return { provider, parent, group, store, persistence, historyItems }
 	}
 
-	const configureAutoApplyPolicy = (
+	const configureAutoApplyPolicy = async (
 		provider: AlphaProvider,
 		historyItems: Map<string, any>,
 		approvalMode: "ask" | "auto" | "bypass",
 	) => {
 		const parent = provider.getLiveTask("parent-1")
 		if (!parent) throw new Error("The Worker fixture must retain its owning parent task")
-		parent.setTaskApprovalMode(approvalMode)
+		await expect(parent.setTaskApprovalMode(approvalMode, { waitForPersistence: true })).resolves.toBe(true)
 		;(provider as any).contextProxy = {
 			getValues: () => ({ approvalMode }),
 		}
@@ -296,7 +296,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 		async (approvalMode) => {
 			const artifact = await createArtifact("automatically approved worker change\n")
 			const { provider, parent, group, historyItems } = await createHarness(artifact)
-			configureAutoApplyPolicy(provider, historyItems, approvalMode)
+			await configureAutoApplyPolicy(provider, historyItems, approvalMode)
 
 			await provider.autoApplyPendingSubagentChangeSets(parent.taskId)
 
@@ -332,7 +332,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 				}),
 				updateAlphaMessage: vi.fn(async () => undefined),
 			})
-			configureAutoApplyPolicy(provider, historyItems, action === "auto-apply" ? "auto" : "ask")
+			await configureAutoApplyPolicy(provider, historyItems, action === "auto-apply" ? "auto" : "ask")
 			const result = {
 				taskId: "worker-1",
 				status: "completed",
@@ -381,7 +381,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 			if (status === "applied") await managedSubagentWorktreeService.apply(storage, artifact.id)
 			else await managedSubagentWorktreeService.discard(storage, artifact.id)
 			const { provider, parent, group, store, historyItems } = await createHarness(artifact)
-			configureAutoApplyPolicy(provider, historyItems, "ask")
+			await configureAutoApplyPolicy(provider, historyItems, "ask")
 			const apply = vi.spyOn(managedSubagentWorktreeService, "apply")
 			const discard = vi.spyOn(managedSubagentWorktreeService, "discard")
 			try {
@@ -416,7 +416,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 		async () => {
 			const artifact = await createArtifact()
 			const { provider, parent, group, store, historyItems } = await createHarness(artifact)
-			configureAutoApplyPolicy(provider, historyItems, "ask")
+			await configureAutoApplyPolicy(provider, historyItems, "ask")
 			let entered!: () => void
 			const reading = new Promise<void>((resolve) => (entered = resolve))
 			let release!: (artifact: ManagedWorkerArtifact) => void
@@ -456,7 +456,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 		async () => {
 			const artifact = await createArtifact()
 			const { provider, parent, group, store, historyItems } = await createHarness(artifact)
-			configureAutoApplyPolicy(provider, historyItems, "ask")
+			await configureAutoApplyPolicy(provider, historyItems, "ask")
 			const load = vi
 				.spyOn(managedSubagentWorktreeService, "load")
 				.mockRejectedValue(new Error("Artifact metadata is unavailable"))
@@ -480,7 +480,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 		async () => {
 			const artifact = await createArtifact()
 			const { provider, parent, group, historyItems } = await createHarness(artifact)
-			configureAutoApplyPolicy(provider, historyItems, "auto")
+			await configureAutoApplyPolicy(provider, historyItems, "auto")
 			const getCapability = provider.getSubagentChangeSetActionCapability.bind(provider)
 			vi.spyOn(provider, "getSubagentChangeSetActionCapability").mockImplementation(async (...args) => {
 				const capability = await getCapability(...args)
@@ -503,7 +503,7 @@ describe("AlphaProvider Worker change-set actions", () => {
 		async () => {
 			const artifact = await createArtifact()
 			const { provider, parent, group, historyItems } = await createHarness(artifact)
-			configureAutoApplyPolicy(provider, historyItems, "ask")
+			await configureAutoApplyPolicy(provider, historyItems, "ask")
 
 			await provider.autoApplyPendingSubagentChangeSets(parent.taskId)
 

@@ -36,6 +36,31 @@ function json(value: unknown, status = 200) {
 	return new Response(JSON.stringify(value), { status })
 }
 
+function seedRefreshCredentials(secrets: Map<string, string>) {
+	secrets.set(
+		SECRET_KEY,
+		JSON.stringify({
+			version: 1,
+			activeId: "oaiapp_one",
+			accounts: [
+				{
+					id: "oaiapp_one",
+					subject: "user-one",
+					tokens: {
+						accessToken: "access-one",
+						refreshToken: "refresh-one",
+						idToken: "id-one",
+						expiresAt: now + 3_600_000,
+						refreshAt: now + 3_500_000,
+						earliestRefreshAt: now - 1,
+						scopes: ["chatgpt.tokens.use.direct"],
+					},
+				},
+			],
+		}),
+	)
+}
+
 function rawCallbackRequest(authorize: URL, target: string): Promise<string> {
 	const callback = new URL(authorize.searchParams.get("redirect_uri")!)
 	return new Promise((resolve, reject) => {
@@ -54,7 +79,7 @@ function rawCallbackRequest(authorize: URL, target: string): Promise<string> {
 	})
 }
 
-function fixture() {
+function fixture(options: { observe?: boolean } = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "alpha-chatgpt-auth-test-"))
 	directories.push(directory)
 	const secrets = new Map<string, string>()
@@ -78,26 +103,40 @@ function fixture() {
 	const opened: URL[] = []
 	const waiters: Array<(url: URL) => void> = []
 	let latest!: URL
+	const updateGlobalState = vi.fn(async (key: string, value: unknown) => {
+		global.set(key, value)
+	})
+	const openExternal = vi.fn(async (url: string) => {
+		latest = new URL(url)
+		const waiter = waiters.shift()
+		if (waiter) waiter(latest)
+		else opened.push(latest)
+		return true
+	})
 	let subject = "user-one"
 	let identityOverrides: Record<string, unknown> = {}
 	let signature: string | undefined
 	let scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 	let tokenHandler: ((body: URLSearchParams) => Promise<Response> | Response) | undefined
+	let jwksHandler: (() => Promise<Response> | Response) | undefined
+	let catalogHandler: (() => Promise<Response> | Response) | undefined
 	let revokeHandler: (() => Promise<Response> | Response) | undefined
 	const tokenEntered = deferred<void>()
 	const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
 		const url = String(input)
 		if (url === `${ISSUER}/.well-known/openid-configuration`)
 			return json({ issuer: ISSUER, jwks_uri: `${ISSUER}/jwks`, revocation_endpoint: `${ISSUER}/revoke` })
-		if (url === `${ISSUER}/jwks`) return json({ keys: [jwk] })
+		if (url === `${ISSUER}/jwks`) return jwksHandler ? jwksHandler() : json({ keys: [jwk] })
 		if (url === `${ISSUER}/revoke`) return revokeHandler ? revokeHandler() : new Response(null, { status: 200 })
 		if (url === "https://api.openai.com/v1/models")
-			return json({
-				models: [
-					{ slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol", visibility: "list" },
-					{ slug: "hidden", visibility: "hide" },
-				],
-			})
+			return catalogHandler
+				? catalogHandler()
+				: json({
+						models: [
+							{ slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol", visibility: "list" },
+							{ slug: "hidden", visibility: "hide" },
+						],
+					})
 		if (url === `${ISSUER}/api/accounts/oauth/token`) {
 			const body = new URLSearchParams(String(init?.body))
 			tokenEntered.resolve()
@@ -131,24 +170,16 @@ function fixture() {
 			storagePath: join(directory, "auth-transaction"),
 			globalState: {
 				get: <T>(key: string) => global.get(key) as T | undefined,
-				update: async (key, value) => {
-					global.set(key, value)
-				},
+				update: updateGlobalState,
 			},
-			openExternal: async (url) => {
-				latest = new URL(url)
-				const waiter = waiters.shift()
-				if (waiter) waiter(latest)
-				else opened.push(latest)
-				return true
-			},
+			openExternal,
 			fetch: fetcher,
 			now: () => now,
 		})
 		services.push(service)
 		return service
 	}
-	const service = create()
+	const service = create(options)
 	const nextBrowser = () =>
 		opened.length ? Promise.resolve(opened.shift()!) : new Promise<URL>((resolve) => waiters.push(resolve))
 	const callback = async (authorize: URL, values: Record<string, string> = {}) => {
@@ -176,6 +207,8 @@ function fixture() {
 		secrets,
 		secretStore,
 		global,
+		updateGlobalState,
+		openExternal,
 		fetcher,
 		nextBrowser,
 		callback,
@@ -195,6 +228,12 @@ function fixture() {
 		},
 		setTokenHandler: (value: typeof tokenHandler) => {
 			tokenHandler = value
+		},
+		setJwksHandler: (value: typeof jwksHandler) => {
+			jwksHandler = value
+		},
+		setCatalogHandler: (value: typeof catalogHandler) => {
+			catalogHandler = value
 		},
 		setRevokeHandler: (value: typeof revokeHandler) => {
 			revokeHandler = value
@@ -338,6 +377,49 @@ describe("official ChatGPT authentication", () => {
 		expect(f.fetcher).not.toHaveBeenCalled()
 	})
 
+	it.each([
+		{ action: "cancel", errorName: "AbortError" },
+		{ action: "timeout", errorName: "TimeoutError" },
+	])("can $action before the initial credential read finishes", async ({ action, errorName }) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+		const f = fixture()
+		const read = deferred<undefined>()
+		f.secretStore.get.mockReturnValueOnce(read.promise)
+		let error: unknown
+		const operation = f.service.signIn({ timeoutMs: 1000 }).catch((reason: unknown) => {
+			error = reason
+		})
+		try {
+			if (action === "cancel") f.service.cancelSignIn()
+			await vi.advanceTimersByTimeAsync(action === "timeout" ? 1000 : 0)
+			expect(error).toMatchObject({ name: errorName })
+		} finally {
+			read.resolve(undefined)
+		}
+		await operation
+		await expect(f.service.getStatus()).resolves.toMatchObject({ connecting: false })
+		expect(f.openExternal).not.toHaveBeenCalled()
+		expect(f.secretStore.store).not.toHaveBeenCalled()
+	})
+
+	it("does not open the browser if cancelled while saving the stable host ID", async () => {
+		const f = fixture()
+		const hostIdWrite = deferred<void>()
+		const entered = deferred<void>()
+		f.updateGlobalState.mockImplementationOnce(() => {
+			entered.resolve()
+			return hostIdWrite.promise
+		})
+		const cancelled = expect(f.service.signIn()).rejects.toMatchObject({ name: "AbortError" })
+		await entered.promise
+		f.service.cancelSignIn()
+		await cancelled
+		hostIdWrite.resolve()
+		await f.service.dispose()
+		expect(f.openExternal).not.toHaveBeenCalled()
+		expect(f.secretStore.store).not.toHaveBeenCalled()
+	})
+
 	it("times out the browser callback and closes its listener", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 		const f = fixture()
@@ -403,6 +485,51 @@ describe("official ChatGPT authentication", () => {
 		await f.service.getAccessToken()
 		await f.service.getAccessToken()
 		expect(f.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/models"))).toHaveLength(3)
+	})
+
+	it("keeps the latest catalog when an older request for the same selection finishes last", async () => {
+		const f = fixture()
+		await (
+			await f.login()
+		).operation
+		const olderResponse = deferred<Response>()
+		const entered = deferred<void>()
+		f.setCatalogHandler(() => {
+			entered.resolve()
+			return olderResponse.promise
+		})
+		const older = f.service.selectAccount("oaiapp_one").catch((error: unknown) => error)
+		await entered.promise
+		f.setCatalogHandler(() => json({ models: [{ slug: "newer", visibility: "list" }] }))
+		await expect(f.service.selectAccount("oaiapp_one")).resolves.toMatchObject({ availableModelIds: ["newer"] })
+		olderResponse.resolve(json({ models: [{ slug: "older", visibility: "list" }] }))
+		await expect(older).resolves.toMatchObject({ name: "AbortError" })
+		expect(f.stored().accounts[0].availableModelIds).toEqual(["newer"])
+	})
+
+	it("does not write a catalog using credentials replaced in another window", async () => {
+		const f = fixture({ observe: false })
+		await (
+			await f.login()
+		).operation
+		const response = deferred<Response>()
+		const entered = deferred<void>()
+		f.setCatalogHandler(() => {
+			entered.resolve()
+			return response.promise
+		})
+		const older = f.service.selectAccount("oaiapp_one")
+		await entered.promise
+		const current = f.stored()
+		current.accounts[0].tokens.refreshToken = "refresh-newer"
+		current.accounts[0].availableModelIds = ["newer"]
+		await f.secretStore.store(SECRET_KEY, JSON.stringify(current))
+		const writeCount = f.secretStore.store.mock.calls.length
+		response.resolve(json({ models: [{ slug: "older", visibility: "list" }] }))
+
+		await expect(older).resolves.toMatchObject({ availableModelIds: ["newer"] })
+		expect(f.secretStore.store).toHaveBeenCalledTimes(writeCount)
+		expect(f.stored()).toEqual(current)
 	})
 
 	it("refreshes a rejected credential before scheduled refresh when the issuer permits it", async () => {
@@ -559,12 +686,106 @@ describe("official ChatGPT authentication", () => {
 		f.setTokenHandler(() =>
 			json({ access_token: "access-two", refresh_token: "refresh-two", token_type: "Bearer", expires_in: 3600 }),
 		)
-		f.secretStore.store.mockRejectedValueOnce(new Error("secret-do-not-display"))
+		const store = f.secretStore.store.getMockImplementation()!
+		f.secretStore.store.mockImplementationOnce(store).mockRejectedValueOnce(new Error("secret-do-not-display"))
 		await expect(service.getAccessToken()).rejects.toThrow("Could not save ChatGPT credentials")
 		expect(f.stored().accounts[0].tokens.refreshToken).toBe("refresh-one")
 		await expect(service.getAccessToken()).resolves.toBe("access-two")
 		expect(f.stored().accounts[0].tokens.refreshToken).toBe("refresh-two")
 		expect(f.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/oauth/token"))).toHaveLength(2)
+	})
+
+	it("does not exchange a refresh token until an attempted rotation can be read back", async () => {
+		const f = fixture()
+		seedRefreshCredentials(f.secrets)
+		const admitted = await f.service.authorizeRequest()
+		const exchange = vi.fn(() =>
+			json({ access_token: "access-two", refresh_token: "refresh-two", token_type: "Bearer", expires_in: 3600 }),
+		)
+		f.setTokenHandler(exchange)
+		f.secretStore.store.mockRejectedValueOnce(new Error("storage rejected before commit"))
+		await expect(f.service.recoverUnauthorizedRequest(admitted)).rejects.toThrow("Could not save")
+		expect(exchange).not.toHaveBeenCalled()
+
+		const store = f.secretStore.store.getMockImplementation()!
+		f.secretStore.store.mockImplementationOnce(async (key, value) => {
+			await store(key, value)
+			throw new Error("committed marker acknowledgement lost")
+		})
+		await expect(f.service.recoverUnauthorizedRequest(admitted)).resolves.toMatchObject({
+			accessToken: "access-two",
+		})
+		expect(exchange).toHaveBeenCalledOnce()
+	})
+
+	it("withholds an uncertain refresh generation in a newly opened service even before access expiry", async () => {
+		const f = fixture({ observe: false })
+		seedRefreshCredentials(f.secrets)
+		const admitted = await f.service.authorizeRequest()
+		const exchange = vi.fn(() => {
+			const response = json({})
+			vi.spyOn(response, "text").mockRejectedValueOnce(new Error("rotation response lost"))
+			return response
+		})
+		f.setTokenHandler(exchange)
+		await expect(f.service.recoverUnauthorizedRequest(admitted)).rejects.toThrow("Could not connect")
+		await f.service.dispose()
+
+		const reopened = f.create({ observe: false })
+		await expect(reopened.getStatus()).resolves.toMatchObject({ connected: false, accountId: "oaiapp_one" })
+		await expect(reopened.getAccessToken()).rejects.toMatchObject({ code: "chatgpt_refresh_unconfirmed" })
+		expect(exchange).toHaveBeenCalledOnce()
+		await expect(reopened.signOut()).rejects.toMatchObject({ code: "chatgpt_revocation_unconfirmed" })
+		expect(f.stored().accounts[0].tokens).toBeUndefined()
+	})
+
+	it("releases the rotation lease when a reload observes an unacknowledged credential replacement", async () => {
+		const f = fixture()
+		seedRefreshCredentials(f.secrets)
+		const firstAuthorization = await f.service.authorizeRequest()
+		const second = f.create({ observe: false })
+		const secondAuthorization = await second.authorizeRequest()
+		const exchange = vi.fn(() =>
+			json({ access_token: "access-two", refresh_token: "refresh-two", token_type: "Bearer", expires_in: 3600 }),
+		)
+		f.setTokenHandler(exchange)
+		const store = f.secretStore.store.getMockImplementation()!
+		f.secretStore.store.mockImplementationOnce(store).mockImplementationOnce(async (key, value) => {
+			await store(key, value)
+			f.secretStore.get.mockRejectedValueOnce(new Error("readback unavailable"))
+			throw new Error("replacement acknowledgement lost")
+		})
+
+		await expect(f.service.recoverUnauthorizedRequest(firstAuthorization)).rejects.toThrow("Could not save")
+		await expect(f.service.getAccessToken()).resolves.toBe("access-two")
+		await expect(second.recoverUnauthorizedRequest(secondAuthorization)).resolves.toMatchObject({
+			accessToken: "access-two",
+		})
+		expect(exchange).toHaveBeenCalledOnce()
+	})
+
+	it("retries identity validation of a received replacement without exchanging the original token again", async () => {
+		const f = fixture()
+		seedRefreshCredentials(f.secrets)
+		const admitted = await f.service.authorizeRequest()
+		const exchange = vi.fn(() =>
+			json({
+				access_token: "access-two",
+				refresh_token: "refresh-two",
+				id_token: jwt({ aud: "oaiapp_one" }),
+				token_type: "Bearer",
+				expires_in: 3600,
+			}),
+		)
+		f.setTokenHandler(exchange)
+		f.setJwksHandler(() => json({ error: "temporarily_unavailable" }, 503))
+		await expect(f.service.recoverUnauthorizedRequest(admitted)).rejects.toThrow("identity validation failed")
+		expect(f.stored().accounts[0].tokens.refreshToken).toBe("refresh-one")
+
+		f.setJwksHandler(undefined)
+		await expect(f.service.getAccessToken()).resolves.toBe("access-two")
+		expect(exchange).toHaveBeenCalledOnce()
+		expect(f.stored().accounts[0].tokens.refreshToken).toBe("refresh-two")
 	})
 
 	it("reloads another window's rotation under the credential lock before exchanging a stale refresh token", async () => {
@@ -622,7 +843,8 @@ describe("official ChatGPT authentication", () => {
 					})
 				: json({ error: "invalid_grant" }, 400)
 		})
-		f.secretStore.store.mockRejectedValueOnce(new Error("locked-system-store"))
+		const store = f.secretStore.store.getMockImplementation()!
+		f.secretStore.store.mockImplementationOnce(store).mockRejectedValueOnce(new Error("locked-system-store"))
 		await expect(first.getAccessToken()).rejects.toThrow("Could not save")
 		const waiting = second.getAccessToken()
 		await expect(first.getAccessToken()).resolves.toBe("access-two")
@@ -646,6 +868,115 @@ describe("official ChatGPT authentication", () => {
 		await disconnected.promise
 		expect(admitted.signal.aborted).toBe(true)
 		await expect(second.authorizeRequest()).rejects.toThrow("Sign in")
+	})
+
+	describe("credential storage changes", () => {
+		const accountId = "oaiapp_one"
+		const registration = { id: accountId, subject: "user-one" }
+		const document = (login?: string) =>
+			JSON.stringify({
+				version: 1,
+				activeId: accountId,
+				accounts: [
+					login
+						? {
+								...registration,
+								tokens: {
+									accessToken: `access-${login}`,
+									refreshToken: `refresh-${login}`,
+									idToken: `id-${login}`,
+									expiresAt: now + 3_600_000,
+									refreshAt: now + 3_500_000,
+									scopes: ["chatgpt.tokens.use.direct"],
+								},
+							}
+						: registration,
+				],
+			})
+
+		it("uses a fresh login for the same registration after another window reconnects it", async () => {
+			const f = fixture()
+			f.secrets.set(SECRET_KEY, document("original"))
+			const previous = await f.service.authorizeRequest()
+			await f.service.signOut()
+			expect(f.stored().accounts[0].tokens).toBeUndefined()
+			await f.secretStore.store(SECRET_KEY, document("reconnected"))
+
+			expect(previous.signal.aborted).toBe(true)
+			await expect(f.service.getStatus()).resolves.toMatchObject({ connected: true, accountId })
+			await expect(f.service.getAccessToken()).resolves.toBe("access-reconnected")
+		})
+
+		it("keeps inference disconnected after a failed sign-out until storage confirms the clear", async () => {
+			const f = fixture()
+			f.secrets.set(SECRET_KEY, document("original"))
+			const previous = await f.service.authorizeRequest()
+			f.setRevokeHandler(() => json({ error: "denied" }, 403))
+			f.secretStore.store.mockRejectedValueOnce(new Error("system-storage-failed"))
+			await expect(f.service.signOut()).rejects.toThrow("Could not save ChatGPT credentials")
+			await f.secretStore.store(SECRET_KEY, document("original"))
+			expect(previous.signal.aborted).toBe(true)
+			await expect(f.service.getAccessToken()).rejects.toThrow("Sign in")
+			await f.secretStore.store(SECRET_KEY, document())
+			await expect(f.service.getStatus()).resolves.toMatchObject({ connected: false, accountId })
+			await f.secretStore.store(SECRET_KEY, document("reconnected"))
+			await expect(f.service.getAccessToken()).resolves.toBe("access-reconnected")
+		})
+
+		it("blocks new authorization while a notified credential change cannot be read", async () => {
+			const f = fixture()
+			f.secrets.set(SECRET_KEY, document("original"))
+			const previous = await f.service.authorizeRequest()
+			const reading = deferred<void>()
+			const release = deferred<void>()
+			f.secretStore.get.mockImplementationOnce(async () => {
+				reading.resolve()
+				await release.promise
+				throw new Error("temporary storage failure")
+			})
+			const disconnected = vi.fn()
+			f.service.onDidChangeStatus((status) => {
+				if (!status.connected) disconnected()
+			})
+			await f.secretStore.store(SECRET_KEY, document())
+			await reading.promise
+			const authorization = expect(f.service.authorizeRequest()).rejects.toThrow(
+				"Could not read saved ChatGPT credentials",
+			)
+			release.resolve()
+
+			await authorization
+			expect(disconnected).toHaveBeenCalledOnce()
+			expect(previous.signal.aborted).toBe(true)
+			await expect(f.service.getAccessToken()).rejects.toThrow("Sign in")
+			await expect(f.service.getStatus()).resolves.toMatchObject({ connected: false, accountId })
+		})
+
+		it("cancels one admission during a reload without cancelling the shared read", async () => {
+			const f = fixture()
+			f.secrets.set(SECRET_KEY, document("original"))
+			await f.service.getStatus()
+			const reading = deferred<void>()
+			const release = deferred<void>()
+			f.secretStore.get.mockImplementationOnce(async (key) => {
+				reading.resolve()
+				await release.promise
+				return f.secrets.get(key)
+			})
+			await f.secretStore.store(SECRET_KEY, document("reconnected"))
+			await reading.promise
+			const cancellation = new AbortController()
+			const cancelled = expect(f.service.getAccessToken(cancellation.signal)).rejects.toMatchObject({
+				name: "AbortError",
+			})
+			cancellation.abort()
+			try {
+				await cancelled
+			} finally {
+				release.resolve()
+			}
+			await expect(f.service.getAccessToken()).resolves.toBe("access-reconnected")
+		})
 	})
 
 	it("aborts requests admitted during an account switch before publishing the new account", async () => {
@@ -703,7 +1034,7 @@ describe("official ChatGPT authentication", () => {
 		const first = await f.login()
 		await first.operation
 		const authorized = await f.service.authorizeRequest()
-		await f.service.signOut()
+		await f.service.signOut("oaiapp_one")
 		expect(authorized.signal.aborted).toBe(true)
 		expect(f.stored().accounts[0].tokens).toBeUndefined()
 		expect((await f.service.getStatus()).accounts).toEqual([
@@ -716,6 +1047,34 @@ describe("official ChatGPT authentication", () => {
 		await next.operation
 		expect(next.browser.searchParams.get("client_id")).toBe("oaiapp_one")
 		expect(next.browser.searchParams.has("id_token_hint")).toBe(false)
+	})
+
+	it.each(["loaded", "under lock"])("rejects a stale account during sign-out admission %s", async (phase) => {
+		const f = fixture({ observe: false })
+		seedRefreshCredentials(f.secrets)
+		const saved = f.stored()
+		const first = saved.accounts[0]
+		const second = {
+			...first,
+			id: "oaiapp_two",
+			subject: "user-two",
+			tokens: { ...first.tokens, accessToken: "access-two", refreshToken: "refresh-two" },
+		}
+		const changed = { ...saved, accounts: [first, second], activeId: second.id }
+		if (phase === "loaded") f.secrets.set(SECRET_KEY, JSON.stringify(changed))
+		await f.service.getStatus()
+		if (phase === "under lock") f.secrets.set(SECRET_KEY, JSON.stringify(changed))
+		const cancel = vi.spyOn(f.service, "cancelSignIn")
+		await expect(f.service.signOut(first.id)).rejects.toMatchObject({ code: "chatgpt_sign_out_account_changed" })
+		expect(cancel).toHaveBeenCalledTimes(phase === "loaded" ? 0 : 1)
+		expect(f.fetcher).not.toHaveBeenCalled()
+		expect(f.secretStore.store).not.toHaveBeenCalled()
+		expect(f.stored()).toEqual(changed)
+		await expect(f.service.getStatus()).resolves.toMatchObject({
+			connected: true,
+			accountId: second.id,
+			accounts: [{ connected: true }, { connected: true }],
+		})
 	})
 
 	it("finishes local sign-out and reports unconfirmed remote revocation", async () => {
@@ -746,8 +1105,12 @@ describe("official ChatGPT authentication", () => {
 		expect((await f.service.getStatus()).connected).toBe(true)
 	})
 
-	it("does not resurrect tokens when sign-out races a successful code exchange", async () => {
+	it.each([undefined, "oaiapp_one"])("joins a code exchange when signing out %s", async (accountId) => {
 		const f = fixture()
+		if (accountId) {
+			seedRefreshCredentials(f.secrets)
+			await f.service.getStatus()
+		}
 		const entered = deferred<void>()
 		const response = deferred<Response>()
 		f.setTokenHandler(() => {
@@ -759,7 +1122,7 @@ describe("official ChatGPT authentication", () => {
 		const browser = await f.nextBrowser()
 		await f.callback(browser)
 		await entered.promise
-		const logout = f.service.signOut()
+		const logout = f.service.signOut(accountId)
 		let signedOut = false
 		void logout.then(() => {
 			signedOut = true
@@ -808,6 +1171,47 @@ describe("official ChatGPT authentication", () => {
 			first.browser.searchParams.get("ext_agent_host_id"),
 		)
 		expect(next.browser.searchParams.get("client_id")).toBe("dynamic_agent_client")
+	})
+
+	it("keeps a newer reconnect when an older cancelled exchange for the same registration finishes last", async () => {
+		const f = fixture({ observe: false })
+		const initial = await f.login()
+		await initial.operation
+		const entered = deferred<void>()
+		const response = deferred<Response>()
+		f.setTokenHandler(() => {
+			entered.resolve()
+			return response.promise
+		})
+		const cancelled = expect(f.service.signIn({ accountId: "oaiapp_one" })).rejects.toMatchObject({
+			name: "AbortError",
+		})
+		const olderBrowser = await f.nextBrowser()
+		await f.callback(olderBrowser)
+		await entered.promise
+		f.service.cancelSignIn()
+		await cancelled
+		f.setTokenHandler(undefined)
+		const newer = await f.login({ accountId: "oaiapp_one" })
+		await newer.operation
+		const committed = f.stored()
+		const settled = deferred<void>()
+		const subscription = f.service.onDidChangeStatus(() => settled.resolve())
+		response.resolve(
+			json({
+				access_token: "access-older",
+				refresh_token: "refresh-older",
+				id_token: jwt({ aud: "oaiapp_one", nonce: olderBrowser.searchParams.get("nonce") }),
+				token_type: "Bearer",
+				expires_in: 3600,
+				scope: "chatgpt.tokens.use.direct",
+			}),
+		)
+		await settled.promise
+		subscription.dispose()
+		expect(f.stored()).toEqual(committed)
+		await expect(f.service.getAccessToken()).resolves.toBe("access-one")
+		await expect(f.service.getStatus()).resolves.toMatchObject({ availableModelIds: ["gpt-6.1-sol"] })
 	})
 
 	it.each(["signOut", "resetAccounts"] as const)(

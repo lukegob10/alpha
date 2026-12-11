@@ -40,6 +40,41 @@ function createIdleTask() {
 
 afterEach(() => vi.restoreAllMocks())
 
+it("wakes the next queued input when the old head is deleted during retained preparation", async () => {
+	const { task, queue } = createIdleTask()
+	const preparing = deferred()
+	const finishPreparation = deferred()
+	const resumed = vi.fn<Task["resumeTaskFromHistory"]>(async (_text, persisted, _images, options) => {
+		queue.acknowledgeMessages(options?.queuedMessageIds ?? [])
+		await persisted?.()
+	})
+	Object.assign(task, {
+		prepareForRetainedLifecycle: async () => {
+			preparing.resolve()
+			await finishPreparation.promise
+		},
+		resumeTaskFromHistory: resumed,
+	})
+	queue.addMessage("Withdrawn instruction", [], "first")
+	queue.addMessage("Remaining instruction", [], "second")
+	const wake = task["wakeQueuedInputWhenIdle"]()
+	try {
+		await preparing.promise
+		await queue.removeMessageDurably("first")
+	} finally {
+		finishPreparation.resolve()
+		await wake
+	}
+	expect(resumed).toHaveBeenCalledOnce()
+	expect(resumed).toHaveBeenCalledWith(
+		"Remaining instruction",
+		expect.any(Function),
+		[],
+		expect.objectContaining({ queuedMessageIds: ["second"] }),
+	)
+	expect(queue.hasUnconsumedInput()).toBe(false)
+})
+
 it.each(["resolved", "rejected"] as const)(
 	"starts already accepted follow-up input after the preceding lifecycle %s",
 	async (settlement) => {

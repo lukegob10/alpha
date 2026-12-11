@@ -2,6 +2,7 @@ import { CodeIndexManager } from "../manager"
 import { CodeIndexConfigManager } from "../config-manager"
 import { CodeIndexServiceFactory } from "../service-factory"
 import { CodeIndexOrchestrator } from "../orchestrator"
+import { CodeIndexSearchService } from "../search-service"
 import { CacheManager } from "../cache-manager"
 import { AlphaIgnoreController } from "../../../core/ignore/AlphaIgnoreController"
 import type { MockedClass } from "vitest"
@@ -26,12 +27,15 @@ function mockUri(fsPath: string, scheme = "file") {
 	}
 }
 
+vi.hoisted(() => vi.resetModules())
+
 // Mock vscode module
 vi.mock("vscode", () => {
 	const testPath = require("path")
 	const testWorkspacePath = testPath.join(testPath.sep, "test", "workspace")
 	return {
 		Uri: {
+			from: ({ scheme, path }: { scheme: string; path: string }) => mockUri(path, scheme),
 			file: (p: string) => ({
 				fsPath: p,
 				scheme: "file",
@@ -65,19 +69,11 @@ vi.mock("vscode", () => {
 				dispose: vi.fn(),
 			}),
 			getWorkspaceFolder: vi.fn(),
+			onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		},
 		RelativePattern: vi.fn().mockImplementation(function (base: any, pattern: any) {
 			return { base, pattern }
 		}),
-	}
-})
-
-// Mock only the essential dependencies
-vi.mock("../../../utils/path", () => {
-	const testPath = require("path")
-	const testWorkspacePath = testPath.join(testPath.sep, "test", "workspace")
-	return {
-		getWorkspacePath: vi.fn(() => testWorkspacePath),
 	}
 })
 
@@ -131,9 +127,14 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 		const cancelPending = vi.fn()
 		const stopIndexing = vi.fn()
 		;(manager as unknown as { _searchService: { cancelPending: () => void } })._searchService = { cancelPending }
-		;(manager as unknown as { _orchestrator: { stopIndexing: () => void; dispose: () => void } })._orchestrator = {
+		;(
+			manager as unknown as {
+				_orchestrator: Pick<CodeIndexOrchestrator, "stopIndexing" | "dispose" | "whenIdle">
+			}
+		)._orchestrator = {
 			stopIndexing,
 			dispose: vi.fn(),
+			whenIdle: vi.fn().mockResolvedValue(undefined),
 		}
 		manager.stopIndexing()
 		expect(cancelPending).toHaveBeenCalledOnce()
@@ -191,6 +192,143 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 	afterEach(() => {
 		CodeIndexManager.disposeAll()
 		vi.mocked(CodeIndexOrchestrator.prototype.startIndexing).mockRestore()
+	})
+
+	it("keeps the current index on a file-backed folder when a virtual editor is selected", async () => {
+		const { Uri, window, workspace } = await import("vscode")
+		const workspaceFolders = workspace.workspaceFolders
+		const activeTextEditor = window.activeTextEditor
+		const virtualFolder = {
+			uri: Uri.from({ scheme: "example-fs", path: "/virtual-workspace" }),
+			name: "virtual",
+			index: 0,
+		} satisfies import("vscode").WorkspaceFolder
+		Object.assign(window, { activeTextEditor: { document: { uri: virtualFolder.uri } } })
+		Object.assign(workspace, { workspaceFolders: [virtualFolder, ...(workspaceFolders ?? [])] })
+		vi.mocked(workspace.getWorkspaceFolder).mockReturnValueOnce(virtualFolder)
+
+		try {
+			expect(CodeIndexManager.getInstance(mockContext)).toBe(manager)
+		} finally {
+			Object.assign(window, { activeTextEditor })
+			Object.assign(workspace, { workspaceFolders })
+		}
+	})
+
+	it("initializes newly added native roots and retires a removed root before it can be reopened", async () => {
+		const { Uri, workspace } = await import("vscode")
+		const originalFolders = workspace.workspaceFolders ?? []
+		const folder = { uri: Uri.file(path.join(path.sep, "test", "added")), name: "added", index: 1 }
+		const virtual = { uri: Uri.from({ scheme: "example-fs", path: "/virtual" }), name: "virtual", index: 2 }
+		const held = deferred<void>()
+		const starting = deferred<void>()
+		let change!: (event: import("vscode").WorkspaceFoldersChangeEvent) => void
+		const detach = vi.fn()
+		vi.mocked(workspace.onDidChangeWorkspaceFolders).mockImplementationOnce((listener) => {
+			change = listener
+			return { dispose: detach }
+		})
+		const loadConfiguration = CodeIndexConfigManager.prototype.loadConfiguration
+		const configure = vi.spyOn(CodeIndexConfigManager.prototype, "loadConfiguration")
+		const proxy = {
+			getGlobalState: vi.fn(),
+			getSecret: vi.fn(),
+			isInitialized: true,
+			refreshSecrets: vi.fn().mockResolvedValue(undefined),
+		} as unknown as Parameters<CodeIndexManager["initialize"]>[0]
+		const lifecycle = CodeIndexManager.startWorkspaceLifecycle(mockContext, proxy, vi.fn())
+		try {
+			configure.mockImplementationOnce(async function (this: CodeIndexConfigManager, options) {
+				starting.resolve(undefined)
+				await held.promise
+				return loadConfiguration.call(this, options)
+			})
+			Object.assign(workspace, { workspaceFolders: [...originalFolders, folder, virtual] })
+			change({ added: [folder, virtual], removed: [] })
+			await starting.promise
+			const original = CodeIndexManager.getInstance(mockContext, folder.uri.fsPath)!
+			expect(CodeIndexManager.getInstance(mockContext, virtual.uri.fsPath)).toBeUndefined()
+			expect(configure).toHaveBeenCalledTimes(2)
+
+			Object.assign(workspace, { workspaceFolders: originalFolders })
+			change({ added: [], removed: [folder, virtual] })
+			expect(CodeIndexManager.getInstance(mockContext, folder.uri.fsPath)).toBeUndefined()
+			expect(CodeIndexManager.getAllInstances()).not.toContain(original)
+			Object.assign(workspace, { workspaceFolders: [...originalFolders, folder] })
+			change({ added: [folder], removed: [] })
+			const replacement = CodeIndexManager.getInstance(mockContext, folder.uri.fsPath)!
+			expect(replacement).not.toBe(original)
+			const initializeReplacement = replacement.initialize(proxy)
+			await Promise.resolve()
+			expect(configure).toHaveBeenCalledTimes(2)
+			held.resolve(undefined)
+			await initializeReplacement
+			expect(configure.mock.calls.length).toBeGreaterThan(2)
+			await lifecycle.dispose()
+			expect(detach).toHaveBeenCalledOnce()
+			expect(CodeIndexManager.getAllInstances()).toEqual([])
+			expect(CodeIndexManager.getInstance(mockContext, folder.uri.fsPath)).toBeUndefined()
+		} finally {
+			held.resolve(undefined)
+			await lifecycle.dispose()
+			Object.assign(workspace, { workspaceFolders: originalFolders })
+			configure.mockRestore()
+		}
+	})
+
+	it("bounds concurrent workspace bootstrap and drops roots removed while waiting", async () => {
+		const { Uri, workspace } = await import("vscode")
+		const originalFolders = workspace.workspaceFolders
+		const folders = ["one", "two", "three", "four"].map((name, index) => ({
+			uri: Uri.file(path.join(path.sep, "test", name)),
+			name,
+			index,
+		}))
+		Object.assign(workspace, { workspaceFolders: folders.slice(0, 3) })
+		let change!: (event: import("vscode").WorkspaceFoldersChangeEvent) => void
+		vi.mocked(workspace.onDidChangeWorkspaceFolders).mockImplementationOnce((listener) => {
+			change = listener
+			return { dispose: vi.fn() }
+		})
+		const held = deferred<void>()
+		const resumed = deferred<void>()
+		const loadConfiguration = CodeIndexConfigManager.prototype.loadConfiguration
+		const configure = vi.spyOn(CodeIndexConfigManager.prototype, "loadConfiguration")
+		const holdConfiguration = async function (
+			this: CodeIndexConfigManager,
+			options: Parameters<typeof loadConfiguration>[0],
+		) {
+			await held.promise
+			return loadConfiguration.call(this, options)
+		}
+		configure.mockImplementationOnce(holdConfiguration).mockImplementationOnce(holdConfiguration)
+		configure.mockImplementationOnce(async function (this: CodeIndexConfigManager, options) {
+			resumed.resolve(undefined)
+			return loadConfiguration.call(this, options)
+		})
+		const proxy = {
+			getGlobalState: vi.fn(),
+			getSecret: vi.fn(),
+			isInitialized: true,
+		} as unknown as Parameters<CodeIndexManager["initialize"]>[0]
+		const lifecycle = CodeIndexManager.startWorkspaceLifecycle(mockContext, proxy, vi.fn())
+		try {
+			expect(configure).toHaveBeenCalledTimes(2)
+			const removed = CodeIndexManager.getInstance(mockContext, folders[2].uri.fsPath)
+			Object.assign(workspace, { workspaceFolders: [folders[0], folders[1], folders[3]] })
+			change({ added: [folders[3]], removed: [folders[2]] })
+			expect(CodeIndexManager.getAllInstances()).not.toContain(removed)
+			expect(configure).toHaveBeenCalledTimes(2)
+			held.resolve(undefined)
+			await resumed.promise
+			await lifecycle.dispose()
+			expect(configure).toHaveBeenCalledTimes(3)
+		} finally {
+			held.resolve(undefined)
+			await lifecycle.dispose()
+			Object.assign(workspace, { workspaceFolders: originalFolders })
+			configure.mockRestore()
+		}
 	})
 
 	describe("handleSettingsChange", () => {
@@ -483,8 +621,74 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			// Assert
 			expect(mockServiceFactoryInstance.createServices).toHaveBeenCalled()
 			const createdEmbedder = mockServiceFactoryInstance.createServices.mock.results[0].value.embedder
-			expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(createdEmbedder)
+			expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(
+				createdEmbedder,
+				expect.any(AbortSignal),
+			)
 			expect(mockStateManager.setSystemState).not.toHaveBeenCalledWith("Error", expect.any(String))
+		})
+
+		it("rejects clearing an unavailable index", async () => {
+			const configManager = (manager as any)._configManager
+			configManager.isFeatureEnabled = false
+			await expect(manager.clearIndexData()).rejects.toThrow("orchestrator.clearUnavailable")
+
+			configManager.isFeatureEnabled = true
+			await expect(manager.clearIndexData()).rejects.toThrow("orchestrator.clearUnavailable")
+			expect(mockServiceFactoryInstance.createServices).not.toHaveBeenCalled()
+		})
+
+		it("settles a dispatched clear before creating replacement services", async () => {
+			const deleteStarted = deferred<void>()
+			const releaseDelete = deferred<void>()
+			mockVectorStore.deleteCollection = vi.fn(async () => {
+				deleteStarted.resolve(undefined)
+				await releaseDelete.promise
+			})
+			mockFileWatcher.whenIdle = vi.fn().mockResolvedValue(undefined)
+			const clearCacheFile = vi.fn().mockResolvedValue(undefined)
+			;(manager as any)._cacheManager = { clearCacheFile }
+			mockServiceFactoryInstance.validateEmbedder.mockResolvedValue({ valid: true })
+			await manager.initialize({} as Parameters<CodeIndexManager["initialize"]>[0])
+
+			const clear = manager.clearIndexData()
+			await deleteStarted.promise
+			const watcherStopsBeforeReplacement = mockFileWatcher.stop.mock.calls.length
+			const successorDelete = vi.fn()
+			mockServiceFactoryInstance.createServices.mockReturnValue({
+				embedder: mockEmbedder,
+				vectorStore: { deleteCollection: successorDelete },
+				scanner: mockScanner,
+				fileWatcher: { ...mockFileWatcher },
+			})
+			const configurationLoaded = deferred<void>()
+			const configManager = (manager as any)._configManager
+			configManager.loadConfiguration.mockImplementation(async () => {
+				configManager.serviceRevision = 1
+				configurationLoaded.resolve(undefined)
+				return { requiresRestart: true, serviceRevision: 1 }
+			})
+
+			const replacement = manager.handleSettingsChange()
+			await configurationLoaded.promise
+			await Promise.resolve()
+			await Promise.resolve()
+			const serviceCreationsWhileDeleting = mockServiceFactoryInstance.createServices.mock.calls.length
+			const cacheClearsWhileDeleting = clearCacheFile.mock.calls.length
+			const watcherStopsWhileDeleting = mockFileWatcher.stop.mock.calls.length
+			releaseDelete.resolve(undefined)
+			await Promise.all([clear, replacement])
+
+			expect(serviceCreationsWhileDeleting).toBe(1)
+			expect(cacheClearsWhileDeleting).toBe(0)
+			expect(watcherStopsWhileDeleting).toBe(watcherStopsBeforeReplacement)
+			expect(clearCacheFile).toHaveBeenCalledOnce()
+			expect(clearCacheFile.mock.invocationCallOrder[0]).toBeLessThan(
+				mockServiceFactoryInstance.createServices.mock.invocationCallOrder[1],
+			)
+			expect(successorDelete).not.toHaveBeenCalled()
+			expect(mockStateManager.setSystemState).not.toHaveBeenCalledWith("Standby", "orchestrator.clearSucceeded")
+			expect(mockStateManager.setSystemState).toHaveBeenLastCalledWith("Standby", "")
 		})
 
 		it("does not recreate services when disposed during startup configuration loading", async () => {
@@ -649,11 +853,13 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 						? manager.initialize({} as Parameters<CodeIndexManager["initialize"]>[0])
 						: manager.handleSettingsChange()
 				await validationStarted.promise
-				manager.dispose()
+				const signal = mockServiceFactoryInstance.validateEmbedder.mock.calls[0][1]
+				await manager.dispose()
 				const provisionalDisposals = mockFileWatcher.dispose.mock.calls.length
 				validation.resolve({ valid: true })
 				await initialization
 
+				expect(signal).toMatchObject({ aborted: true })
 				expect(provisionalDisposals).toBe(1)
 				expect(mockFileWatcher.dispose).toHaveBeenCalledOnce()
 				expect(CodeIndexOrchestrator.prototype.startIndexing).not.toHaveBeenCalled()
@@ -704,10 +910,59 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 
 				await manager.handleSettingsChange()
 
-				expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(mockEmbedder)
+				expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(
+					mockEmbedder,
+					expect.any(AbortSignal),
+				)
 				expect(CodeIndexOrchestrator.prototype.startIndexing).toHaveBeenCalledTimes(workspaceEnabled ? 1 : 0)
 			},
 		)
+
+		it.each(["global", "workspace"] as const)(
+			"rejects a new search after a %s disable even when the index retains an Error state",
+			async (scope) => {
+				const configManager = (manager as any)._configManager
+				;(manager as any)._cacheManager = { initialize: vi.fn() }
+				mockServiceFactoryInstance.validateEmbedder.mockResolvedValue({ valid: true })
+				await manager.initialize({} as Parameters<CodeIndexManager["initialize"]>[0])
+				mockStateManager.state = "Error"
+				const search = vi.spyOn(CodeIndexSearchService.prototype, "searchIndexWithDiagnostics")
+
+				try {
+					expect(manager.isSearchAvailable).toBe(true)
+					if (scope === "global") configManager.isFeatureEnabled = false
+					else await manager.setWorkspaceEnabled(false)
+					expect(manager.isSearchAvailable).toBe(false)
+					await expect(manager.searchIndexWithDiagnostics("query")).rejects.toThrow(/disabled/i)
+					expect(search).not.toHaveBeenCalled()
+				} finally {
+					search.mockRestore()
+				}
+			},
+		)
+
+		it("loads enabled global settings when the selected root has no loaded configuration", async () => {
+			;(manager as any)._configManager = undefined
+			;(manager as any)._cacheManager = { initialize: vi.fn() }
+			mockServiceFactoryInstance.validateEmbedder.mockResolvedValue({ valid: true })
+			const contextProxy = {
+				isInitialized: true,
+				getGlobalState: () => ({
+					codebaseIndexEnabled: true,
+					codebaseIndexEmbedderProvider: "vertex",
+					codebaseIndexVertexProjectId: "project",
+					codebaseIndexVertexRegion: "global",
+				}),
+				getSecret: () => undefined,
+			} as unknown as Parameters<CodeIndexManager["initialize"]>[0]
+
+			expect(manager.isFeatureEnabled).toBe(false)
+			await manager.handleSettingsChange(contextProxy, { refreshSecrets: false })
+
+			expect(manager.isFeatureEnabled).toBe(true)
+			expect(manager.isInitialized).toBe(true)
+			expect(CodeIndexOrchestrator.prototype.startIndexing).toHaveBeenCalledOnce()
+		})
 
 		it("should set error state when embedder validation fails", async () => {
 			// Arrange
@@ -724,7 +979,10 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			// Assert other expectations
 			expect(mockServiceFactoryInstance.createServices).toHaveBeenCalled()
 			const createdEmbedder = mockServiceFactoryInstance.createServices.mock.results[0].value.embedder
-			expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(createdEmbedder)
+			expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(
+				createdEmbedder,
+				expect.any(AbortSignal),
+			)
 			expect(mockStateManager.setSystemState).toHaveBeenCalledWith(
 				"Error",
 				"embeddings:validation.authenticationFailed",
@@ -802,7 +1060,10 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			// Assert other expectations
 			expect(mockServiceFactoryInstance.createServices).toHaveBeenCalled()
 			const createdEmbedder = mockServiceFactoryInstance.createServices.mock.results[0].value.embedder
-			expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(createdEmbedder)
+			expect(mockServiceFactoryInstance.validateEmbedder).toHaveBeenCalledWith(
+				createdEmbedder,
+				expect.any(AbortSignal),
+			)
 			expect(mockStateManager.setSystemState).toHaveBeenCalledWith(
 				"Error",
 				"embeddings:validation.configurationError",

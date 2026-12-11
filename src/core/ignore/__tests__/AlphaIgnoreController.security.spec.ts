@@ -44,7 +44,7 @@ describe("AlphaIgnoreController Security Tests", () => {
 
 		// By default, setup .alphaignore to exist with some patterns
 		vi.mocked(fs.lstat).mockResolvedValue(Object.create(Stats.prototype) as Stats)
-		mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets/**\n*.log\nprivate/")
+		mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git\nsecrets/**\n*.log\nprivate/"))
 
 		// Create and initialize controller
 		controller = new AlphaIgnoreController(TEST_CWD)
@@ -105,6 +105,27 @@ describe("AlphaIgnoreController Security Tests", () => {
 			)
 		})
 
+		it.each([
+			"Select-String -LiteralPath 'public notes.md' -SimpleMatch -Pattern 'release notes'",
+			"Get-Content 'public notes.md' | Select-String -SimpleMatch -Pattern 'release notes'",
+		])("allows direct and piped searches with ordinary operands: %s", (command) => {
+			expect(controller.validateCommand(command)).toBeUndefined()
+		})
+
+		it.each([
+			["Select-String -LiteralPath README.md -Pattern app.log", "app.log"],
+			["Get-Content README.md | sls -Pattern app.log", "app.log"],
+			["Select-String -Pattern app.log -LiteralPath app.log", "app.log"],
+			["Get-Content app.log | Select-String -Pattern app.log", "app.log"],
+			["Select-String -LiteralPath:private/notes.txt -Pattern app.log", "private/notes.txt"],
+			["Select-String -Pattern -LiteralPath:private/notes.txt", "private/notes.txt"],
+			["Select-String '-Pattern' app.log", "app.log"],
+			["Select-String -- -Pattern app.log", "app.log"],
+			["Select-String -Pattern $(Get-Content app.log) -Path README.md", "app.log"],
+		])("checks ignored operands when the executing command identity is unknown: %s", (command, blocked) => {
+			expect(controller.validateCommand(command)).toBe(blocked)
+		})
+
 		/**
 		 * Tests non-file reading commands
 		 */
@@ -145,7 +166,7 @@ describe("AlphaIgnoreController Security Tests", () => {
 		 */
 		it("should handle path traversal attempts", () => {
 			// Setup complex ignore pattern
-			mockReadFile.mockResolvedValue("secrets/**")
+			mockReadFile.mockResolvedValue(Buffer.from("secrets/**"))
 
 			// Reinitialize controller
 			return controller.initialize().then(() => {
@@ -205,7 +226,8 @@ describe("AlphaIgnoreController Security Tests", () => {
 		 */
 		it("should correctly apply complex patterns to various paths", async () => {
 			// Setup complex patterns - but without negation patterns since they're not reliably handled
-			mockReadFile.mockResolvedValue(`
+			mockReadFile.mockResolvedValue(
+				Buffer.from(`
 # Node modules and logs
 node_modules
 *.log
@@ -224,7 +246,8 @@ dist/
 build/
 ${" ".repeat(8)}
 # Comments and empty lines should be ignored
-      `)
+      `),
+			)
 
 			// Reinitialize controller
 			await controller.initialize()

@@ -117,6 +117,22 @@ describe("apiMessages.readApiMessages", () => {
 			"missing tool input",
 			[{ role: "assistant", content: [{ type: "tool_use", id: "call-1", name: "read_file" }] }],
 		],
+		["missing image source", [{ role: "user", content: [{ type: "image" }] }]],
+		[
+			"incomplete base64 image source",
+			[{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png" } }] }],
+		],
+		[
+			"null tool result part",
+			[
+				{ role: "assistant", content: [{ type: "tool_use", id: "call-1", name: "read_file", input: {} }] },
+				{ role: "user", content: [{ type: "tool_result", tool_use_id: "call-1", content: [null] }] },
+			],
+		],
+		[
+			"tool result image missing its source",
+			[{ role: "user", content: [{ type: "tool_result", tool_use_id: "call-1", content: [{ type: "image" }] }] }],
+		],
 	])("rejects %s in persisted API history", async (_case, messages) => {
 		const taskId = "task-malformed-api"
 		const taskDir = path.join(tmpBaseDir, "tasks", taskId)
@@ -128,6 +144,41 @@ describe("apiMessages.readApiMessages", () => {
 		await expect(readApiMessages({ taskId, globalStoragePath: tmpBaseDir })).rejects.toMatchObject({
 			code: "invalid_messages",
 		})
+		expect(await fs.readFile(filePath, "utf8")).toBe(contents)
+	})
+
+	it("preserves supported media and opaque tool result parts when reading saved history", async () => {
+		const taskId = "task-media-compatibility"
+		const taskDir = path.join(tmpBaseDir, "tasks", taskId)
+		await fs.mkdir(taskDir, { recursive: true })
+		const filePath = path.join(taskDir, "api_conversation_history.json")
+		const messages = [
+			{
+				role: "user",
+				content: [
+					{ type: "image", source: { type: "base64", media_type: "image/png", data: "aW1hZ2U=" } },
+					{ type: "image", source: { type: "url", url: "https://example.invalid/image.png" } },
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "call-1", content: null },
+					{
+						type: "tool_result",
+						tool_use_id: "call-2",
+						content: [
+							{ type: "text", text: "output", metadata: { opaque: true } },
+							{ type: "provider_extension", payload: "opaque" },
+						],
+					},
+				],
+			},
+		]
+		const contents = JSON.stringify(messages)
+		await fs.writeFile(filePath, contents, "utf8")
+
+		await expect(readApiMessages({ taskId, globalStoragePath: tmpBaseDir })).resolves.toEqual(messages)
 		expect(await fs.readFile(filePath, "utf8")).toBe(contents)
 	})
 

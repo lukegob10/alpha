@@ -1,4 +1,5 @@
 import type { CodeIndexSearchResponse, VectorStoreSearchResult } from "./interfaces"
+import type { IndexingState } from "./interfaces/manager"
 import { CODEBASE_INDEX_SEARCH_LIMITS, normalizeCodeIndexSearchMaxResults } from "@alpha-code/types"
 import type { IEmbedder } from "./interfaces/embedder"
 import type { IVectorStore } from "./interfaces/vector-store"
@@ -12,6 +13,10 @@ import { t } from "../../i18n"
 
 const RETRIEVAL_WAIT_MS = 1500
 const SEMANTIC_WAIT_MS = 8000
+
+export function isCodeIndexSearchReady(state: IndexingState): boolean {
+	return state === "Indexed" || state === "Indexing" || state === "Error"
+}
 
 export class CodeIndexSearchService {
 	private readonly pending = new Set<AbortController>()
@@ -42,8 +47,8 @@ export class CodeIndexSearchService {
 		signal?.addEventListener("abort", abort, { once: true })
 		this.pending.add(controller)
 		try {
-			const response = await this.retrieve(query, directoryPrefix, controller)
-			signal?.throwIfAborted()
+			const response = await this.retrieve(query, directoryPrefix, controller.signal)
+			controller.signal.throwIfAborted()
 			return response
 		} finally {
 			signal?.removeEventListener("abort", abort)
@@ -58,13 +63,13 @@ export class CodeIndexSearchService {
 	private async retrieve(
 		query: string,
 		directoryPrefix: string | undefined,
-		controller: AbortController,
+		activeSignal: AbortSignal,
 	): Promise<CodeIndexSearchResponse> {
 		if (!this.configManager.isFeatureEnabled || !this.configManager.isFeatureConfigured) {
 			throw new Error("Code index feature is disabled or not configured.")
 		}
 		const state = this.stateManager.getCurrentStatus().systemStatus
-		if (state !== "Indexed" && state !== "Indexing" && state !== "Error")
+		if (!isCodeIndexSearchReady(state))
 			throw new Error("Code index is not ready for search. Current state: " + state)
 		const maxResults = normalizeCodeIndexSearchMaxResults(this.configManager.currentSearchMaxResults)
 		const minScore = this.configManager.currentSearchMinScore
@@ -94,16 +99,18 @@ export class CodeIndexSearchService {
 			: undefined
 		const started = Date.now()
 		const timeoutReason = new DOMException(t("embeddings:searchTimeout"), "TimeoutError")
-		const timeout = () => controller.abort(timeoutReason)
+		// The retrieval deadline can leave usable evidence; cancellation revokes the entire search.
+		const deadline = new AbortController()
+		const signal = AbortSignal.any([activeSignal, deadline.signal])
+		const timeout = () => deadline.abort(timeoutReason)
 		let timer = setTimeout(timeout, SEMANTIC_WAIT_MS)
 		let localDeadline = false
 		const limitWaiting = () => {
-			if (localDeadline || controller.signal.aborted) return
+			if (localDeadline || signal.aborted) return
 			localDeadline = true
 			clearTimeout(timer)
 			timer = setTimeout(timeout, Math.max(0, started + RETRIEVAL_WAIT_MS - Date.now()))
 		}
-		const signal = controller.signal
 		let current: CurrentSource | undefined
 		const fresh = async () => {
 			if (!this.source) return []
@@ -138,10 +145,7 @@ export class CodeIndexSearchService {
 		} finally {
 			clearTimeout(timer)
 		}
-		const assertActive = () => {
-			if (signal.aborted && signal.reason !== timeoutReason) signal.throwIfAborted()
-		}
-		assertActive()
+		activeSignal.throwIfAborted()
 		// A transient search failure must not change the indexing lifecycle or disable future searches.
 		const matches = channels.map((channel) => (channel.status === "fulfilled" ? channel.value : []))
 		if (channels[2].status === "rejected" && signal.aborted && channels[2].reason === signal.reason)
@@ -175,12 +179,14 @@ export class CodeIndexSearchService {
 			undefined,
 			this.source
 				? (result) => {
-						assertActive()
-						return validatedSource?.accept(result, prefix) ?? Promise.resolve(false)
+						activeSignal.throwIfAborted()
+						return validatedSource
+							? withIndexingCancellation(validatedSource.accept(result, prefix), activeSignal)
+							: Promise.resolve(false)
 					}
 				: undefined,
 		)
-		assertActive()
+		activeSignal.throwIfAborted()
 		if (!packed.results.length && failed?.status === "rejected") throw failed.reason
 		return {
 			results: packed.results,

@@ -161,6 +161,7 @@ type CurrentWorkerPathState =
 
 const artifactString = z.string().regex(/^[^\0]*$/)
 const absoluteArtifactPath = artifactString.refine((value) => path.isAbsolute(value))
+const workerGitReferenceSchema = z.object({ sourceGitCommonDir: absoluteArtifactPath.optional() })
 const relativeArtifactPath = artifactString.refine(
 	(value) =>
 		value.length > 0 &&
@@ -1097,23 +1098,29 @@ export class ManagedSubagentWorktreeService {
 		) {
 			throw new Error("Private worker Git database still owns registered worktrees; cleanup must be retried")
 		}
+		const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+		const unreadableMetadata = (id: string) =>
+			new Error(
+				`Git database retained. Restore unreadable metadata for proposal ${JSON.stringify(id.slice(0, 96))} and retry.`,
+			)
 		for (const id of await fs.readdir(path.join(storagePath, "subagent-change-sets"))) {
 			if (id === artifact.id) continue
-			let other: ManagedWorkerArtifact
+			let value: unknown
 			try {
-				other = JSON.parse(
-					await fs.readFile(await this.artifactFilePath(storagePath, id, "metadata.json", false), "utf8"),
-				) as ManagedWorkerArtifact
+				const metadata = await this.artifactFilePath(storagePath, id, "metadata.json", false)
+				value = JSON.parse(decoder.decode(await fs.readFile(metadata)))
 			} catch (error) {
-				if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") continue
-				throw error
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+				throw unreadableMetadata(id)
 			}
-			if (
-				typeof other?.sourceGitCommonDir === "string" &&
-				(samePath(other.sourceGitCommonDir, artifact.privateGitDir!) ||
-					samePath(other.sourceGitCommonDir, realGitDir)) &&
-				!(["applied", "discarded", "scope_violation"].includes(other.status) && !other.worktreePath)
-			) {
+			// A missing reference is valid in legacy metadata. Unreadable metadata cannot release a database.
+			const reference = workerGitReferenceSchema.safeParse(value)
+			if (!reference.success) throw unreadableMetadata(id)
+			const source = reference.data.sourceGitCommonDir
+			if (!source || (!samePath(source, artifact.privateGitDir) && !samePath(source, realGitDir))) continue
+			const other = managedWorkerArtifactSchema.safeParse(value)
+			if (!other.success || other.data.id !== id) throw unreadableMetadata(id)
+			if (!(["applied", "discarded", "scope_violation"].includes(other.data.status) && !other.data.worktreePath)) {
 				throw new Error("Private worker Git database is retained by another proposal; cleanup must be retried")
 			}
 		}
@@ -1403,7 +1410,9 @@ export class ManagedSubagentWorktreeService {
 				artifact.gitRoot,
 				creation,
 			)
-			await worktreeIncludeService.copyWorktreeIncludeFiles(validated.gitRoot, worktreePath, undefined, creation)
+			await worktreeIncludeService.copyWorktreeIncludeFiles(validated.gitRoot, worktreePath, undefined, creation, {
+				requireComplete: true,
+			})
 			creation?.signal.throwIfAborted()
 			return {
 				artifact,

@@ -43,10 +43,10 @@ export const BatchDeleteTaskDialog = ({
 				<AlertDialogHeader>
 					<AlertDialogTitle>{t("history:deleteTasks")}</AlertDialogTitle>
 					<AlertDialogDescription className="text-vscode-foreground">
-						<div className="mb-2">{t("history:confirmDeleteTasks", { count: taskIds.length })}</div>
-						<div className="text-vscode-editor-foreground bg-vscode-editor-background p-2 rounded text-sm">
-							{t("history:deleteTasksWarning")}
-						</div>
+						<span className="mb-2 block">{t("history:confirmDeleteTasks", { count: taskIds.length })}</span>
+						<span className="block text-vscode-editor-foreground bg-vscode-editor-background p-2 rounded text-sm">
+							{t("history:deleteSubtasksWarning")}
+						</span>
 					</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>
@@ -56,7 +56,7 @@ export const BatchDeleteTaskDialog = ({
 					<AlertDialogAction asChild>
 						<Button variant="destructive" onClick={onDelete}>
 							<span className="codicon codicon-trash mr-1"></span>
-							{t("history:deleteItems", { count: taskIds.length })}
+							{t("history:delete")}
 						</Button>
 					</AlertDialogAction>
 				</AlertDialogFooter>

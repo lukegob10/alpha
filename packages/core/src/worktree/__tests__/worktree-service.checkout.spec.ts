@@ -72,6 +72,20 @@ describe("WorktreeService", () => {
 			expect(branches.remoteBranches).toEqual(["origin/fix-HEAD-resolution"])
 		})
 
+		it("lists only real branch choices when the current checkout is detached", async () => {
+			await git("branch", "-M", "trunk")
+			await git("branch", "feature")
+			await git("config", "branch.sort", "-refname")
+			await git("update-ref", "refs/remotes/origin/release", "HEAD")
+			await git("switch", "--detach")
+
+			expect(await new WorktreeService().getAvailableBranches(repository, true)).toEqual({
+				currentBranch: "",
+				localBranches: ["trunk", "feature"],
+				remoteBranches: ["origin/release"],
+			})
+		})
+
 		it("enumerates worktrees only when filtering their checked-out branches", async () => {
 			const service = new WorktreeService()
 			const listWorktrees = vi.spyOn(service, "listWorktrees")

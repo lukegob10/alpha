@@ -212,6 +212,48 @@ describe("custom instruction assembly discovery", () => {
 		expect(prompt.match(/^.*nested rule$/gm)).toEqual(["first nested rule", "second nested rule"])
 	})
 
+	it("bounds file I/O across mode and generic rule directories while preserving their order", async () => {
+		const names = Array.from({ length: 32 }, (_, index) => `fixture-rule-${String(index).padStart(2, "0")}`)
+		const reverseNames = [...names].reverse()
+		for (const rules of ["rules", "rules-code"]) {
+			for (const name of reverseNames) {
+				await write(`workspace/.alpha/${rules}/nested/${name}.md`, `${rules} ${name}`)
+			}
+		}
+
+		const isRule = (filePath: unknown) => /^fixture-rule-\d+\.md$/.test(path.basename(String(filePath)))
+		let active = 0
+		let peak = 0
+		async function track<T>(operation: () => Promise<T>): Promise<T> {
+			active++
+			peak = Math.max(peak, active)
+			try {
+				// Let all operations admitted in this turn start before settling any of them.
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				return await operation()
+			} finally {
+				active--
+			}
+		}
+		const stat = fs.stat.bind(fs)
+		const readFile = fs.readFile.bind(fs)
+		vi.spyOn(fs, "stat").mockImplementation((...args: Parameters<typeof fs.stat>) =>
+			isRule(args[0]) ? track(() => stat(...args)) : stat(...args),
+		)
+		vi.spyOn(fs, "readFile").mockImplementation((...args: Parameters<typeof fs.readFile>) =>
+			isRule(args[0]) ? track(() => readFile(...args)) : readFile(...args),
+		)
+
+		const prompt = await assemble(false, false)
+
+		expect(peak).toBeGreaterThan(0)
+		expect(peak).toBeLessThanOrEqual(16)
+		expect(prompt.match(/^rules(?:-code)? fixture-rule-\d+$/gm)).toEqual([
+			...names.map((name) => `rules-code ${name}`),
+			...names.map((name) => `rules ${name}`),
+		])
+	})
+
 	it("shares discovery without requiring a mode or live agent sources", async () => {
 		const prompt = await addCustomInstructions("", "", cwd, "", {
 			settings: {

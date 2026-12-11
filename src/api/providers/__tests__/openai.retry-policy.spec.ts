@@ -1,3 +1,4 @@
+import { Stream } from "openai/streaming"
 import { OpenAiHandler } from "../openai"
 
 const { responsesCreate } = vi.hoisted(() => ({ responsesCreate: vi.fn() }))
@@ -17,10 +18,9 @@ describe("OpenAI Responses overload retry advice", () => {
 
 	afterEach(() => vi.restoreAllMocks())
 
-	// Codex 5a7353f0401b970c44cf7d428ef23d74f3c366d5 (2026-10-30):
-	// codex-api/src/sse/responses_error_tests.rs requires structured advice for both codes.
+	// Codex 6801507507, protocol/src/error.rs: both capacity errors use server-directed retries.
 	describe.each(["server_is_overloaded", "policy_capacity_unavailable"])("%s", (code) => {
-		describe.each(["nonstreaming", "failed-event", "error-event"])("%s", (transport) => {
+		describe.each(["nonstreaming", "failed-event", "error-event", "sdk-error-event"])("%s", (transport) => {
 			it.each([
 				{ name: "absent headers", headers: undefined, retryAfterMs: undefined },
 				{ name: "empty headers", headers: {}, retryAfterMs: undefined },
@@ -31,15 +31,20 @@ describe("OpenAI Responses overload retry advice", () => {
 				const error = { code, message: "Capacity unavailable. Try again in 12 seconds.", headers }
 				const response = { id: "resp_overload", status: "failed", error }
 				const event =
-					transport === "error-event" ? { type: "error", error } : { type: "response.failed", response }
+					transport === "failed-event" ? { type: "response.failed", response } : { type: "error", error }
 				responsesCreate.mockResolvedValueOnce(
 					transport === "nonstreaming"
 						? response
-						: {
-								async *[Symbol.asyncIterator]() {
-									yield event
+						: transport === "sdk-error-event"
+							? Stream.fromSSEResponse(
+									new Response(`data: ${JSON.stringify(event)}\n\n`),
+									new AbortController(),
+								)
+							: {
+									async *[Symbol.asyncIterator]() {
+										yield event
+									},
 								},
-							},
 				)
 				const handler = new OpenAiHandler({
 					openAiApiKey: "fixture-key",

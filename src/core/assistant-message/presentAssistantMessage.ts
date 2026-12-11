@@ -82,9 +82,13 @@ async function presentAssistantMessageContent(alphaTask: Task, options: PresentA
 			if (options.previewEpoch === undefined) {
 				await alphaTask.say(block.type, visibleText, undefined, partial)
 			} else {
+				const { id, phase, outputIndex } = (block.type === "text" && block.source) || {}
 				await alphaTask.say(block.type, visibleText, undefined, partial, undefined, undefined, {
 					previewEpoch: options.previewEpoch,
 					previewMessageTs,
+					...(id !== undefined || phase !== undefined || outputIndex !== undefined
+						? { assistantMessage: { id, phase, outputIndex } }
+						: {}),
 					onCreated: (message) => {
 						block.previewMessageTs = message.ts
 					},

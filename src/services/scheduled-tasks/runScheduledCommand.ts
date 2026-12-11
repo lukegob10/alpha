@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 
+import { delayWithAbort } from "../../core/agent/AgentRetryPolicy"
 import { terminateProcessTree } from "../../utils/processTree"
 
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
@@ -38,10 +39,11 @@ export async function runScheduledCommand(command: string, options: CommandOptio
 		let stopRequested = false
 		let closed = false
 		let closeTimer: ReturnType<typeof setTimeout> | undefined
+		const timeout = new AbortController()
 		const finish = () => {
 			if (settled) return
 			settled = true
-			clearTimeout(timeout)
+			timeout.abort()
 			if (closeTimer) clearTimeout(closeTimer)
 			options.signal.removeEventListener("abort", cancel)
 			child.stdout?.removeListener("data", collectStdout)
@@ -64,7 +66,7 @@ export async function runScheduledCommand(command: string, options: CommandOptio
 			// Latch the outcome before tree termination can trigger late successful close events.
 			stopRequested = true
 			failure = reason
-			clearTimeout(timeout)
+			timeout.abort()
 			stopping = terminateProcessTree(child.pid ? [child.pid] : [], {
 				detachedProcessGroup: process.platform !== "win32" ? child.pid : undefined,
 				graceful: true,
@@ -90,7 +92,10 @@ export async function runScheduledCommand(command: string, options: CommandOptio
 			finishStop()
 		}
 		const cancel = () => stop(new Error("Command aborted during shutdown"))
-		const timeout = setTimeout(() => stop(new Error("Command timed out")), options.timeoutMs)
+		void delayWithAbort(options.timeoutMs, timeout.signal).then(
+			() => stop(new Error("Command timed out")),
+			() => undefined,
+		)
 		const collect = (chunks: Buffer[], chunk: Buffer, retainedBytes: number): number => {
 			if (settled || failure || chunk.length === 0) return retainedBytes
 			if (chunk.length > MAX_OUTPUT_BYTES - retainedBytes) {

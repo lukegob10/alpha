@@ -41,9 +41,6 @@ class DetachedOutputProcess extends BaseTerminalProcess {
 	continue(): void {
 		this.emit("continue")
 	}
-	hasUnretrievedOutput(): boolean {
-		return this.lastRetrievedIndex < this.fullOutput.length
-	}
 	protected getUnretrievedOutputRange(maxCharacters: number) {
 		const endIndex = this.safeOutputRangeEnd(
 			Math.min(this.fullOutput.length, this.lastRetrievedIndex + maxCharacters),

@@ -1,4 +1,4 @@
-import { assertNativeVertexSettings } from "./utils/native-vertex-settings"
+import { assertNativeVertexSettings, getNativeVertexGoogleAuthOptions } from "./utils/native-vertex-settings"
 import type { Anthropic } from "@anthropic-ai/sdk"
 import {
 	GoogleGenAI,
@@ -9,7 +9,6 @@ import {
 	type GroundingMetadata,
 	FunctionCallingConfigMode,
 } from "@google/genai"
-import type { JWTInput } from "google-auth-library"
 
 import {
 	type ModelInfo,
@@ -20,7 +19,6 @@ import {
 	MAX_GEMINI_RESPONSE_CHARACTERS,
 	type GeminiResponse,
 } from "@alpha-code/types"
-import { safeJsonParse } from "@alpha-code/core"
 
 import { DEFAULT_HYBRID_REASONING_MODEL_MAX_TOKENS, type ApiHandlerOptions } from "../../shared/api"
 
@@ -141,6 +139,12 @@ function getGeminiStopReason(response: GenerateContentResponse): string | undefi
 	return finishReason && finishReason !== "UNSPECIFIED" ? finishReason : undefined
 }
 
+function geminiTokenCount(value: unknown, maximum = Number.MAX_SAFE_INTEGER): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= maximum
+		? value
+		: undefined
+}
+
 function createGeminiOutcome(
 	finishReason: string | undefined,
 	semanticOutputObserved: boolean,
@@ -163,7 +167,7 @@ function createGeminiOutcome(
 		status: reason ? "incomplete" : "completed",
 		terminal,
 		semanticOutputObserved,
-		...(reason ? { reason, retryable: !terminal && !semanticOutputObserved } : {}),
+		...(reason ? { reason, retryable: !terminal } : {}),
 		requestId: metadata?.requestId,
 		attemptId: metadata?.attemptId,
 	})
@@ -214,6 +218,7 @@ type GeminiTransport = { provider: "vertex" } | { provider: "gemini"; apiKey: st
 export abstract class GeminiTransportHandler extends BaseProvider implements SingleCompletionHandler {
 	protected options: ApiHandlerOptions
 	readonly streamCapabilities = { lifecycle: true, cancellation: true } as const
+	readonly supportsAllowedFunctionNames = true
 	private readonly transportProvider: GeminiTransport["provider"]
 
 	private client: GoogleGenAI
@@ -238,24 +243,13 @@ export abstract class GeminiTransportHandler extends BaseProvider implements Sin
 		assertNativeVertexSettings(options)
 		const project = this.getConfiguredProjectId() ?? "not-provided"
 		const location = this.getConfiguredLocation() ?? "not-provided"
-
-		this.client = this.options.vertexJsonCredentials
-			? new GoogleGenAI({
-					vertexai: true,
-					project,
-					location,
-					googleAuthOptions: {
-						credentials: safeJsonParse<JWTInput>(this.options.vertexJsonCredentials, undefined),
-					},
-				})
-			: this.options.vertexKeyFile
-				? new GoogleGenAI({
-						vertexai: true,
-						project,
-						location,
-						googleAuthOptions: { keyFile: this.options.vertexKeyFile },
-					})
-				: new GoogleGenAI({ vertexai: true, project, location })
+		const googleAuthOptions = getNativeVertexGoogleAuthOptions(options)
+		this.client = new GoogleGenAI({
+			vertexai: true,
+			project,
+			location,
+			...(googleAuthOptions && { googleAuthOptions }),
+		})
 	}
 
 	private getConfiguredProjectId(): string | undefined {
@@ -557,23 +551,35 @@ export abstract class GeminiTransportHandler extends BaseProvider implements Sin
 		let pendingUsage: ApiStreamUsageChunk | undefined
 		const captureUsage = (usage: GenerateContentResponseUsageMetadata | undefined) => {
 			if (!usage) return
-			const inputTokens = usage.promptTokenCount ?? 0
-			const candidateTokens = usage.candidatesTokenCount ?? 0
-			const cacheReadTokens = usage.cachedContentTokenCount
-			const reasoningTokens = usage.thoughtsTokenCount
+			const inputTokens = geminiTokenCount(usage.promptTokenCount)
+			const candidateTokens = geminiTokenCount(usage.candidatesTokenCount)
+			const cacheReadTokens = geminiTokenCount(usage.cachedContentTokenCount, inputTokens)
+			const reasoningTokens = geminiTokenCount(usage.thoughtsTokenCount)
+			const outputTokens = geminiTokenCount((candidateTokens ?? 0) + (reasoningTokens ?? 0))
+			// Partial snapshots retain usable counters. Only verified totals can drive provider usage hooks and cost.
+			const complete =
+				inputTokens !== undefined &&
+				candidateTokens !== undefined &&
+				outputTokens !== undefined &&
+				Number.isSafeInteger(inputTokens + outputTokens) &&
+				(usage.cachedContentTokenCount === undefined || cacheReadTokens !== undefined) &&
+				(usage.thoughtsTokenCount === undefined || reasoningTokens !== undefined)
 			pendingUsage = {
 				type: "usage",
-				inputTokens,
-				outputTokens: candidateTokens + (reasoningTokens ?? 0),
+				usageSource: complete ? "provider" : "unknown",
+				inputTokens: inputTokens ?? 0,
+				outputTokens: outputTokens ?? 0,
 				cacheReadTokens,
-				reasoningTokens,
-				totalCost: this.calculateCost({
-					info,
-					inputTokens,
-					outputTokens: candidateTokens,
-					cacheReadTokens,
-					reasoningTokens,
-				}),
+				reasoningTokens: outputTokens !== undefined ? reasoningTokens : undefined,
+				totalCost: complete
+					? this.calculateCost({
+							info,
+							inputTokens,
+							outputTokens: candidateTokens,
+							cacheReadTokens,
+							reasoningTokens,
+						})
+					: undefined,
 			}
 		}
 		const takeUsage = () => {

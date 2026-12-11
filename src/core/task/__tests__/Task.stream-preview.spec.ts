@@ -229,6 +229,33 @@ afterEach(async () => {
 })
 
 describe("Task streaming text previews", () => {
+	it("keeps distinct provider messages through final promotion and transcript reload", async () => {
+		const fixture = await harness(async function* (_attempt, task) {
+			yield { type: "text", id: "first", outputIndex: 0, text: "First" }
+			yield { type: "text", outputIndex: 0, text: " result." }
+			await task["streamingPreviewQueue"]
+			yield { type: "text", id: "last", outputIndex: 1, phase: "final_answer", text: "Second result." }
+			await task["streamingPreviewQueue"]
+			yield { type: "message_metadata", id: "first", outputIndex: 0, phase: "partial_answer" }
+			yield createApiStreamOutcome({ status: "completed", semanticOutputObserved: true })
+		})
+		vi.mocked(fixture.task.presentCompletionResult).mockRestore()
+		await fixture.run()
+
+		for (const messages of [fixture.task.alphaMessages, await fixture.uiHistory()]) {
+			const rows = messages.filter((message) => message.say === "text" || message.say === "completion_result")
+			expect(rows.map(({ say, text }) => [say, text])).toEqual([
+				["text", "First result."],
+				["completion_result", "Second result."],
+			])
+			expect(rows.map((row) => row.partial)).toEqual([false, false])
+			expect(rows.map((row) => row.assistantMessage)).toEqual([
+				{ id: "first", outputIndex: 0, phase: "partial_answer" },
+				{ id: "last", outputIndex: 1, phase: "final_answer" },
+			])
+		}
+	})
+
 	it("keeps the same thinking row across empty text and a metadata-only thinking part", async () => {
 		const first = "I"
 		const rest = " should check the result."

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react"
 import { useEvent } from "react-use"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
-import type { ExtensionMessage } from "@alpha-code/types"
+import { nativeChatInputTargetSchema, type ExtensionMessage } from "@alpha-code/types"
 
 import TranslationProvider from "./i18n/TranslationContext"
 
@@ -14,6 +14,7 @@ import ChatView, { ChatViewRef } from "./components/chat/ChatView"
 import ChatToolbar from "./components/chat/ChatToolbar"
 import { chatToolbarActions } from "./components/chat/chatToolbarActions"
 import type { SettingsViewRef } from "./components/settings/SettingsView"
+import type { ScheduledTaskTarget } from "./components/scheduled-tasks/ScheduledTasksView"
 import WelcomeView from "./components/welcome/WelcomeViewProvider"
 import { CheckpointRestoreDialog } from "./components/chat/CheckpointRestoreDialog"
 import { DeleteMessageDialog, EditMessageDialog } from "./components/chat/MessageModificationConfirmationDialog"
@@ -90,7 +91,7 @@ const App = () => {
 	const [showAnnouncement, setShowAnnouncement] = useState(false)
 	const [tab, setTab] = useState<Exclude<Tab, "history">>("chat")
 	const [historyFocusRequest, setHistoryFocusRequest] = useState(0)
-	const [scheduledTaskTargetId, setScheduledTaskTargetId] = useState<string | undefined>(undefined)
+	const [scheduledTaskTarget, setScheduledTaskTarget] = useState<ScheduledTaskTarget>()
 
 	const [deleteMessageDialogState, setDeleteMessageDialogState] = useState<DeleteMessageDialogState>({
 		isOpen: false,
@@ -141,6 +142,22 @@ const App = () => {
 
 	const settingsRef = useRef<SettingsViewRef>(null)
 	const chatViewRef = useRef<ChatViewRef>(null)
+	const [worktreeDraftRequestId, setWorktreeDraftRequestId] = useState<string>()
+
+	useEffect(() => {
+		if (!didHydrateState || !worktreeDraftRequestId) return
+		setWorktreeDraftRequestId(undefined)
+		const respond = (accepted: boolean) => {
+			vscode.postMessage({ type: "worktreeDraftDecision", requestId: worktreeDraftRequestId, accepted })
+		}
+		if (!chatViewRef.current) respond(false)
+		else if (settingsRef.current)
+			settingsRef.current.checkUnsaveChanges(
+				() => respond(true),
+				() => respond(false),
+			)
+		else respond(true)
+	}, [didHydrateState, worktreeDraftRequestId])
 
 	const navigateToTab = useCallback((newTab: Tab) => {
 		if (newTab === "history") {
@@ -152,11 +169,11 @@ const App = () => {
 	}, [])
 
 	const switchTab = useCallback(
-		(newTab: Tab, section?: string, scheduledTaskId?: string) => {
+		(newTab: Tab, section?: string, taskTarget?: ScheduledTaskTarget) => {
 			const navigate = () => {
 				const targetTab = resolveSettingsUtilityTab(newTab, section)
 				setCurrentSection(targetTab === "settings" ? section : undefined)
-				if (targetTab === "scheduledTasks") setScheduledTaskTargetId(scheduledTaskId)
+				if (targetTab === "scheduledTasks") setScheduledTaskTarget(taskTarget)
 				navigateToTab(targetTab)
 			}
 			if (settingsRef.current?.checkUnsaveChanges) {
@@ -183,6 +200,11 @@ const App = () => {
 		(e: MessageEvent) => {
 			const message: ExtensionMessage = e.data
 
+			if (message.type === "requestWorktreeDraft" && typeof message.requestId === "string") {
+				setWorktreeDraftRequestId(message.requestId)
+				return
+			}
+
 			if (message.type === "action" && message.action) {
 				if (message.action === "newChatButtonClicked") {
 					startNewChat()
@@ -191,9 +213,13 @@ const App = () => {
 					if (!targetTab) return
 					const targetSection =
 						typeof message.values?.section === "string" ? message.values.section : undefined
-					const scheduledTaskId =
-						typeof message.values?.scheduledTaskId === "string" ? message.values.scheduledTaskId : undefined
-					switchTab(targetTab, targetSection, scheduledTaskId)
+					const taskId = message.values?.scheduledTaskId
+					const runId = message.values?.scheduledTaskRunId
+					const taskTarget =
+						typeof taskId === "string" && taskId
+							? { taskId, runId: typeof runId === "string" ? runId : undefined }
+							: undefined
+					switchTab(targetTab, targetSection, taskTarget)
 				} else {
 					// Handle other actions using the mapping
 					const newTab = tabsByMessageAction[message.action]
@@ -237,17 +263,39 @@ const App = () => {
 				})
 			}
 
-			if (message.type === "acceptInput") {
-				chatViewRef.current?.acceptInput()
+			const chatButton =
+				message.type === "invoke" &&
+				(message.invoke === "primaryButtonClick" || message.invoke === "secondaryButtonClick")
+					? message.invoke
+					: undefined
+			if (
+				(message.type === "acceptInput" || chatButton) &&
+				tab === "chat" &&
+				!deleteMessageDialogState.isOpen &&
+				!editMessageDialogState.isOpen
+			) {
+				const target = nativeChatInputTargetSchema.safeParse(message.nativeChatInputTarget)
+				if (target.success) {
+					if (!chatButton) chatViewRef.current?.acceptInput(target.data)
+					else chatViewRef.current?.pressButton(chatButton, target.data)
+				}
 			}
 			if (message.type === "sendAndSteer") {
 				chatViewRef.current?.sendAndSteer(message.taskId)
 			}
-			if (message.type === "steerNextQueuedMessage") {
-				chatViewRef.current?.steerNextQueuedMessage(message.taskId)
+			if (message.type === "steerNextQueuedMessage" && message.taskId && message.expectedTurnId) {
+				chatViewRef.current?.steerNextQueuedMessage(message.taskId, message.expectedTurnId)
 			}
 		},
-		[switchTab, navigateToTab, startNewChat, currentTaskId],
+		[
+			switchTab,
+			navigateToTab,
+			startNewChat,
+			currentTaskId,
+			tab,
+			deleteMessageDialogState.isOpen,
+			editMessageDialogState.isOpen,
+		],
 	)
 
 	useEvent("message", onMessage)
@@ -341,10 +389,7 @@ const App = () => {
 								/>
 							)}
 							{tab === "scheduledTasks" && (
-								<ScheduledTasksView
-									onDone={() => switchTab("chat")}
-									targetTaskId={scheduledTaskTargetId}
-								/>
+								<ScheduledTasksView onDone={() => switchTab("chat")} target={scheduledTaskTarget} />
 							)}
 							{tab === "worktrees" && <WorktreesManagerView onDone={() => switchTab("chat")} />}
 							{tab === "about" && <AboutView onDone={() => switchTab("chat")} />}

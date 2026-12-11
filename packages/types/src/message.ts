@@ -19,6 +19,7 @@ import {
 import { subagentStopReasonSchema, subagentUsageSchema } from "./subagent-orchestration.js"
 import { asyncUserInputDataSchema, userInputResponseDataSchema } from "./followup.js"
 import { agentRunIdSchema, agentTurnIdSchema, agentTurnTerminalStatusSchema } from "./agent-lifecycle.js"
+import { assistantMessageMetadataSchema } from "./agent-response.js"
 
 /**
  * AlphaAsk
@@ -568,6 +569,8 @@ export const alphaMessageSchema = z
 	.object({
 		/** Absent in older saved transcripts; disclosure choices remain local to the webview. */
 		turn: alphaMessageTurnSchema.optional(),
+		/** Provider text item displayed in this row. Opaque provider data stays in API history. */
+		assistantMessage: assistantMessageMetadataSchema.pick({ id: true, phase: true, outputIndex: true }).optional(),
 		/** Associates completed command output with its approval message when a batch runs concurrently. */
 		commandExecutionId: z.string().optional(),
 		/** Canonical call that owns a tool approval row, including serial preflight/replay. */

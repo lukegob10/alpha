@@ -51,6 +51,11 @@ export const htmlDocumentTargetSchema = z
 	.strict()
 export type HtmlDocumentTarget = z.infer<typeof htmlDocumentTargetSchema>
 
+export const htmlDocumentRestoreTargetSchema = htmlDocumentTargetSchema.extend({
+	// Older persisted previews did not record the effective workspace root.
+	workspaceRootUri: z.string().min(1).max(8192).optional(),
+})
+
 /** This parses an explicit action, never an ordinary HTML/file link. Host scopes the URI. */
 export function parseHtmlDocumentLink(value: unknown): HtmlDocumentTarget | undefined {
 	if (typeof value !== "string" || value.length > 12000) return undefined

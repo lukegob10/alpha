@@ -54,6 +54,7 @@ const createProvider = (entries: ProviderSettingsEntry[], selected = valid.name)
 	})
 	const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 		context: { secrets: {} },
+		currentView: { type: "task", taskId: task.taskId },
 		contextProxy: {
 			getValues: () => state,
 			getValue: (key: keyof typeof state) => state[key],
@@ -217,6 +218,29 @@ describe("durable saved profile deletion", () => {
 		expect(updateTask).not.toHaveBeenCalled()
 		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("Failed to load"))
 		expect(post).toHaveBeenCalledOnce()
+	})
+
+	it("keeps a committed delete successful and publishes the replacement to healthy peers", async () => {
+		const { provider, deleteConfig } = createProvider([valid, replacement])
+		const affectedPeer = createProvider([valid, replacement])
+		const healthyPeer = createProvider([valid, replacement])
+		Object.assign(provider, { getHostProviders: () => [provider, affectedPeer.provider, healthyPeer.provider] })
+		affectedPeer.post.mockRejectedValueOnce(new Error("private endpoint and key"))
+
+		await expect(provider.deleteProviderProfile(valid)).resolves.toBeUndefined()
+
+		expect(deleteConfig).toHaveBeenCalledExactlyOnceWith(valid.name, { expectedId: valid.id })
+		expect(affectedPeer.provider.log).toHaveBeenCalledExactlyOnceWith(
+			"[ProviderProfileDelete] state_publication_failed",
+		)
+		expect(healthyPeer.post).toHaveBeenCalledOnce()
+		expect(healthyPeer.state).toMatchObject({
+			currentApiConfigName: replacement.name,
+			listApiConfigMeta: [replacement],
+		})
+		expect(vscode.window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining("Failed to load"),
+		)
 	})
 
 	it("does not project replacement B if the durable deletion fails", async () => {

@@ -36,6 +36,9 @@ describe("before-run notifications remain advisory", () => {
 
 	beforeEach(() => {
 		originalFolders = vscode.workspace.workspaceFolders
+		vi.spyOn(ScheduledTaskStore.prototype, "initialize").mockResolvedValue(undefined)
+		vi.spyOn(ScheduledTaskStore.prototype, "acquireOwnerLease").mockResolvedValue(async () => undefined)
+		vi.spyOn(ScheduledTaskStore.prototype, "watchChanges").mockResolvedValue(() => undefined)
 	})
 
 	afterEach(() => {

@@ -245,9 +245,9 @@ export class HttpEmbedder implements IEmbedder {
 		}
 		throw new Error(t("embeddings:validation.invalidResponse"))
 	}
-	async validateConfiguration(): Promise<{ valid: boolean; error?: string }> {
+	async validateConfiguration(signal?: AbortSignal): Promise<{ valid: boolean; error?: string }> {
 		return withValidationErrorHandling(async () => {
-			await this.createEmbeddings(["test"])
+			await this.createEmbeddings(["test"], undefined, undefined, signal)
 			return { valid: true }
 		}, this.provider)
 	}

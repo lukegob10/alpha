@@ -134,6 +134,25 @@ describe("AgentTurnEngine committed stream recovery", () => {
 	)
 
 	it.each(["commitResponse", "onStepComplete"] as const)(
+		"admits history recovery after %s succeeds with diagnostic metadata",
+		async (phase) => {
+			const { host, partial, completed } = fixture()
+			vi.mocked(host[phase]!).mockResolvedValueOnce({ status: "completed", error: new Error("Diagnostic note") })
+			vi.mocked(host.selectRecovery!).mockResolvedValue({ nextInput: "committed-history" })
+
+			const outcome = await new AgentTurnEngine(host).run("initial")
+
+			expect(host.selectRecovery).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ response: partial }),
+				1,
+				{ status: "failed", reason: originalError.message, error: originalError },
+			)
+			expect(outcome).toMatchObject({ status: "completed", steps: 2, response: completed })
+			expect(host.executeEffects).toHaveBeenCalledOnce()
+		},
+	)
+
+	it.each(["commitResponse", "onStepComplete"] as const)(
 		"does not retry when %s reports a second terminal failure",
 		async (phase) => {
 			const { host, partial } = fixture()

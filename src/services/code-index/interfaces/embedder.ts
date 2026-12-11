@@ -23,7 +23,7 @@ export interface IEmbedder {
 	 * Validates the embedder configuration by testing connectivity and credentials.
 	 * @returns Promise resolving to validation result with success status and optional error message
 	 */
-	validateConfiguration(): Promise<{ valid: boolean; error?: string }>
+	validateConfiguration(signal?: AbortSignal): Promise<{ valid: boolean; error?: string }>
 
 	get embedderInfo(): EmbedderInfo
 }

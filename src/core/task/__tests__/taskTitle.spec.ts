@@ -89,6 +89,20 @@ describe("automatic task titles", () => {
 		expect(handler.dispose).toHaveBeenCalledOnce()
 	})
 
+	it("uses the request-based fallback when the provider reports a completed sample that needs follow-up", async () => {
+		const handler = createHandler([
+			{ type: "text", text: "Update the" },
+			{ type: "outcome", status: "completed", terminal: true, requiresContinuation: true },
+		])
+		Object.assign(handler, { streamCapabilities: { cancellation: true, lifecycle: true } })
+		const request = "Could you please fix chat naming?"
+
+		const generated = await generateTaskTitle(handler, "title-task", request, new AbortController().signal)
+
+		expect(generated ?? fallbackTaskTitle(request)).toBe("Fix chat naming")
+		expect(handler.dispose).toHaveBeenCalledOnce()
+	})
+
 	it.each([
 		[true, undefined],
 		[false, "Partial title"],

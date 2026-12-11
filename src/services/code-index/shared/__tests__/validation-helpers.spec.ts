@@ -51,8 +51,36 @@ describe("embedding validation error contracts", () => {
 		expect(result.message).toBe("Failed to create embeddings after 3 attempts: HTTP 503 - Service overloaded")
 	})
 
-	it("provides credential guidance for authentication failures", () => {
-		const result = formatEmbeddingError(Object.assign(new Error("Invalid credential"), { status: 401 }), 1)
+	it.each([{ code: "429" }, { statusCode: 429 }])("retains a rate-limit status from %o", async (fields) => {
+		const error = Object.assign(new Error("Quota exhausted"), fields)
+		expect(formatEmbeddingError(error, 3).message).toBe(
+			"Failed to create embeddings after 3 attempts: HTTP 429 - Quota exhausted",
+		)
+		const result = await withValidationErrorHandling(async () => {
+			throw error
+		}, "vertex")
+		expect(result.error).toContain("not available")
+	})
+
+	it("preserves the HTTP response status over an SDK code for diagnostics", () => {
+		const error = Object.assign(new Error("Invalid credential"), { response: { status: 401 }, code: 503 })
+		expect(formatEmbeddingError(error, 1).message).toContain("Authentication failed")
+	})
+
+	it("retains status diagnostics from a legacy message", async () => {
+		const result = await withValidationErrorHandling(async () => {
+			throw new Error("HTTP 404: Deployment missing")
+		}, "vertex")
+		expect(result.error).toContain("Invalid API endpoint")
+	})
+
+	it("retains a status exposed only when the provider error is serialized", () => {
+		const error = Object.assign(new Error("Invalid credential"), { toJSON: () => ({ status: 401 }) })
+		expect(formatEmbeddingError(error, 1).message).toContain("Authentication failed")
+	})
+
+	it.each([401, "401"])("provides credential guidance for authentication status %j", (status) => {
+		const result = formatEmbeddingError(Object.assign(new Error("Invalid credential"), { status }), 1)
 
 		expect(result.message).toContain("Authentication failed")
 		expect(result.message).toContain("API key")

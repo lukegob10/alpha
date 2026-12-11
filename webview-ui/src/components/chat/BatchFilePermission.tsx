@@ -9,7 +9,7 @@ interface FilePermissionItem {
 	path: string
 	lineSnippet?: string
 	isOutsideWorkspace?: boolean
-	key: string
+	key?: string
 	content?: string // full path
 }
 

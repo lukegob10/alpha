@@ -41,6 +41,67 @@ function renderRows(messages: AlphaMessage[]) {
 }
 
 describe("compact activity steps", () => {
+	it("renders a saved user plan edit as a read-only notice without scheduling repeated updates", () => {
+		let commits = 0
+		render(
+			<ExtensionStateContextProvider>
+				<React.Profiler
+					id="saved-plan-edit"
+					onRender={() => {
+						if (++commits > 4) throw new Error("Saved plan edit committed five times without new input")
+					}}>
+					<Row
+						message={{
+							ts: 1,
+							type: "say",
+							say: "user_edit_todos",
+							text: JSON.stringify({ tool: "updateTodoList", todos: [] }),
+						}}
+					/>
+				</React.Profiler>
+			</ExtensionStateContextProvider>,
+		)
+		expect(screen.getByText("chat:todo.userEditTitle")).toBeVisible()
+		expect(screen.getByText("chat:todo.userEditLabel")).toBeVisible()
+		expect(screen.queryByRole("button")).toBeNull()
+		expect(commits).toBe(1)
+	})
+
+	it.each([
+		{ tool: "appliedDiff", path: "src/app.ts", content: 123 },
+		{ tool: "appliedDiff", batchDiffs: [{ path: "src/app.ts", content: 123 }] },
+		{ tool: "listFilesTopLevel", batchDirs: "src" },
+		{ tool: "readFile", batchFiles: [null] },
+		{ tool: "updateTodoList", todos: {} },
+		{ tool: "updateTodoList", todos: [null] },
+	])("keeps the transcript usable with invalid $tool presentation data", (payload) => {
+		renderRows([
+			{ ts: 1, type: "say", say: "text", text: "Message before the tool row." },
+			toolMessage(payload, 2),
+			{ ts: 3, type: "say", say: "text", text: "Message after the tool row." },
+		])
+
+		expect(screen.getByText("Message before the tool row.")).toBeVisible()
+		expect(screen.getByText("Message after the tool row.")).toBeVisible()
+	})
+
+	it("displays a historical todo with optional metadata after a malformed todo update", () => {
+		const malformed = toolMessage({ tool: "updateTodoList", todos: [null] }, 1)
+		const current = toolMessage({ tool: "updateTodoList", todos: [{ content: "Review the patch" }] }, 2)
+		const { container } = renderRows([current])
+		act(() =>
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: { type: "state", state: { alphaMessages: [malformed, current] } },
+				}),
+			),
+		)
+		const todo = container.querySelector<HTMLElement>("[data-todo-changes]")
+		expect(todo).not.toBeNull()
+		fireEvent.click(screen.getByRole("button", { expanded: false }))
+		expect(screen.getByText("Review the patch")).toBeVisible()
+	})
+
 	it.each<{
 		message: AlphaMessage
 		facet: ChatRowDisclosureFacet

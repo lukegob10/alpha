@@ -51,8 +51,10 @@ function fileChangeEntry(
 		isRecord(stats) &&
 		typeof stats.added === "number" &&
 		typeof stats.removed === "number" &&
-		Number.isFinite(stats.added) &&
-		Number.isFinite(stats.removed)
+		Number.isSafeInteger(stats.added) &&
+		stats.added >= 0 &&
+		Number.isSafeInteger(stats.removed) &&
+		stats.removed >= 0
 			? { added: stats.added, removed: stats.removed }
 			: undefined
 	return {
@@ -65,7 +67,7 @@ function fileChangeEntry(
 	}
 }
 
-const fileChangePayload = createMessagePayloadSelector((payload): FileChangePayload | undefined => {
+const selectFileChangePayload = createMessagePayloadSelector((payload): FileChangePayload | undefined => {
 	if (
 		typeof payload?.tool !== "string" ||
 		!FILE_EDIT_TOOLS.has(payload.tool) ||
@@ -99,6 +101,13 @@ const fileChangePayload = createMessagePayloadSelector((payload): FileChangePayl
 	})
 	return { entries, previewContent: isBatch ? undefined : stringField(payload.content) }
 })
+
+function fileChangePayload(message: AlphaMessage): FileChangePayload | undefined {
+	if (!message.text || message.partial) return undefined
+	const completedTool = message.type === "say" && message.say === "tool"
+	const answeredPreview = message.type === "ask" && message.ask === "tool" && message.isAnswered
+	return completedTool || answeredPreview ? selectFileChangePayload(message) : undefined
+}
 
 interface FileChangeCandidate {
 	entry: FileChangeEntry
@@ -149,19 +158,13 @@ export function fileChangesFromMessages(messages: AlphaMessage[] | undefined): F
 	const candidates: FileChangeCandidate[] = []
 
 	for (const msg of messages) {
-		const isSayTool = msg.type === "say" && msg.say === "tool"
-		const isAskTool = msg.type === "ask" && msg.ask === "tool"
-		if ((!isSayTool && !isAskTool) || !msg.text || msg.partial) continue
-		if (isAskTool && !msg.isAnswered) continue
-
 		const tool = fileChangePayload(msg)
 		if (!tool) continue
-		const source = isSayTool ? "say" : "ask"
 		for (const entry of tool.entries) {
 			candidates.push({
 				entry: { ...entry, commandExecutionId: entry.commandExecutionId ?? msg.commandExecutionId },
-				source,
-				previewContent: isAskTool ? tool.previewContent : undefined,
+				source: msg.type,
+				previewContent: msg.type === "ask" ? tool.previewContent : undefined,
 			})
 		}
 	}
@@ -213,14 +216,14 @@ export function fileChangeTurnsFromMessages(
 
 	const turns: FileChangeTurn[] = []
 	for (const turn of projectTranscriptTurns(messages, initialPrompt)) {
+		// A superseded preview always has a surviving completed edit, so one entry establishes panel presence.
+		if (!turn.indices.some((index) => fileChangePayload(messages[index])?.entries.length)) continue
 		const turnMessages = turn.indices.map((index) => messages[index])
-		if (turnMessages.length > 0 && fileChangesFromMessages(turnMessages).length > 0) {
-			turns.push({
-				key: `${taskKey}:${turn.source === "canonical" ? turn.id : turnMessages[0].ts}`,
-				endIndex: turn.indices[turn.indices.length - 1],
-				messages: turnMessages,
-			})
-		}
+		turns.push({
+			key: `${taskKey}:${turn.source === "canonical" ? turn.id : turnMessages[0].ts}`,
+			endIndex: turn.indices[turn.indices.length - 1],
+			messages: turnMessages,
+		})
 	}
 
 	return turns

@@ -2,6 +2,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { EventEmitter } from "node:events"
+import type * as vscode from "vscode"
 import type { CommandToolResult, TerminalOutputPreviewSize } from "@alpha-code/types"
 
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
@@ -10,9 +11,11 @@ import { ExecaTerminal } from "../../../integrations/terminal/ExecaTerminal"
 import { ExecaTerminalProcess } from "../../../integrations/terminal/ExecaTerminalProcess"
 import { OutputInterceptor } from "../../../integrations/terminal/OutputInterceptor"
 import { Terminal } from "../../../integrations/terminal/Terminal"
+import { TerminalProcess } from "../../../integrations/terminal/TerminalProcess"
 import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import type { AlphaTerminalCallbacks, AlphaTerminalProcess } from "../../../integrations/terminal/types"
 import { executeCommandInTerminal } from "../ExecuteCommandTool"
+import { commandSessionRegistry } from "../CommandSessionRegistry"
 import { getTaskDirectoryPath } from "../../../utils/storage"
 import { t } from "../../../i18n"
 
@@ -366,6 +369,35 @@ describe("primary command timeout mutation receipts", () => {
 		expect(task.shouldStopRepeatedToolCall("exec_command", {})).toBe(true)
 	})
 
+	it("keeps the workspace reservation across launcher exit until descendant output closes", async () => {
+		const fixture = await createFixture()
+		const execution = executeCommandInTerminal(fixture.task, {
+			executionId: "inherited-output",
+			toolCallId: "launcher",
+			command: "command",
+			terminalShellIntegrationDisabled: true,
+		})
+		try {
+			await fixture.launch
+			Object.assign(fixture.process, { pendingOutputLeaderExit: { exit_code: 0 } })
+			fixture.process.emit("leader_exited_with_open_output")
+			await execution
+			expect(fixture.provider.reservePrimaryMutation).toHaveBeenCalledOnce()
+			expect(fixture.provider.releasePrimaryMutation).not.toHaveBeenCalled()
+			expect(fixture.task.markCommandExecutionExitObserved).not.toHaveBeenCalled()
+			expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
+			await fs.writeFile(path.join(fixture.cwd, "late.txt"), "descendant change")
+			await fixture.finishProcess()
+			await vi.waitFor(() => expect(fixture.task.completeCommandExecution).toHaveBeenCalledOnce())
+			expect(fixture.store.getVerificationObligations()).toEqual([
+				expect.objectContaining({ changedFiles: ["late.txt"], mutationReservations: [] }),
+			])
+		} finally {
+			fixture.releaseProcess()
+			commandSessionRegistry.releaseForTask(fixture.task)
+		}
+	})
+
 	it.each([false, true, undefined])(
 		"preserves shell observation failure ownership (submitted: %s)",
 		async (submitted) => {
@@ -705,6 +737,114 @@ describe("primary command timeout mutation receipts", () => {
 		}
 	})
 
+	it.each([true, false])("keeps command startup in the foreground (shell becomes ready: %s)", async (ready) => {
+		const fixture = await createFixture()
+		const host = { shellIntegration: undefined as vscode.TerminalShellIntegration | undefined, show: vi.fn() }
+		const terminal = new Terminal(2, host as unknown as vscode.Terminal, fixture.cwd)
+		terminal.taskId = fixture.task.taskId
+		vi.mocked(TerminalRegistry.getOrCreateTerminal).mockResolvedValue(terminal)
+		vi.spyOn(Terminal, "getShellIntegrationTimeout").mockReturnValue(2_000)
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+
+		let reportCreated!: (value: { process: AlphaTerminalProcess }) => void
+		const created = new Promise<{ process: AlphaTerminalProcess }>((resolve) => (reportCreated = resolve))
+		let finishOutput!: () => void
+		const outputReleased = new Promise<void>((resolve) => (finishOutput = resolve))
+		const shellExecution: vscode.TerminalShellExecution = {
+			commandLine: { value: "echo ready", confidence: 2, isTrusted: true },
+			cwd: undefined,
+			async *read() {
+				await outputReleased
+				terminal.shellExecutionComplete({ exitCode: 0 })
+				yield "\x1b]633;C\x07command output\n"
+			},
+		}
+		const executeCommand = vi.fn(() => {
+			if (terminal.process instanceof TerminalProcess) terminal.process.observeShellExecutionStart(shellExecution)
+			return shellExecution
+		})
+		const onCommandResult = vi.fn()
+		const onExecutionState = vi.fn()
+		const execution = executeCommandInTerminal(fixture.task, {
+			executionId: "delayed-shell",
+			toolCallId: "delayed-shell-call",
+			command: "echo ready",
+			tty: true,
+			agentTimeout: 1_000,
+			onProcessCreated: (process) => reportCreated({ process }),
+			onCommandResult,
+			onExecutionState,
+		})
+		const outcome = execution.catch((error: unknown) => error)
+		const { process } = await Promise.race([
+			created,
+			execution.then(() => {
+				throw new Error("Command finished before creating a terminal process")
+			}),
+		])
+		try {
+			await vi.advanceTimersByTimeAsync(1_000)
+			expect(executeCommand).not.toHaveBeenCalled()
+			expect(onCommandResult).not.toHaveBeenCalled()
+			expect(fixture.task.markCommandExecutionBackgrounded).not.toHaveBeenCalled()
+
+			if (ready) host.shellIntegration = { cwd: undefined, executeCommand }
+			await vi.advanceTimersByTimeAsync(1_000)
+			if (ready) {
+				expect(executeCommand).toHaveBeenCalledExactlyOnceWith("echo ready")
+				expect(onCommandResult).not.toHaveBeenCalled()
+				await vi.advanceTimersByTimeAsync(1_000)
+				expect(await outcome).toEqual([false, expect.stringContaining("Command is still running")])
+				expect(onCommandResult).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ session_id: expect.any(Number) }),
+				)
+				finishOutput()
+				await process.waitForOutputFinalization?.()
+			} else {
+				expect(await outcome).toMatchObject({ commandNotSubmitted: true, outcomeKnown: true })
+				expect(onExecutionState).toHaveBeenLastCalledWith("no")
+				expect(onCommandResult).not.toHaveBeenCalled()
+				expect(executeCommand).not.toHaveBeenCalled()
+				expect(fixture.provider.releasePrimaryMutation).toHaveBeenCalledOnce()
+				expect(fixture.provider.recordPrimaryMutation).not.toHaveBeenCalled()
+			}
+		} finally {
+			finishOutput()
+			if (!process.isSettled) terminal.notifyTerminalClosed()
+			await outcome
+		}
+	})
+
+	it("joins the completed command when exit arrives during background evidence publication", async () => {
+		const fixture = await createFixture()
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+		vi.mocked(fixture.task.markCommandExecutionBackgrounded).mockImplementation(() => fixture.reportShellExit())
+		const onCommandResult = vi.fn()
+		const execution = executeCommandInTerminal(fixture.task, {
+			executionId: "exit-during-yield",
+			toolCallId: "exit-during-yield-call",
+			command: "echo ready",
+			agentTimeout: 1_000,
+			onCommandResult,
+		})
+		try {
+			await fixture.launch
+			await vi.advanceTimersByTimeAsync(1_000)
+			expect(fixture.task.markCommandExecutionBackgrounded).toHaveBeenCalledOnce()
+			expect(onCommandResult).not.toHaveBeenCalled()
+			await fixture.finishProcess()
+			expect(await execution).toEqual([false, expect.stringContaining("Exit code: 0")])
+			expect(onCommandResult).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ exit_code: 0, output: "finished" }),
+			)
+			expect(onCommandResult.mock.calls[0][0]).not.toHaveProperty("session_id")
+			expect(fixture.task.completeCommandExecution).toHaveBeenCalledOnce()
+		} finally {
+			if (!fixture.process.isSettled) await fixture.finishProcess()
+			await execution.catch(() => undefined)
+		}
+	})
+
 	it("returns a settled command without advancing the clock after its output and receipt are published", async () => {
 		const fixture = await createFixture()
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
@@ -777,10 +917,12 @@ describe("primary command timeout mutation receipts", () => {
 	})
 
 	it.each([
+		{ when: "during admission with integration", submitted: false, timedOut: false, integrated: true },
+		{ when: "during admission without integration", submitted: false, timedOut: false, integrated: false },
 		{ when: "before command submission", submitted: false, timedOut: false },
 		{ when: "after command submission", submitted: true, timedOut: false },
 		{ when: "during timeout cleanup before submission", submitted: false, timedOut: true },
-	])("settles workspace verification when the terminal closes $when", async ({ submitted, timedOut }) => {
+	])("settles workspace verification when the terminal closes $when", async ({ submitted, timedOut, integrated }) => {
 		const fixture = await createFixture()
 		if (timedOut) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 		let reportCreated!: (value: { process: AlphaTerminalProcess }) => void
@@ -791,10 +933,21 @@ describe("primary command timeout mutation receipts", () => {
 			reportSubmitted()
 			return { commandLine: { value: "echo ready", confidence: 2, isTrusted: true }, cwd: undefined }
 		})
-		const host = { shellIntegration: submitted ? { executeCommand } : undefined, show: vi.fn(), sendText: vi.fn() }
+		const host = {
+			shellIntegration: (integrated ?? submitted) ? { executeCommand } : undefined,
+			exitStatus: undefined as { code: number } | undefined,
+			show: vi.fn(),
+			sendText: vi.fn(),
+		}
 		const terminal = new Terminal(2, host as unknown as ConstructorParameters<typeof Terminal>[1], fixture.cwd)
 		terminal.taskId = fixture.task.taskId
 		vi.mocked(TerminalRegistry.getOrCreateTerminal).mockResolvedValue(terminal)
+		if (integrated !== undefined) {
+			vi.mocked(fixture.task.admitCommandExecution).mockImplementationOnce(async () => {
+				host.exitStatus = { code: 0 }
+				terminal.notifyTerminalClosed()
+			})
+		}
 		const onExecutionState = vi.fn()
 		const execution = executeCommandInTerminal(fixture.task, {
 			executionId: "terminal-closed",
@@ -812,6 +965,13 @@ describe("primary command timeout mutation receipts", () => {
 		})
 		const { process } = await Promise.race([created, endedEarly])
 		try {
+			if (integrated !== undefined) {
+				// Allow startup microtasks to run without advancing the shell integration deadline.
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				expect(process.isSettled).toBe(true)
+				expect(terminal.busy).toBe(false)
+				expect(terminal.process).toBeUndefined()
+			}
 			if (submitted) await Promise.race([commandSubmitted, endedEarly])
 			expect(process.hasSubmittedCommand).toBe(submitted)
 			// Let the timeout claim the outcome, then close before its termination microtask runs.
@@ -1161,6 +1321,37 @@ describe("primary command timeout mutation receipts", () => {
 		expect(calls.length).toBeGreaterThan(1)
 		for (const call of calls)
 			expect(call[6]).toMatchObject({ turn: { runId: "original-run", turnId: "original-turn" } })
+	})
+
+	it("keeps a row-stopped command cancelled when its shell reports a successful exit", async () => {
+		const fixture = await createFixture()
+		fixture.task.isCommandStopRequested = vi.fn(
+			(process, executionId) => process === fixture.terminal.process && process.executionId === executionId,
+		)
+		const execution = executeCommandInTerminal(fixture.task, {
+			executionId: "row-stopped",
+			toolCallId: "row-stopped-call",
+			command: "controlled command",
+			terminalShellIntegrationDisabled: true,
+			agentTimeout: 0,
+		})
+		await fixture.launch
+		await fixture.finishProcess()
+
+		await expect(execution).resolves.toEqual([false, "Command was stopped by the user."])
+		expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
+		expect(fixture.task.failCommandExecution).toHaveBeenCalledWith(
+			"row-stopped-call",
+			"cancelled",
+			expect.stringMatching(/^row-stopped:/),
+		)
+		expect(fixture.provider.postMessageToWebview).toHaveBeenCalledWith({
+			type: "commandExecutionStatus",
+			text: expect.stringContaining('"status":"cancelled"'),
+		})
+		expect(fixture.store.getVerificationObligations().flatMap((item) => item.mutationReservations ?? [])).toEqual(
+			[],
+		)
 	})
 
 	it("keeps a background timeout notice on the command's captured turn", async () => {

@@ -17,6 +17,7 @@ interface NavigationTask {
 }
 
 interface NavigationHost {
+	closeTask(taskId: string): Promise<void>
 	getActiveTaskId(): string | undefined
 	getLiveTask(taskId: string): NavigationTask | undefined
 	taskHistoryStore: {
@@ -130,7 +131,7 @@ suite("Task navigation renderer latency", function () {
 					timeout: 10_000,
 				})
 				await task.waitForTermination()
-				await api.clearCurrentTask()
+				await host.closeTask(taskId)
 				assert.equal(host.getLiveTask(taskId), undefined, "Seed process must dispose the task before shutdown")
 				assert.equal(host.getActiveTaskId(), undefined)
 				const persistedTask = host.taskHistoryStore.get(taskId)

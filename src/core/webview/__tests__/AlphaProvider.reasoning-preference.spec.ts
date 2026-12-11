@@ -611,13 +611,13 @@ describe("AlphaProvider reasoning preference boundaries", () => {
 		expect(state.newTaskReasoningPreference).toEqual({ kind: "effort", effort: "high" })
 	})
 
-	it("routes approval changes to one task and leaves other task policy and saved defaults alone", () => {
+	it("routes approval changes to one task and leaves other task policy and saved defaults alone", async () => {
 		const first = fakeTask("task-a")
 		const second = fakeTask("task-b")
 		const { provider, contextProxy } = providerHarness([first, second])
 		vi.spyOn(provider, "canAcceptTaskInput").mockReturnValue(true)
 
-		const result = provider.updateTaskApprovalMode({
+		const result = await provider.updateTaskApprovalMode({
 			requestId: "approval-a",
 			taskId: "task-a",
 			approvalMode: "ask",
@@ -629,19 +629,22 @@ describe("AlphaProvider reasoning preference boundaries", () => {
 			status: "applied",
 			approvalMode: "ask",
 		})
-		expect(first.setTaskApprovalMode).toHaveBeenCalledWith("ask")
+		expect(first.setTaskApprovalMode).toHaveBeenCalledWith("ask", {
+			waitForPersistence: true,
+			isCurrent: expect.any(Function),
+		})
 		expect(second.setTaskApprovalMode).not.toHaveBeenCalled()
 		expect(first.getTaskApprovalMode()).toBe("ask")
 		expect(second.getTaskApprovalMode()).toBe("auto")
 		expect(contextProxy.setValue).not.toHaveBeenCalled()
 	})
 
-	it("reports an unavailable target without applying the mode to another task", () => {
+	it("reports an unavailable target without applying the mode to another task", async () => {
 		const second = fakeTask("task-b")
 		const { provider } = providerHarness([second])
 		vi.spyOn(provider, "canAcceptTaskInput").mockReturnValue(true)
 
-		const result = provider.updateTaskApprovalMode({
+		const result = await provider.updateTaskApprovalMode({
 			requestId: "approval-missing",
 			taskId: "missing-task",
 			approvalMode: "bypass",
@@ -651,12 +654,12 @@ describe("AlphaProvider reasoning preference boundaries", () => {
 		expect(second.setTaskApprovalMode).not.toHaveBeenCalled()
 	})
 
-	it("rejects a task that can no longer accept a mode change", () => {
+	it("rejects a task that can no longer accept a mode change", async () => {
 		const task = fakeTask("task-a")
 		const { provider } = providerHarness([task])
 		vi.spyOn(provider, "canAcceptTaskInput").mockReturnValue(false)
 
-		const result = provider.updateTaskApprovalMode({
+		const result = await provider.updateTaskApprovalMode({
 			requestId: "approval-terminal",
 			taskId: "task-a",
 			approvalMode: "ask",
@@ -666,13 +669,13 @@ describe("AlphaProvider reasoning preference boundaries", () => {
 		expect(task.setTaskApprovalMode).not.toHaveBeenCalled()
 	})
 
-	it("returns notMutable when the task rejects the update", () => {
+	it("returns notMutable when the task rejects the update", async () => {
 		const task = fakeTask("task-a")
 		task.setTaskApprovalMode.mockReturnValue(false)
 		const { provider } = providerHarness([task])
 		vi.spyOn(provider, "canAcceptTaskInput").mockReturnValue(true)
 
-		const result = provider.updateTaskApprovalMode({
+		const result = await provider.updateTaskApprovalMode({
 			requestId: "approval-rejected",
 			taskId: "task-a",
 			approvalMode: "ask",

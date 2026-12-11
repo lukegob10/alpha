@@ -64,7 +64,6 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 	const [modeDialogOpen, setModeDialogOpen] = useState(false)
 	const [skillToEditModes, setSkillToEditModes] = useState<SkillMetadata | null>(null)
 	const [selectedModes, setSelectedModes] = useState<string[]>([])
-	const [isAnyMode, setIsAnyMode] = useState(true)
 
 	// Check if we're in a workspace/project
 	const hasWorkspace = Boolean(cwd)
@@ -130,55 +129,28 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 	// Open mode selection modal
 	const handleOpenModeDialog = useCallback((skill: SkillMetadata) => {
 		setSkillToEditModes(skill)
-		// Initialize state from skill's current modeSlugs
-		const hasModeSlugs = skill.modeSlugs && skill.modeSlugs.length > 0
-		setIsAnyMode(!hasModeSlugs)
-		setSelectedModes(hasModeSlugs ? [...skill.modeSlugs!] : [])
+		setSelectedModes(skill.modeSlugs ?? [])
 		setModeDialogOpen(true)
 	}, [])
 
-	// Handle "Any mode" toggle - mutually exclusive with specific modes
-	const handleAnyModeToggle = useCallback((checked: boolean) => {
-		if (checked) {
-			setIsAnyMode(true)
-			setSelectedModes([]) // Clear specific modes when "Any mode" is selected
-		} else {
-			setIsAnyMode(false)
-		}
-	}, [])
-
-	// Handle specific mode toggle - unchecks "Any mode" when a specific mode is selected
 	const handleModeToggle = useCallback((modeSlug: string, checked: boolean) => {
-		if (checked) {
-			setIsAnyMode(false) // Uncheck "Any mode" when selecting a specific mode
-			setSelectedModes((prev) => [...prev, modeSlug])
-		} else {
-			setSelectedModes((prev) => {
-				const newModes = prev.filter((m) => m !== modeSlug)
-				// If no modes selected, default back to "Any mode"
-				if (newModes.length === 0) {
-					setIsAnyMode(true)
-				}
-				return newModes
-			})
-		}
+		setSelectedModes((modes) => (checked ? [...modes, modeSlug] : modes.filter((mode) => mode !== modeSlug)))
 	}, [])
 
 	// Save mode changes
 	const handleSaveModes = useCallback(() => {
 		if (skillToEditModes) {
-			const newModeSlugs = isAnyMode ? [] : selectedModes
 			vscode.postMessage({
 				type: "updateSkillModes",
 				skillName: skillToEditModes.name,
 				source: skillToEditModes.source,
 				skillPath: skillToEditModes.path,
-				newSkillModeSlugs: newModeSlugs,
+				newSkillModeSlugs: selectedModes,
 			})
 			setModeDialogOpen(false)
 			setSkillToEditModes(null)
 		}
-	}, [skillToEditModes, isAnyMode, selectedModes])
+	}, [skillToEditModes, selectedModes])
 
 	const handleCloseModeDialog = useCallback(() => {
 		setModeDialogOpen(false)
@@ -447,8 +419,8 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 						<div className="flex items-center gap-3 px-1 rounded-lg hover:bg-vscode-list-hoverBackground">
 							<Checkbox
 								id="mode-any"
-								checked={isAnyMode}
-								onCheckedChange={(checked) => handleAnyModeToggle(checked === true)}
+								checked={selectedModes.length === 0}
+								onCheckedChange={() => setSelectedModes([])}
 							/>
 							<label htmlFor="mode-any" className="flex-1 cursor-pointer font-medium">
 								{t("settings:skills.modeDialog.anyMode")}

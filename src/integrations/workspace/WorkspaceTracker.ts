@@ -1,9 +1,10 @@
 import * as vscode from "vscode"
 import * as path from "path"
 
+import { getPathRelativeToRoot } from "../../core/tools/pathSafety"
 import { listFiles } from "../../services/glob/list-files"
-import { AlphaProvider } from "../../core/webview/AlphaProvider"
-import { toRelativePath, getWorkspacePath } from "../../utils/path"
+import type { AlphaProvider } from "../../core/webview/AlphaProvider"
+import { arePathsEqual, getWorkspacePath, toRelativePath } from "../../utils/path"
 
 const MAX_INITIAL_FILES = 1_000
 
@@ -11,6 +12,7 @@ const MAX_INITIAL_FILES = 1_000
 class WorkspaceTracker {
 	private providerRef: WeakRef<AlphaProvider>
 	private disposables: vscode.Disposable[] = []
+	private workspaceWatcher?: vscode.FileSystemWatcher
 	private filePaths: Set<string> = new Set()
 	private readonly pendingCreates = new Map<string, symbol>()
 	private updateTimer: NodeJS.Timeout | null = null
@@ -18,10 +20,20 @@ class WorkspaceTracker {
 	private resetTimer: NodeJS.Timeout | null = null
 	private disposed = false
 	private generation = 0
+	private needsDiscovery = false
 	private discovery?: { controller: AbortController; deletedPaths: Set<string> }
 
+	private get workspaceFolder(): vscode.WorkspaceFolder | undefined {
+		const cwd = this.providerRef.deref()?.cwd ?? getWorkspacePath()
+		return cwd
+			? vscode.workspace.workspaceFolders?.find(
+					({ uri }) => uri.scheme === "file" && arePathsEqual(uri.fsPath, cwd),
+				)
+			: undefined
+	}
+
 	get cwd() {
-		return this.providerRef?.deref()?.cwd ?? getWorkspacePath()
+		return this.workspaceFolder?.uri.fsPath
 	}
 	constructor(provider: AlphaProvider) {
 		this.providerRef = new WeakRef(provider)
@@ -35,6 +47,7 @@ class WorkspaceTracker {
 			return
 		}
 		const generation = this.generation
+		this.needsDiscovery = true
 		this.discovery?.controller.abort()
 		const discovery = { controller: new AbortController(), deletedPaths: new Set<string>() }
 		this.discovery = discovery
@@ -48,6 +61,7 @@ class WorkspaceTracker {
 					this.filePaths.add(file.endsWith("/") ? normalizedPath + "/" : normalizedPath)
 				}
 			}
+			this.needsDiscovery = false
 			this.workspaceDidUpdate()
 		} catch (error) {
 			if (!signal.aborted) throw error
@@ -61,31 +75,13 @@ class WorkspaceTracker {
 	}
 
 	private registerListeners() {
-		const watcher = vscode.workspace.createFileSystemWatcher("**")
-		this.prevWorkSpacePath = this.cwd
+		const folder = this.workspaceFolder
+		this.prevWorkSpacePath = folder?.uri.fsPath
+		this.watchWorkspace(folder)
 		this.disposables.push(
-			watcher.onDidCreate((uri) => {
-				return this.addFilePath(uri.fsPath)
-					.then((added) => {
-						if (added) this.workspaceDidUpdate()
-					})
-					.catch((error) => console.error("Failed to track a new workspace path", error))
+			vscode.workspace.onDidChangeWorkspaceFolders(() => {
+				if (this.prevWorkSpacePath !== this.cwd) this.workspaceDidReset()
 			}),
-		)
-
-		// Renaming files triggers a delete and create event
-		this.disposables.push(
-			watcher.onDidDelete((uri) => {
-				if (this.removeFilePath(uri.fsPath)) {
-					this.workspaceDidUpdate()
-				}
-			}),
-		)
-
-		this.disposables.push(watcher)
-
-		// Listen for tab changes and call workspaceDidUpdate directly
-		this.disposables.push(
 			vscode.window.tabGroups.onDidChangeTabs(() => {
 				// Reset if workspace path has changed
 				if (this.prevWorkSpacePath !== this.cwd) {
@@ -98,27 +94,50 @@ class WorkspaceTracker {
 		)
 	}
 
-	private getOpenedTabsInfo(cwd = this.cwd) {
-		return vscode.window.tabGroups.all.reduce(
-			(acc, group) => {
-				const groupTabs = group.tabs
-					.filter((tab) => tab.input instanceof vscode.TabInputText)
-					.map((tab) => ({
-						label: tab.label,
-						isActive: tab.isActive,
-						path: toRelativePath((tab.input as vscode.TabInputText).uri.fsPath, cwd || ""),
-					}))
+	private watchWorkspace(folder: vscode.WorkspaceFolder | undefined) {
+		this.workspaceWatcher?.dispose()
+		this.workspaceWatcher = undefined
+		if (!folder) return
+		const cwd = folder.uri.fsPath
+		const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**"), false, true)
+		this.workspaceWatcher = watcher
+		const matchesWorkspace = (uri: vscode.Uri) =>
+			this.workspaceWatcher === watcher &&
+			this.cwd === cwd &&
+			uri.scheme === "file" &&
+			getPathRelativeToRoot(cwd, uri.fsPath) !== undefined
+		watcher.onDidCreate((uri) => {
+			if (!matchesWorkspace(uri)) return
+			return this.addFilePath(cwd, uri)
+				.then((added) => {
+					if (added) this.workspaceDidUpdate()
+				})
+				.catch((error) => console.error("Failed to track a new workspace path", error))
+		})
+		// Renaming files triggers a delete and create event.
+		watcher.onDidDelete((uri) => {
+			if (matchesWorkspace(uri) && this.removeFilePath(cwd, uri.fsPath)) this.workspaceDidUpdate()
+		})
+	}
 
-				groupTabs.forEach((tab) => (tab.isActive ? acc.unshift(tab) : acc.push(tab)))
-				return acc
-			},
-			[] as Array<{ label: string; isActive: boolean; path: string }>,
-		)
+	private getOpenedTabsInfo(cwd = this.cwd) {
+		const tabs: Array<{ label: string; isActive: boolean; path: string }> = []
+		if (!cwd) return tabs
+		for (const group of vscode.window.tabGroups.all) {
+			for (const { input, label, isActive } of group.tabs) {
+				if (!(input instanceof vscode.TabInputText) || input.uri.scheme !== "file") continue
+				const relative = getPathRelativeToRoot(cwd, input.uri.fsPath)
+				if (!relative) continue
+				const tab = { label, isActive, path: relative }
+				if (isActive) tabs.unshift(tab)
+				else tabs.push(tab)
+			}
+		}
+		return tabs
 	}
 
 	private workspaceDidReset() {
 		if (this.disposed) return
-		const cwd = this.cwd
 		const generation = ++this.generation
 		this.discovery?.controller.abort()
 		this.pendingCreates.clear()
@@ -131,18 +150,28 @@ class WorkspaceTracker {
 		}
 		this.resetTimer = setTimeout(() => {
 			this.resetTimer = null
-			void this.resetWorkspace(cwd, generation).catch((error) =>
+			void this.resetWorkspace(this.workspaceFolder, generation).catch((error) =>
 				console.error("Failed to initialize workspace file suggestions", error),
 			)
 		}, 300) // Debounce for 300ms
 	}
 
-	private async resetWorkspace(cwd: string | undefined, generation: number): Promise<void> {
-		if (!this.isCurrentWorkspace(cwd, generation) || this.prevWorkSpacePath === cwd) return
+	private async resetWorkspace(folder: vscode.WorkspaceFolder | undefined, generation: number): Promise<void> {
+		const cwd = folder?.uri.fsPath
+		if (!this.isCurrentWorkspace(cwd, generation)) return
+		if (this.prevWorkSpacePath === cwd) {
+			// The root returned during the debounce, but its in-flight discovery may have been aborted.
+			if (!this.needsDiscovery) this.workspaceDidUpdate()
+			else if (this.discovery?.controller.signal.aborted !== false) await this.initializeFilePaths()
+			return
+		}
 		this.filePaths.clear()
 		this.prevWorkSpacePath = cwd
+		this.needsDiscovery = !!cwd
+		this.watchWorkspace(folder)
 		await this.providerRef.deref()?.postMessageToWebview({
 			type: "workspaceUpdated",
+			workspaceCwd: cwd,
 			filePaths: [],
 			openedTabs: this.getOpenedTabsInfo(cwd),
 		})
@@ -152,14 +181,14 @@ class WorkspaceTracker {
 	private workspaceDidUpdate() {
 		const cwd = this.cwd
 		const generation = this.generation
-		if (this.disposed || this.prevWorkSpacePath !== cwd) return
+		if (this.disposed || !cwd || this.prevWorkSpacePath !== cwd) return
 		if (this.updateTimer) {
 			this.updateTimer.refresh()
 			return
 		}
 		this.updateTimer = setTimeout(() => {
 			this.updateTimer = null
-			if (!cwd || !this.isCurrentWorkspace(cwd, generation)) {
+			if (!this.isCurrentWorkspace(cwd, generation)) {
 				return
 			}
 
@@ -169,6 +198,7 @@ class WorkspaceTracker {
 			void provider
 				.postMessageToWebview({
 					type: "workspaceUpdated",
+					workspaceCwd: cwd,
 					filePaths: relativeFilePaths,
 					openedTabs: this.getOpenedTabsInfo(cwd),
 				})
@@ -176,8 +206,7 @@ class WorkspaceTracker {
 		}, 300) // Debounce for 300ms
 	}
 
-	private async addFilePath(filePath: string): Promise<boolean> {
-		const cwd = this.cwd
+	private async addFilePath(cwd: string, uri: vscode.Uri): Promise<boolean> {
 		const generation = this.generation
 		// Allow for some buffer to account for files being created/deleted during a task
 		if (
@@ -187,18 +216,17 @@ class WorkspaceTracker {
 		)
 			return false
 
-		const normalizedPath = path.resolve(cwd ?? "", filePath)
+		const normalizedPath = path.resolve(uri.fsPath)
 		const creation = Symbol()
 		this.pendingCreates.set(normalizedPath, creation)
 		try {
-			const stat = await Promise.resolve(vscode.workspace.fs.stat(vscode.Uri.file(normalizedPath))).catch(
-				(error: unknown) =>
-					error &&
-					typeof error === "object" &&
-					"code" in error &&
-					(error.code === "FileNotFound" || error.code === "ENOENT")
-						? null
-						: undefined,
+			const stat = await Promise.resolve(vscode.workspace.fs.stat(uri)).catch((error: unknown) =>
+				error &&
+				typeof error === "object" &&
+				"code" in error &&
+				(error.code === "FileNotFound" || error.code === "ENOENT")
+					? null
+					: undefined,
 			)
 			if (stat === null) return false
 			if (!this.isCurrentWorkspace(cwd, generation) || this.pendingCreates.get(normalizedPath) !== creation)
@@ -211,10 +239,9 @@ class WorkspaceTracker {
 		}
 	}
 
-	private removeFilePath(filePath: string): boolean {
-		const cwd = this.cwd
+	private removeFilePath(cwd: string, filePath: string): boolean {
 		if (this.disposed || this.prevWorkSpacePath !== cwd) return false
-		const normalizedPath = path.resolve(cwd ?? "", filePath)
+		const normalizedPath = path.resolve(filePath)
 		// A folder event may be the only notice that its children were removed.
 		// Keep this deletion through discovery even if a watcher then adds a new entry.
 		this.discovery?.deletedPaths.add(normalizedPath)
@@ -240,6 +267,8 @@ class WorkspaceTracker {
 		this.generation++
 		this.discovery?.controller.abort()
 		this.pendingCreates.clear()
+		this.workspaceWatcher?.dispose()
+		this.workspaceWatcher = undefined
 		if (this.updateTimer) {
 			clearTimeout(this.updateTimer)
 			this.updateTimer = null

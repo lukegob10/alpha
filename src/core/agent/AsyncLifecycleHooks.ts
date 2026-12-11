@@ -11,6 +11,14 @@ export interface AsyncLifecycleHookResult {
 	outcome: AsyncLifecycleHookOutcome
 }
 
+/** A completion handoff was rolled back so its child can consume ready hook feedback. */
+export class PendingAsyncHookContextError extends Error {
+	constructor() {
+		super("The child has asynchronous hook feedback to process before completing.")
+		this.name = "PendingAsyncHookContextError"
+	}
+}
+
 interface PendingHook {
 	event: LifecycleHookTarget
 	run: (signal: AbortSignal) => Promise<AsyncLifecycleHookOutcome>

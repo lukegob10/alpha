@@ -93,11 +93,21 @@ export async function readThreadApiMessages(
 	options?: { maxBytes?: number },
 ): Promise<ApiMessage[]> {
 	signal?.throwIfAborted()
+	const directory = await resolveExistingTaskDirectoryPathReadOnly(storagePath, taskId)
+	return readThreadApiMessagesFromDirectory(taskId, directory, signal, options)
+}
+
+/** Read from the exact task directory already resolved and checked by the caller. */
+export async function readThreadApiMessagesFromDirectory(
+	taskId: string,
+	directory: string,
+	signal?: AbortSignal,
+	options?: { maxBytes?: number },
+): Promise<ApiMessage[]> {
+	signal?.throwIfAborted()
 	const maxBytes = options?.maxBytes
 	if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 128 * 1024 * 1024))
 		throw new Error("Invalid thread history read limit")
-	const directory = await resolveExistingTaskDirectoryPathReadOnly(storagePath, taskId)
-	signal?.throwIfAborted()
 	for (const name of [
 		GlobalFileNames.apiConversationHistory,
 		"claude_messages.json",

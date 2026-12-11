@@ -502,6 +502,7 @@ export class DiffViewProvider {
 	 * @param content - Content to write to the file
 	 * @param openFile - Whether to show the file in editor (false = open in memory only for diagnostics)
 	 * @param expectedFileState - Raw file state captured before approval
+	 * @param toolSignal - Cancellation for the captured tool invocation
 	 * @returns Result of the save operation including any new problems detected
 	 */
 	async saveDirectly(
@@ -512,6 +513,7 @@ export class DiffViewProvider {
 		writeDelayMs: number = DEFAULT_WRITE_DELAY_MS,
 		expectedFileState: ExpectedFileState,
 		validateBeforeWrite?: () => void,
+		toolSignal?: AbortSignal,
 	): Promise<{
 		newProblemsMessage: string | undefined
 		userEdits: string | undefined
@@ -521,7 +523,8 @@ export class DiffViewProvider {
 		const expectedState = expectedFileState
 		const generation = this.editGeneration
 		const task = this.taskRef.deref()
-		const signal = task?.getTaskCancellationSignal()
+		const taskSignal = task?.getTaskCancellationSignal()
+		const signal = toolSignal && taskSignal ? AbortSignal.any([toolSignal, taskSignal]) : (toolSignal ?? taskSignal)
 		const assertActiveEdit = () => {
 			this.assertEditingGeneration(generation)
 			signal?.throwIfAborted()
@@ -542,7 +545,7 @@ export class DiffViewProvider {
 		// Create parent directories before checking the target. This cannot create
 		// the target itself, and the exclusive create below closes the remaining
 		// expected-missing race.
-		await createDirectoriesForFile(absolutePath)
+		await createDirectoriesForFile(absolutePath, assertActiveEdit)
 		assertActiveEdit()
 		await this.assertExpectedFileState(absolutePath, relPath, expectedState)
 		// Background saves have no preview to invalidate, but still belong to
@@ -552,10 +555,12 @@ export class DiffViewProvider {
 		// Approval and filesystem validation can yield while .alphaignore reloads.
 		// Recheck at the shared commit boundary for both preview and direct saves.
 		assertAccessAllowed()
+		assertActiveEdit()
 
 		try {
 			// An expected-missing file must never be replaced if it appeared after
 			// approval. The wx flag makes that check atomic with file creation.
+			// Join the dispatched write to determine whether its bytes committed.
 			await fs.writeFile(
 				absolutePath,
 				content,

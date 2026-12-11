@@ -217,6 +217,8 @@ describe("searchReplaceTool", () => {
 			true,
 			1000,
 			{ exists: true, content: originalContent },
+			undefined,
+			undefined,
 		)
 	})
 
@@ -315,6 +317,8 @@ describe("searchReplaceTool", () => {
 							true,
 							1000,
 							{ exists: true, content: originalContent },
+							undefined,
+							undefined,
 						)
 						expect(mockAlphaTask.diffViewProvider.update).not.toHaveBeenCalled()
 						expect(mockAlphaTask.diffViewProvider.saveChanges).not.toHaveBeenCalled()
@@ -417,6 +421,8 @@ describe("searchReplaceTool", () => {
 					false,
 					175,
 					{ exists: true, content: rawBaseline },
+					undefined,
+					undefined,
 				)
 				expect(mockAlphaTask.didEditFile).toBe(true)
 				expect(mockAlphaTask.diffViewProvider.saveChanges).not.toHaveBeenCalled()
@@ -610,6 +616,8 @@ describe("searchReplaceTool", () => {
 				true,
 				0,
 				{ exists: true, content: rawBaseline },
+				undefined,
+				undefined,
 			)
 		})
 

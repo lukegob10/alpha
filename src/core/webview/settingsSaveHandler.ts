@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util"
 import * as vscode from "vscode"
 
 import {
+	DEFAULT_MAX_CONCURRENT_TASKS,
 	globalSettingsSchema,
 	RETIRED_SUBAGENT_SETTING_KEYS,
 	settingsSaveRequestSchema,
@@ -12,9 +13,12 @@ import {
 	type WebviewMessage,
 } from "@alpha-code/types"
 
+import type { ContextProxy } from "../config/ContextProxy"
+import type { Task } from "../task/Task"
 import type { AlphaProvider } from "./AlphaProvider"
 import { Terminal } from "../../integrations/terminal/Terminal"
 import { changeLanguage } from "../../i18n"
+import { McpServerManager } from "../../services/mcp/McpServerManager"
 import { experimentDefault } from "../../shared/experiments"
 
 type SettingKey = keyof GlobalSettings
@@ -50,45 +54,129 @@ function omitRetiredSettings<T extends object>(settings: T): T {
 	return retained
 }
 
-function applyTerminalSetting(key: SettingKey, value: unknown) {
-	if (key === "execaShellPath") Terminal.setExecaShellPath(value as string | undefined)
-	if (value === undefined) return
-	switch (key) {
-		case "terminalShellIntegrationTimeout":
-			Terminal.setShellIntegrationTimeout(value as number)
-			break
-		case "terminalShellIntegrationDisabled":
-			Terminal.setShellIntegrationDisabled(value as boolean)
-			break
-		case "terminalZshClearEolMark":
-			Terminal.setTerminalZshClearEolMark(value as boolean)
-			break
-		case "terminalZshOhMy":
-			Terminal.setTerminalZshOhMy(value as boolean)
-			break
-		case "terminalZshP10k":
-			Terminal.setTerminalZshP10k(value as boolean)
-			break
-		case "terminalZdotdir":
-			Terminal.setTerminalZdotdir(value as boolean)
-			break
+function normalizeLegacySettings(settings: unknown): unknown {
+	if (!settings || typeof settings !== "object" || Array.isArray(settings)) return settings
+	const entries = Object.entries(omitRetiredSettings(settings)) as [SettingKey, unknown][]
+	return Object.fromEntries(
+		entries
+			.filter(([key]) => !RETIRED_SUBAGENT_SETTING_KEYS.includes(key))
+			.map(([key, value]) => {
+				if (
+					value === null &&
+					(key === "mcpEnabled" ||
+						key === "maxConcurrentTasks" ||
+						key === "subagentAgentTypes" ||
+						key === "experiments" ||
+						key === "customSupportPrompts")
+				) {
+					return [key, undefined]
+				}
+				if (
+					key === "allowedCommands" ||
+					key === "deniedCommands" ||
+					key === "subagentDefaultModel" ||
+					key === "subagentDefaultReasoningEffort"
+				) {
+					return [key, normalizeSetting(key, value)]
+				}
+				return [key, value]
+			}),
+	)
+}
+
+type RuntimeSettingEffect = (settings: GlobalSettings, provider: AlphaProvider) => void | Promise<void>
+
+const terminalSettingEffects = {
+	execaShellPath: ({ execaShellPath }) => Terminal.setExecaShellPath(execaShellPath),
+	terminalShellIntegrationTimeout: ({ terminalShellIntegrationTimeout }) =>
+		Terminal.setShellIntegrationTimeout(terminalShellIntegrationTimeout ?? Terminal.defaultShellIntegrationTimeout),
+	terminalShellIntegrationDisabled: ({ terminalShellIntegrationDisabled }) =>
+		Terminal.setShellIntegrationDisabled(terminalShellIntegrationDisabled ?? true),
+	terminalZshClearEolMark: ({ terminalZshClearEolMark }) =>
+		Terminal.setTerminalZshClearEolMark(terminalZshClearEolMark ?? true),
+	terminalZshOhMy: ({ terminalZshOhMy }) => Terminal.setTerminalZshOhMy(terminalZshOhMy ?? false),
+	terminalZshP10k: ({ terminalZshP10k }) => Terminal.setTerminalZshP10k(terminalZshP10k ?? false),
+	terminalZdotdir: ({ terminalZdotdir }) => Terminal.setTerminalZdotdir(terminalZdotdir ?? false),
+} satisfies Partial<Record<SettingKey, RuntimeSettingEffect>>
+
+const runtimeSettingEffects = {
+	...terminalSettingEffects,
+	language: ({ language }) => changeLanguage(language ?? "en"),
+	mcpEnabled: ({ mcpEnabled }, provider) => {
+		const enabled = mcpEnabled ?? true
+		return provider.getMcpHub()?.handleMcpEnabledChange(enabled) ?? McpServerManager.handleMcpEnabledChange(enabled)
+	},
+	maxConcurrentTasks: ({ maxConcurrentTasks }, provider) =>
+		provider.setMaxConcurrentTasks(maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_TASKS),
+} satisfies Partial<Record<SettingKey, RuntimeSettingEffect>>
+
+type RuntimeSettingKey = keyof typeof runtimeSettingEffects
+
+function isRuntimeSetting(key: string): key is RuntimeSettingKey {
+	return Object.hasOwn(runtimeSettingEffects, key)
+}
+
+export function applyStoredTerminalSettings(contextProxy: ContextProxy): void {
+	for (const key of Object.keys(terminalSettingEffects) as (keyof typeof terminalSettingEffects)[]) {
+		const stored = globalSettingsSchema.shape[key].safeParse(contextProxy.getCommittedGlobalState(key))
+		terminalSettingEffects[key]({ [key]: stored.success ? stored.data : undefined })
 	}
+}
+
+function followupTimeoutChanged(provider: AlphaProvider, settings: GlobalSettings): boolean {
+	return (
+		Object.hasOwn(settings, "followupAutoApproveTimeoutMs") &&
+		settings.followupAutoApproveTimeoutMs !== provider.contextProxy.getValue("followupAutoApproveTimeoutMs")
+	)
+}
+
+function revokeFollowupAutoApproval(provider: AlphaProvider): void {
+	// Publish revocation before unrelated persistence can stall the save.
+	for (const taskId of provider.getLiveTaskIds()) provider.getLiveTask(taskId)?.cancelAutoApprovalTimeout(true)
+}
+
+export async function applyConfigurationRuntimeSettings(
+	provider: AlphaProvider,
+	settings: AlphaCodeSettings,
+	memoryTask?: Task | null,
+) {
+	const remaining = { ...settings }
+	const writes: Promise<void>[] = []
+	if (followupTimeoutChanged(provider, settings)) {
+		revokeFollowupAutoApproval(provider)
+		writes.push(
+			provider.contextProxy.setValue("followupAutoApproveTimeoutMs", settings.followupAutoApproveTimeoutMs, true),
+		)
+		delete remaining.followupAutoApproveTimeoutMs
+	}
+	for (const key of Object.keys(settings)) {
+		if (!isRuntimeSetting(key)) continue
+		writes.push(
+			provider.contextProxy
+				.setValue(key, settings[key], true)
+				.then(() => runtimeSettingEffects[key](settings, provider)),
+		)
+		delete remaining[key]
+	}
+	// Each persisted setting owns its effect, even if a different setting in the patch fails.
+	writes.push(provider.setValues(remaining, memoryTask))
+	const outcomes = await Promise.allSettled(writes)
+	const failure = outcomes.find((outcome) => outcome.status === "rejected")
+	if (failure?.status === "rejected") throw failure.reason
 }
 
 async function applySettings(
 	provider: AlphaProvider,
 	settings: AlphaCodeSettings,
+	memoryTask: Task | null | undefined,
 	assertCurrent: (key: SettingKey, value: unknown) => void = () => {},
 	rollbackOnFailure = false,
 	onApplied: (key: SettingKey) => void = () => {},
 ) {
-	const timeoutChanged =
-		Object.hasOwn(settings, "followupAutoApproveTimeoutMs") &&
-		settings.followupAutoApproveTimeoutMs !== provider.contextProxy.getValue("followupAutoApproveTimeoutMs")
+	const timeoutChanged = followupTimeoutChanged(provider, settings)
 	if (timeoutChanged) {
 		assertCurrent("followupAutoApproveTimeoutMs", settings.followupAutoApproveTimeoutMs)
-		// Publish revocation before unrelated persistence can stall this save.
-		for (const taskId of provider.getLiveTaskIds()) provider.getLiveTask(taskId)?.cancelAutoApprovalTimeout(true)
+		revokeFollowupAutoApproval(provider)
 		if (rollbackOnFailure)
 			await provider.contextProxy.setValue(
 				"followupAutoApproveTimeoutMs",
@@ -113,7 +201,7 @@ async function applySettings(
 		} else if (key === "mcpEnabled") {
 			value = original ?? true
 		} else if (key === "maxConcurrentTasks") {
-			value = original ?? 3
+			value = original ?? DEFAULT_MAX_CONCURRENT_TASKS
 		} else if (key === "experiments") {
 			if (!original) continue
 			value = {
@@ -123,29 +211,12 @@ async function applySettings(
 		} else if (key === "customSupportPrompts" && !original) {
 			continue
 		}
-		if (key === "subagentAgentTypes" && original === null) value = undefined
-		// Keep legacy validation for callers that have no correlated request.
-		if (
-			key === "memorySettings" ||
-			key === "language" ||
-			key === "subagentsEnabled" ||
-			key === "subagentInterruptMessage" ||
-			key === "maxConcurrentSubagents" ||
-			key === "subagentDefaultReasoningEffort" ||
-			key === "subagentDefaultModel" ||
-			key === "subagentAgentTypes"
-		) {
-			value = globalSettingsSchema.shape[key].parse(value) as GlobalSettings[SettingKey]
-		}
-		if (rollbackOnFailure) await provider.contextProxy.setValue(key, value, true)
+		if (rollbackOnFailure || isRuntimeSetting(key)) await provider.contextProxy.setValue(key, value, true)
 		else await provider.contextProxy.setValue(key, value)
 		onApplied(key)
-		applyTerminalSetting(key, value)
-		if (key === "language") changeLanguage(value as "en")
-		if (key === "mcpEnabled") await provider.getMcpHub()?.handleMcpEnabledChange(value as boolean)
-		if (key === "maxConcurrentTasks") provider.setMaxConcurrentTasks(value as number)
+		if (isRuntimeSetting(key)) await runtimeSettingEffects[key]({ [key]: value }, provider)
 	}
-	if (Object.hasOwn(settings, "memorySettings")) await provider.refreshMemorySettings()
+	if (Object.hasOwn(settings, "memorySettings")) await provider.refreshMemorySettings(memoryTask)
 }
 
 async function validateExpectedSettings(provider: AlphaProvider, patch: GlobalSettings, request: SettingsSaveRequest) {
@@ -193,12 +264,18 @@ async function validateExpectedSettings(provider: AlphaProvider, patch: GlobalSe
 	}
 }
 
-export async function handleSettingsUpdate(provider: AlphaProvider, message: WebviewMessage) {
+export async function handleSettingsUpdate(provider: AlphaProvider, message: WebviewMessage, memoryTask?: Task | null) {
+	const captureMemoryTask = (settings: GlobalSettings) =>
+		Object.hasOwn(settings, "memorySettings") && memoryTask === undefined ? provider.getCurrentTask() : memoryTask
 	if (message.settingsSave === undefined) {
-		if (message.updatedSettings) {
-			await applySettings(provider, omitRetiredSettings(message.updatedSettings))
-			await provider.postStateToWebview()
+		if (message.updatedSettings === undefined) return
+		const patch = globalSettingsSchema.safeParse(normalizeLegacySettings(message.updatedSettings))
+		if (!patch.success) {
+			provider.log("[SettingsSave] invalid_legacy_settings")
+			return
 		}
+		await applySettings(provider, patch.data, captureMemoryTask(patch.data))
+		await provider.postStateToWebview()
 		return
 	}
 	const rawRequestId: unknown = message.settingsSave?.requestId
@@ -212,10 +289,13 @@ export async function handleSettingsUpdate(provider: AlphaProvider, message: Web
 		result = { requestId: rawRequestId, status: "error", error: "invalid" }
 	} else {
 		const appliedKeys: SettingKey[] = []
+		const capturedMemoryTask = captureMemoryTask(patch.data)
 		let terminalInheritEnvApplied = false
 		try {
 			const assertCurrent = await validateExpectedSettings(provider, patch.data, request.data)
-			await applySettings(provider, patch.data, assertCurrent, true, (key) => appliedKeys.push(key))
+			await applySettings(provider, patch.data, capturedMemoryTask, assertCurrent, true, (key) =>
+				appliedKeys.push(key),
+			)
 			if (request.data.terminalInheritEnv) {
 				await vscode.workspace
 					.getConfiguration()

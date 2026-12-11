@@ -105,6 +105,24 @@ describe("scheduled command lifecycle", () => {
 		expect(vi.getTimerCount()).toBe(0)
 	})
 
+	it("honors a configured command timeout longer than one native timer", async () => {
+		const maximumTimerDelay = 2_147_483_647
+		const running = runScheduledCommand("approved command", {
+			signal: controller.signal,
+			timeoutMs: maximumTimerDelay + 50,
+		})
+		const rejected = expect(running).rejects.toThrow("Command timed out")
+		await vi.advanceTimersByTimeAsync(1)
+		expect(terminateProcessTree).not.toHaveBeenCalled()
+		await vi.advanceTimersByTimeAsync(maximumTimerDelay + 48)
+		expect(terminateProcessTree).not.toHaveBeenCalled()
+		await vi.advanceTimersByTimeAsync(1)
+		expect(terminateProcessTree).toHaveBeenCalledOnce()
+		child.emit("close", 0, null)
+		await rejected
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
 	it.each(["late close", "close timeout"])(
 		"preserves a typed tree cleanup failure through %s",
 		async (settlement) => {

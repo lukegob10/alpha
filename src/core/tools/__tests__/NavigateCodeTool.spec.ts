@@ -62,6 +62,30 @@ beforeEach(async () => {
 })
 afterEach(async () => rm(temp, { recursive: true, force: true }))
 
+it("rejects an unknown operation from a native call before approval or provider dispatch", async () => {
+	await navigateCodeTool.handle(
+		task,
+		{
+			type: "tool_use",
+			id: "invalid-navigation",
+			name: "navigate_code",
+			params: {},
+			partial: false,
+			nativeArgs: JSON.parse('{"operation":"referenes","path":"input.ts","line":2,"column":5}'),
+		},
+		callbacks,
+	)
+
+	expect(approval).not.toHaveBeenCalled()
+	expect(openDocument).not.toHaveBeenCalled()
+	expect(provider).not.toHaveBeenCalled()
+	expect(metadata).toHaveBeenCalledWith({
+		status: "error",
+		failure: expect.objectContaining({ reason: "invalid_arguments", effectsStarted: "no" }),
+	})
+	expect(result).toHaveBeenCalledTimes(1)
+})
+
 it("projects locations and links into distinct one-based workspace positions in provider order", async () => {
 	const target = location(path.join(cwd, "target.ts"), 5, 9)
 	const selection = { start: new vscode.Position(6, 2) }

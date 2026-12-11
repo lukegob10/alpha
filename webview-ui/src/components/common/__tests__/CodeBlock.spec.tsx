@@ -147,7 +147,7 @@ describe("CodeBlock", () => {
 			render(<CodeBlock source={code} language="typescript" />)
 		})
 
-		expect(screen.getByText(/const x = 1/)).toBeInTheDocument()
+		expect(screen.getByText(/const x = 1.*\[dark-theme\]/s)).toBeInTheDocument()
 	})
 
 	it("scrolls on the committed expanded and collapsed layout", () => {
@@ -259,8 +259,16 @@ describe("CodeBlock", () => {
 	})
 
 	it.each([
-		["many lines", "const item = 1\n".repeat(1001)],
-		["one long line", "x".repeat(100_001)],
+		["many short lines", ["[", ...Array.from({ length: 125 }, (_, index) => `  ${index},`), "]"].join("\n")],
+		["one long line", "x".repeat(4_001)],
+		[
+			"dense TypeScript",
+			Array.from(
+				{ length: 25 },
+				(_, index) =>
+					`export const transform${index} = (a: number, b: number) => ({ tag: \`value:\${a+b}\`, ok: a < b, result: [a, b].filter(Boolean) })`,
+			).join("\n"),
+		],
 	])("keeps oversized %s as complete plain text after streaming", async (_label, source) => {
 		const { getHighlighter } = await import("../../../utils/highlighter")
 		const { container, rerender } = render(<CodeBlock source={source} language="typescript" partial />)

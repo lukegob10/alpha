@@ -6,6 +6,8 @@ import { t } from "../../i18n"
 
 interface OpenFileOptions {
 	line?: number
+	cwd?: string
+	literalPath?: boolean
 }
 
 export async function openFile(filePath: string, options: OpenFileOptions = {}) {
@@ -13,20 +15,22 @@ export async function openFile(filePath: string, options: OpenFileOptions = {}) 
 		// Store the original path for error messages before any modifications
 		const originalFilePathForError = filePath
 
-		// Try to decode the URI component, but if it fails, use the original path
-		try {
-			filePath = decodeURIComponent(filePath)
-		} catch (decodeError) {
-			// If decoding fails (e.g., invalid escape sequences), continue with the original path
-			console.warn(`Failed to decode file path: ${decodeError}. Using original path.`)
+		if (!options.literalPath) {
+			try {
+				filePath = decodeURIComponent(filePath)
+			} catch (decodeError) {
+				console.warn(`Failed to decode file path: ${decodeError}. Using original path.`)
+			}
 		}
-
-		const workspaceRoot = getWorkspacePath()
-		const homeDir = os.homedir()
 
 		const attemptPaths: string[] = []
 
-		if (filePath.startsWith("./")) {
+		if (options.cwd) {
+			// Only the incoming link is URI-encoded. The captured workspace path is literal.
+			attemptPaths.push(path.join(options.cwd, filePath))
+		} else if (filePath.startsWith("./")) {
+			const workspaceRoot = getWorkspacePath()
+			const homeDir = os.homedir()
 			const relativePart = filePath.slice(2)
 			if (workspaceRoot) {
 				attemptPaths.push(path.join(workspaceRoot, relativePart))

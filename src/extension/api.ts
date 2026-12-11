@@ -1,6 +1,5 @@
 import { assertSupportedApiProvider } from "../shared/api"
 import { EventEmitter } from "events"
-import fs from "fs/promises"
 import * as path from "path"
 import * as os from "os"
 
@@ -10,6 +9,7 @@ import {
 	type AlphaCodeAPI,
 	type AlphaCodeSettings,
 	type AlphaCodeEvents,
+	type ModelProbeResult,
 	type ProviderSettings,
 	type ProviderSettingsEntry,
 	type TaskEvent,
@@ -33,6 +33,9 @@ import { getSkillCommands } from "../services/skills/skillInvocation"
 import { defaultModeSlug } from "../shared/modes"
 import { probeModel } from "../api/probeModel"
 import { ProviderProfileSaveError } from "../core/config/ProviderSettingsManager"
+import { prepareUserMessageImages } from "../core/mentions/prepareUserMessageImages"
+import { textHasImageMention } from "../core/mentions/resolveImageMentions"
+import { getWorkspacePath } from "../utils/path"
 import { readExecutionIdentity } from "./executionIdentity"
 
 export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
@@ -41,8 +44,12 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 	private readonly context: vscode.ExtensionContext
 	private readonly ipc?: IpcServer
 	private readonly log: (...args: unknown[]) => void
-	private logfile?: string
 	private readonly observedProviders = new WeakSet<AlphaProvider>()
+	private readonly modelProbeLifetime = new AbortController()
+	private readonly modelProbes = new Set<Promise<ModelProbeResult>>()
+	private nextNavigation = 0
+	private selectedNavigation = 0
+	private apiEditor?: WeakRef<AlphaProvider>
 
 	constructor(
 		outputChannel: vscode.OutputChannel,
@@ -61,8 +68,6 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 				this.outputChannelLog(...args)
 				console.log(args)
 			}
-
-			this.logfile = path.join(os.tmpdir(), "alpha-code-messages.log")
 		} else {
 			this.log = () => {}
 		}
@@ -103,23 +108,21 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 						}
 						break
 					case TaskCommandName.CloseTask:
-						this.log(`[API] CloseTask`)
-						await vscode.commands.executeCommand("workbench.action.files.saveFiles")
+						this.log("[API] CloseTask")
+						// The native command reports whether all requested saves completed.
+						if (
+							(await vscode.commands.executeCommand<boolean>("workbench.action.files.saveFiles")) !== true
+						) {
+							throw new Error("Could not save files before closing the task window")
+						}
 						await vscode.commands.executeCommand("workbench.action.closeWindow")
 						break
 					case TaskCommandName.ResumeTask:
-						this.log(`[API] ResumeTask -> ${command.data}`)
-						try {
-							await this.resumeTask(command.data)
-						} catch (error) {
-							const errorMessage = error instanceof Error ? error.message : String(error)
-							this.log(`[API] ResumeTask failed for taskId ${command.data}: ${errorMessage}`)
-							// Don't rethrow - we want to prevent IPC server crashes.
-							// The error is logged for debugging purposes.
-						}
+						this.log("[API] ResumeTask")
+						await this.resumeTask(command.data)
 						break
 					case TaskCommandName.SendMessage:
-						this.log(`[API] SendMessage -> ${command.data.text}`)
+						this.log("[API] SendMessage")
 						await this.sendMessage(command.data.text, command.data.images)
 						break
 					case TaskCommandName.GetCommands:
@@ -173,22 +176,16 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 
 						break
 					case TaskCommandName.DeleteQueuedMessage:
-						this.log(`[API] DeleteQueuedMessage -> ${command.data}`)
-						try {
-							await this.deleteQueuedMessage(command.data)
-						} catch (error) {
-							const errorMessage = error instanceof Error ? error.message : String(error)
-							this.log(`[API] DeleteQueuedMessage failed for messageId ${command.data}: ${errorMessage}`)
-						}
+						this.log("[API] DeleteQueuedMessage")
+						await this.deleteQueuedMessage(command.data)
 						break
 				}
 			}
 
 			ipc.on(IpcMessageType.TaskCommand, (clientId, command) => {
-				void handleTaskCommand(clientId, command).catch((error) => {
-					this.log(
-						`[API] ${command.commandName} failed: ${error instanceof Error ? error.message : String(error)}`,
-					)
+				void handleTaskCommand(clientId, command).catch(() => {
+					// Command failures can include prompts and tool output in their error messages.
+					this.log(`[API] ${command.commandName} failed`)
 				})
 			})
 		}
@@ -226,7 +223,7 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 	public async startNewTask({
 		configuration,
 		text,
-		images,
+		images: inputImages,
 		newTab,
 		presentationModelCalls,
 	}: {
@@ -239,14 +236,39 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 		if (presentationModelCalls !== undefined && presentationModelCalls !== false) {
 			throw new Error("presentationModelCalls only supports false")
 		}
+		if (text !== undefined && typeof text !== "string") {
+			throw new TypeError("Task text must be a string")
+		}
+		if (inputImages !== undefined && !Array.isArray(inputImages)) {
+			throw new TypeError("Task images must be an array of base64 image data URIs")
+		}
+		const images = inputImages && [...inputImages]
+		if (
+			images?.some(
+				(image) => typeof image !== "string" || !/^data:image\/[^;,\s]+(?:;[^,]*)?;base64,.+/is.test(image),
+			)
+		) {
+			throw new TypeError("Task images must be base64 image data URIs")
+		}
 		if (configuration?.mode !== undefined) assertPrimaryMode(configuration.mode)
-		const apiConfiguration =
-			configuration ?? (await this.sidebarProvider.getState({ includeTaskHistory: false })).apiConfiguration
+
+		const navigation = ++this.nextNavigation
+		// Host focus and profile lookup can both outlive the originating editor's selection.
+		const workspacePath = getWorkspacePath(path.join(os.homedir(), "Desktop"))
+		assertSupportedApiProvider(configuration?.apiProvider)
+		const { apiConfiguration, taskApiConfigName } =
+			configuration?.apiProvider !== undefined && !configuration.currentApiConfigName
+				? { apiConfiguration: configuration, taskApiConfigName: undefined }
+				: await this.sidebarProvider.resolveApiTaskConfiguration(configuration)
 		assertSupportedApiProvider(apiConfiguration.apiProvider)
 		let provider: AlphaProvider
 
 		if (newTab) {
-			provider = await openAlphaInNewTab({ context: this.context, outputChannel: this.outputChannel })
+			provider = await openAlphaInNewTab({
+				context: this.context,
+				outputChannel: this.outputChannel,
+				scheduledTaskService: this.sidebarProvider.getScheduledTaskService(),
+			})
 			this.registerListeners(provider)
 		} else {
 			await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
@@ -254,40 +276,47 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 			provider = this.sidebarProvider
 		}
 
-		await provider.postStateToWebview()
-		await provider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
-		await provider.postMessageToWebview({ type: "invoke", invoke: "newChat", text, images })
-
 		const options: CreateTaskOptions = {
 			preserveExisting: true,
 			consecutiveMistakeLimit: Number.MAX_SAFE_INTEGER,
-			// Resolve omitted provider settings before changing task state.
-			// Explicit runtime settings retain executable values such as FakeAI callbacks.
+			workspacePath,
 			apiConfiguration,
+			...(taskApiConfigName === undefined ? {} : { taskApiConfigName }),
 			...(presentationModelCalls === false ? { presentationModelCalls } : {}),
 		}
 
-		const task = await provider.createTask(text, images, undefined, options, configuration)
-
-		if (!task) {
-			throw new Error("Failed to create task due to policy restrictions")
+		let task: Awaited<ReturnType<AlphaProvider["createTask"]>>
+		try {
+			task = await provider.createTask(text, images, undefined, options, configuration)
+			if (!task) throw new Error("Failed to create task due to policy restrictions")
+		} catch (error) {
+			if (newTab) {
+				await provider
+					.dispose()
+					.catch(() => this.outputChannel.appendLine("Failed to dispose editor chat provider"))
+			}
+			throw error
 		}
-
+		this.selectTaskView(navigation, newTab ? provider : undefined)
+		await provider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
 		return task.taskId
 	}
 
 	public async resumeTask(taskId: string): Promise<void> {
+		const navigation = ++this.nextNavigation
 		await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
 		const timeoutMs = 5_000
 		if (!(await this.sidebarProvider.waitForWebviewLaunch(timeoutMs))) {
 			this.log(`[API#waitForWebviewLaunch] webview did not launch within ${timeoutMs}ms`)
 		}
 
-		await this.sidebarProvider.showTaskWithId(taskId)
+		const opened = await this.sidebarProvider.showTaskWithId(taskId)
+		if (!opened || this.sidebarProvider.getCurrentTask()?.taskId !== taskId) {
+			throw new Error("The requested task is no longer selected")
+		}
+		this.selectTaskView(navigation)
 
-		if (this.sidebarProvider.viewLaunched) {
-			await this.sidebarProvider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
-		} else {
+		if (!this.sidebarProvider.viewLaunched) {
 			this.log(
 				`[API#resumeTask] webview not launched after resume for task ${taskId}; continuing in headless mode`,
 			)
@@ -295,54 +324,76 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 	}
 
 	public async isTaskInHistory(taskId: string): Promise<boolean> {
-		try {
-			await this.sidebarProvider.getTaskWithId(taskId, { includeApiConversationHistory: false })
-			return true
-		} catch {
-			return false
-		}
+		return this.sidebarProvider.isTaskInHistory(taskId)
+	}
+
+	private selectTaskView(navigation: number, editor?: AlphaProvider): void {
+		// An older successful open can finish after the API has selected a newer view.
+		if (navigation < this.selectedNavigation) return
+		this.selectedNavigation = navigation
+		this.apiEditor = editor ? new WeakRef(editor) : undefined
+	}
+
+	private getCurrentTaskProvider(): AlphaProvider | undefined {
+		const provider = this.apiEditor ? this.apiEditor.deref() : this.sidebarProvider
+		return provider?.isDisposed ? undefined : provider
 	}
 
 	public getCurrentTaskStack() {
-		return this.sidebarProvider.getCurrentTaskStack()
+		const provider = this.getCurrentTaskProvider()
+		if (!provider) return []
+		const stack = provider.getCurrentTaskStack()
+		const currentTask = provider.getCurrentTask()
+		return currentTask && !stack.includes(currentTask.taskId) ? [...stack, currentTask.taskId] : stack
 	}
 
 	public async clearCurrentTask(_lastMessage?: string) {
-		// Legacy finishSubTask removed; clear current by closing active task instance.
-		await this.sidebarProvider.removeTaskFromStack()
-		await this.sidebarProvider.postStateToWebview()
+		const provider = this.getCurrentTaskProvider()
+		const task = provider?.getCurrentTask()
+		if (!provider || !task) return
+		await provider.removeTaskFromStack({ taskId: task.taskId, expectedTask: task })
+		await provider.postStateToWebview()
 	}
 
 	public async cancelCurrentTask() {
-		await this.sidebarProvider.cancelTask()
+		const provider = this.getCurrentTaskProvider()
+		const task = provider?.getCurrentTask()
+		if (provider && task) await provider.cancelTask(task.taskId)
 	}
 
 	public async sendMessage(text?: string, images?: string[]) {
-		const currentTask = this.sidebarProvider.getCurrentTask()
+		const provider = this.getCurrentTaskProvider()
+		const currentTask = provider?.getCurrentTask()
 
 		// Runtime admission owns delivery even while the webview is editing or
 		// hydrating another chat. A posted UI invoke is only a transport receipt.
-		if (currentTask) {
+		if (provider && currentTask) {
+			if (images?.length || textHasImageMention(text ?? "")) {
+				const prepared = await prepareUserMessageImages(
+					{ text, images, task: currentTask, signal: currentTask.getTaskLifetimeCancellationSignal() },
+					() => provider.getState(),
+				)
+				if (provider.isDisposed || provider.getLiveTask(currentTask.taskId) !== currentTask) {
+					throw new Error("The task is no longer available to receive the message")
+				}
+				text = prepared.text
+				images = prepared.images
+			}
 			await currentTask.submitUserMessage(text ?? "", images)
 			return
 		}
-		if (!this.sidebarProvider.viewLaunched) {
+		if (!provider?.viewLaunched) {
 			throw new Error("Cannot send a message without a current task or an open chat view")
 		}
 
-		await this.sidebarProvider.postMessageToWebview({
-			type: "invoke",
-			invoke: "sendMessage",
-			text,
-			images,
-		})
+		await provider.sendMessageToDraft(text, images)
 	}
 
 	public async deleteQueuedMessage(messageId: string) {
-		const currentTask = this.sidebarProvider.getCurrentTask()
+		const currentTask = this.getCurrentTaskProvider()?.getCurrentTask()
 
 		if (!currentTask) {
-			this.log(`[API#deleteQueuedMessage] no current task; ignoring delete for messageId ${messageId}`)
+			this.log("[API#deleteQueuedMessage] no current task")
 			return
 		}
 
@@ -350,43 +401,56 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 	}
 
 	public async pressPrimaryButton() {
-		await this.sidebarProvider.postMessageToWebview({ type: "invoke", invoke: "primaryButtonClick" })
+		await this.pressChatButton("primaryButtonClick")
 	}
 
 	public async pressSecondaryButton() {
-		await this.sidebarProvider.postMessageToWebview({ type: "invoke", invoke: "secondaryButtonClick" })
+		await this.pressChatButton("secondaryButtonClick")
+	}
+
+	private async pressChatButton(invoke: "primaryButtonClick" | "secondaryButtonClick") {
+		const provider = this.getCurrentTaskProvider()
+		const target = provider?.captureNativeChatInputTarget()
+		if (!provider || target?.kind !== "task") return
+		await provider.postMessageToWebview({ type: "invoke", invoke, nativeChatInputTarget: target })
 	}
 
 	public isReady() {
-		return this.sidebarProvider.viewLaunched
+		return this.getCurrentTaskProvider()?.viewLaunched ?? false
 	}
 
 	private registerListeners(provider: AlphaProvider) {
 		if (this.observedProviders.has(provider)) return
 		this.observedProviders.add(provider)
-		const subtaskById = new Map<string, boolean>()
-		provider.on(AlphaCodeEventName.TaskCompleted, (taskId, tokenUsage, toolUsage) => {
-			// The provider accepts managed completion only after the result and parent
-			// mailbox commit. Raw TaskCompleted is a candidate at that boundary.
-			const isSubtask = subtaskById.get(taskId) ?? Boolean(provider.getLiveTask(taskId)?.parentTaskId)
-			subtaskById.delete(taskId)
-			this.publishTaskEvent(AlphaCodeEventName.TaskCompleted, taskId, tokenUsage, toolUsage, { isSubtask })
-			void this.fileLog(
-				() =>
-					`[${new Date().toISOString()}] taskCompleted -> ${taskId} | ${JSON.stringify(tokenUsage, null, 2)} | ${JSON.stringify(toolUsage, null, 2)}\n`,
-			)
+		provider.on(AlphaCodeEventName.TaskCompleted, (...completion) => {
+			this.publishTaskEvent(AlphaCodeEventName.TaskCompleted, ...completion)
+		})
+		provider.on(AlphaCodeEventName.TaskDelegated, (parentTaskId, childTaskId) => {
+			this.publishTaskEvent(AlphaCodeEventName.TaskDelegated, parentTaskId, childTaskId)
+		})
+		provider.on(AlphaCodeEventName.TaskDelegationCompleted, (parentTaskId, childTaskId, summary) => {
+			this.publishTaskEvent(AlphaCodeEventName.TaskDelegationCompleted, parentTaskId, childTaskId, summary)
+		})
+		provider.on(AlphaCodeEventName.TaskDelegationResumed, (parentTaskId, childTaskId) => {
+			this.publishTaskEvent(AlphaCodeEventName.TaskDelegationResumed, parentTaskId, childTaskId)
+		})
+		provider.on(AlphaCodeEventName.TaskUserMessage, (taskId) => {
+			this.publishTaskEvent(AlphaCodeEventName.TaskUserMessage, taskId)
+		})
+		provider.on(AlphaCodeEventName.ModeChanged, (mode) => {
+			this.publishTaskEvent(AlphaCodeEventName.ModeChanged, mode)
+		})
+		provider.on(AlphaCodeEventName.ProviderProfileChanged, ({ name, provider }) => {
+			if (provider) this.publishTaskEvent(AlphaCodeEventName.ProviderProfileChanged, { name, provider })
 		})
 		provider.on(AlphaCodeEventName.TaskCreated, (task) => {
-			subtaskById.set(task.taskId, !!task.parentTaskId)
 			// Task Lifecycle
 
 			task.on(AlphaCodeEventName.TaskStarted, () => {
 				this.publishTaskEvent(AlphaCodeEventName.TaskStarted, task.taskId)
-				void this.fileLog(() => `[${new Date().toISOString()}] taskStarted -> ${task.taskId}\n`)
 			})
 
 			task.on(AlphaCodeEventName.TaskAborted, () => {
-				subtaskById.delete(task.taskId)
 				this.publishTaskEvent(AlphaCodeEventName.TaskAborted, task.taskId)
 			})
 
@@ -399,7 +463,6 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 			})
 
 			task.on(AlphaCodeEventName.TaskActive, () => {
-				subtaskById.set(task.taskId, !!task.parentTaskId)
 				this.publishTaskEvent(AlphaCodeEventName.TaskActive, task.taskId)
 			})
 
@@ -429,28 +492,10 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 				this.publishTaskEvent(AlphaCodeEventName.TaskSpawned, task.taskId, childTaskId)
 			})
 
-			task.on(AlphaCodeEventName.TaskDelegated as any, (childTaskId: string) => {
-				this.publishTaskEvent(AlphaCodeEventName.TaskDelegated, task.taskId, childTaskId)
-			})
-
-			task.on(AlphaCodeEventName.TaskDelegationCompleted as any, (childTaskId: string, summary: string) => {
-				this.publishTaskEvent(AlphaCodeEventName.TaskDelegationCompleted, task.taskId, childTaskId, summary)
-			})
-
-			task.on(AlphaCodeEventName.TaskDelegationResumed as any, (childTaskId: string) => {
-				this.publishTaskEvent(AlphaCodeEventName.TaskDelegationResumed, task.taskId, childTaskId)
-			})
-
 			// Task Execution
 
 			task.on(AlphaCodeEventName.Message, (message) => {
 				this.publishTaskEvent(AlphaCodeEventName.Message, { taskId: task.taskId, ...message })
-
-				if (message.message.partial !== true) {
-					void this.fileLog(
-						() => `[${new Date().toISOString()}] ${JSON.stringify(message.message, null, 2)}\n`,
-					)
-				}
 			})
 
 			task.on(AlphaCodeEventName.TaskModeSwitched, (taskId, mode) => {
@@ -514,35 +559,37 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 		}
 	}
 
-	private async fileLog(formatMessage: () => string) {
-		if (!this.logfile) {
-			return
-		}
-
-		try {
-			await fs.appendFile(this.logfile, formatMessage(), "utf8")
-		} catch (_) {
-			this.logfile = undefined
-		}
-	}
-
 	// Global Settings Management
 
 	public getConfiguration(): AlphaCodeSettings {
+		// Arbitrary custom headers can carry credentials and are stored in SecretStorage.
 		return Object.fromEntries(
-			Object.entries(this.sidebarProvider.getValues()).filter(([key]) => !isSecretStateKey(key)),
+			Object.entries(this.sidebarProvider.getValues()).filter(
+				([key]) => key !== "openAiHeaders" && !isSecretStateKey(key),
+			),
 		)
 	}
 
 	public async setConfiguration(values: AlphaCodeSettings) {
-		await this.sidebarProvider.setValues(values)
-		await this.sidebarProvider.providerSettingsManager.saveConfig(values.currentApiConfigName || "default", values)
-		await this.sidebarProvider.postStateToWebview()
+		await this.sidebarProvider.setConfiguration(values)
 	}
 
-	public async probeModel(signal?: AbortSignal) {
-		const { apiConfiguration } = await this.sidebarProvider.getState()
-		return probeModel(apiConfiguration, signal)
+	public probeModel(signal?: AbortSignal): Promise<ModelProbeResult> {
+		const lifetime = this.modelProbeLifetime.signal
+		const requestSignal = signal ? AbortSignal.any([signal, lifetime]) : lifetime
+		// Claim the operation before it can call into model selection or transport code.
+		const operation = Promise.resolve()
+			.then(() => probeModel(() => this.sidebarProvider.getProviderSettingsSnapshot(), requestSignal))
+			.finally(() => {
+				this.modelProbes.delete(operation)
+			})
+		if (!requestSignal.aborted) this.modelProbes.add(operation)
+		return operation
+	}
+
+	async stopModelProbes(): Promise<void> {
+		this.modelProbeLifetime.abort()
+		await Promise.allSettled(this.modelProbes)
 	}
 
 	// Provider Profile Management

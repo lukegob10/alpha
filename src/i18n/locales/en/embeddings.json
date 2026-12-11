@@ -2,7 +2,10 @@
 	"unknownError": "Unknown error",
 	"requestQueueFull": "Too many embedding requests are queued. Wait for indexing to catch up, then try again.",
 	"searchTimeout": "Code search timed out before returning usable evidence. Try file search, or retry after indexing catches up.",
+	"searchDisabled": "Code indexing is disabled in Settings.",
+	"searchWorkspaceDisabled": "Code indexing is disabled for this workspace.",
 	"searchNotConfigured": "Code indexing is not configured. Check the selected embedding provider and vector store settings.",
+	"searchNotReady": "Code indexing is not ready for search. Current state: {{state}}.",
 	"searchPartialCoverage": "Search coverage is partial because a retrieval channel timed out or failed. Use exec_command with rg and direct file reads to verify missing evidence.",
 	"searchIncompleteIndex": "The code index is incomplete. Semantic coverage of recent changes may lag; use exec_command with rg and direct file reads to verify missing evidence.",
 	"authenticationFailed": "Failed to create embeddings: Authentication failed. Please check your API key.",
@@ -52,6 +55,7 @@
 	},
 	"serviceFactory": {
 		"vertexGatewayRemoved": "Custom Vertex connections are no longer supported. Configure standard Google Cloud credentials in a new provider profile or save standard code indexing settings.",
+		"vertexInvalidCredentials": "Vertex credentials JSON must contain a valid Google Cloud credential object.",
 		"embeddingKeyMissing": "Configure an API key for the selected embedding provider.",
 		"embeddingModelMissing": "Select an embedding model and its output dimensions.",
 		"compatibleUrlMissing": "Configure an OpenAI-compatible embeddings base URL.",
@@ -65,6 +69,10 @@
 		"localIndexPathMissing": "Local vector index path missing for vector store creation"
 	},
 	"orchestrator": {
+		"clearUnavailable": "Code index data cannot be cleared while the workspace index is unavailable.",
+		"clearTargetChanged": "The workspace index changed before clearing could start. Try again.",
+		"clearFailed": "Failed to clear index data: {{errorMessage}}",
+		"clearSucceeded": "Index data cleared successfully.",
 		"scanFailed": "Workspace scan failed.",
 		"indexingFailedNoBlocks": "Indexing failed: No code blocks were successfully indexed. This usually indicates an embedder configuration issue.",
 		"indexingFailedCritical": "Indexing failed: No code blocks were successfully indexed despite finding files to process. This indicates a critical embedder failure.",

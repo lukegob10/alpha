@@ -55,6 +55,9 @@ const setTextFieldValue = (placeholder: string, value: string) => {
 	})
 }
 
+const secretStatusRequests = () =>
+	vi.mocked(vscode.postMessage).mock.calls.filter(([message]) => message.type === "requestCodeIndexSecretStatus")
+
 describe("CodeIndexPopover", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
@@ -64,6 +67,41 @@ describe("CodeIndexPopover", () => {
 			cwd: "/workspace",
 			apiConfiguration: undefined,
 		})
+	})
+
+	it("requests saved secret presence once per open without reading on shell updates", () => {
+		const state = {
+			...useShellState(),
+			codebaseIndexConfig: { codebaseIndexEnabled: true },
+		}
+		vi.mocked(useShellState).mockReturnValue(state)
+		const view = (
+			<CodeIndexPopover indexingStatus={indexingStatus}>
+				<PopoverTrigger asChild>
+					<button type="button">Open code index</button>
+				</PopoverTrigger>
+			</CodeIndexPopover>
+		)
+		const { rerender } = render(view)
+		expect(secretStatusRequests()).toHaveLength(0)
+
+		vi.mocked(useShellState).mockReturnValue({ ...state, codebaseIndexConfig: { ...state.codebaseIndexConfig } })
+		rerender(cloneElement(view))
+		expect(secretStatusRequests()).toHaveLength(0)
+
+		const trigger = screen.getByRole("button", { name: "Open code index" })
+		fireEvent.click(trigger)
+		expect(secretStatusRequests()).toHaveLength(1)
+
+		vi.mocked(useShellState).mockReturnValue({ ...state, codebaseIndexConfig: { ...state.codebaseIndexConfig } })
+		rerender(cloneElement(view))
+		act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "workspaceUpdated" } })))
+		expect(secretStatusRequests()).toHaveLength(1)
+
+		fireEvent.click(trigger)
+		expect(secretStatusRequests()).toHaveLength(1)
+		fireEvent.click(trigger)
+		expect(secretStatusRequests()).toHaveLength(2)
 	})
 
 	it.each([
@@ -395,7 +433,8 @@ describe("CodeIndexPopover", () => {
 				codebaseIndexConfig: { codebaseIndexEnabled: true, codebaseIndexEmbedderProvider: "gemini" },
 			})
 			render(
-				<CodeIndexPopover indexingStatus={{ ...indexingStatus, workspaceEnabled: true }}>
+				<CodeIndexPopover
+					indexingStatus={{ ...indexingStatus, workspaceEnabled: true, workspacePath: "/workspace" }}>
 					<PopoverTrigger asChild>
 						<button type="button">Open code index</button>
 					</PopoverTrigger>
@@ -410,12 +449,14 @@ describe("CodeIndexPopover", () => {
 				type: "saveCodeIndexSettingsAtomic",
 				codeIndexSettings: expect.objectContaining({ codebaseIndexGeminiApiKey: "index-secret" }),
 			})
+			expect(secretStatusRequests()).toHaveLength(1)
 			if (editDuringSave) fireEvent.input(input, { target: { value: "next-secret" } })
 			act(() => {
 				window.dispatchEvent(
 					new MessageEvent("message", { data: { type: "codeIndexSettingsSaved", success: true } }),
 				)
 			})
+			expect(secretStatusRequests()).toHaveLength(2)
 
 			// The save acknowledgement must be sufficient; the separate status round trip can be delayed.
 			expect(input).toHaveProperty("value", editDuringSave ? "next-secret" : "")
@@ -426,10 +467,65 @@ describe("CodeIndexPopover", () => {
 				expect(screen.getByText("settings:codeIndex.geminiApiKeySaved")).toBeVisible()
 				expect(screen.getByRole("button", { name: "settings:codeIndex.saveSettings" })).toBeDisabled()
 				fireEvent.click(screen.getByRole("button", { name: "settings:codeIndex.startIndexingButton" }))
-				expect(vscode.postMessage).toHaveBeenCalledWith({ type: "startIndexing" })
+				expect(vscode.postMessage).toHaveBeenCalledWith({
+					type: "startIndexing",
+					codeIndexWorkspacePath: "/workspace",
+				})
 			}
 		},
 	)
+
+	it("dismisses a clear confirmation after a workspace switch and correlates the new request", async () => {
+		vi.mocked(useShellState, { partial: true }).mockReturnValue({
+			...useShellState(),
+			codebaseIndexConfig: { codebaseIndexEnabled: true, codebaseIndexEmbedderProvider: "vertex" },
+		})
+		const renderWorkspace = (workspacePath: string) => (
+			<CodeIndexPopover indexingStatus={{ ...indexingStatus, workspacePath, systemStatus: "Indexed" }}>
+				<PopoverTrigger asChild>
+					<button>Open code index</button>
+				</PopoverTrigger>
+			</CodeIndexPopover>
+		)
+		const { rerender } = render(renderWorkspace("/workspace/first"))
+		fireEvent.click(screen.getByRole("button", { name: "Open code index" }))
+		const clear = () => screen.getByRole("button", { name: "settings:codeIndex.clearIndexDataButton" })
+		const confirm = () => screen.queryByRole("button", { name: "settings:codeIndex.clearDataDialog.confirmButton" })
+		fireEvent.click(clear())
+		expect(confirm()).toBeVisible()
+		rerender(renderWorkspace("/workspace/second"))
+		expect(confirm()).not.toBeInTheDocument()
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "clearIndexData" }))
+
+		fireEvent.click(clear())
+		const confirmation = confirm()
+		if (!confirmation) throw new Error("Expected a clear confirmation for the selected workspace")
+		fireEvent.click(confirmation)
+		const request = vi
+			.mocked(vscode.postMessage)
+			.mock.calls.find(([message]) => message.type === "clearIndexData")?.[0]
+		expect(request).toMatchObject({ codeIndexWorkspacePath: "/workspace/second", requestId: expect.any(String) })
+
+		const reportFailure = (workspacePath: string, requestId = request?.requestId) => {
+			act(() => {
+				window.dispatchEvent(
+					new MessageEvent("message", {
+						data: {
+							type: "indexCleared",
+							requestId,
+							values: { workspacePath, success: false },
+						},
+					}),
+				)
+			})
+		}
+		reportFailure("/workspace/first")
+		expect(screen.queryByText("settings:codeIndex.clearDataError")).not.toBeInTheDocument()
+		reportFailure("/workspace/second", "previous-request")
+		expect(screen.queryByText("settings:codeIndex.clearDataError")).not.toBeInTheDocument()
+		reportFailure("/workspace/second")
+		expect(screen.getByText("settings:codeIndex.clearDataError")).toBeVisible()
+	})
 
 	it("requires a dedicated Gemini key before saving a new configuration", async () => {
 		vi.mocked(useShellState, { partial: true }).mockReturnValue({

@@ -5,6 +5,7 @@ import OpenAI from "openai"
 import {
 	type ModelInfo,
 	type ModelRequestPhase,
+	type ProviderResponseItem,
 	type ProviderSettings,
 	openAiModelInfoSaneDefaults,
 	getVscodeLlmExactModelId,
@@ -12,6 +13,7 @@ import {
 	getVscodeLlmExtendedContextSize,
 	getVscodeLlmContextWindow,
 	mergeVscodeLlmModels,
+	snapshotProviderResponseItem,
 	snapshotVscodeLmThinking,
 } from "@alpha-code/types"
 
@@ -34,6 +36,7 @@ import {
 import {
 	convertToVsCodeLmMessages,
 	extractTextCountFromMessage,
+	getVsCodeLmCanonicalCallId,
 	isLanguageModelTextPartLike,
 	isLanguageModelToolCallPartLike,
 	VSCODE_LM_STATEFUL_MARKER_MIME_TYPE,
@@ -86,7 +89,10 @@ function isVsCodeLmToolCallIntent(chunk: unknown): chunk is VsCodeLmToolCallInte
 
 function serializeVsCodeLmToolCall(
 	chunk: VsCodeLmToolCallIntent,
-): { ok: true; id: string; name: string; arguments: string } | { ok: false; message: string } {
+	client: vscode.LanguageModelChat,
+):
+	| { ok: true; id: string; name: string; arguments: string; providerItem?: ProviderResponseItem }
+	| { ok: false; message: string } {
 	if (typeof chunk.callId !== "string" || !chunk.callId.trim()) {
 		return { ok: false, message: "VS Code LM returned a tool call without a stable call ID." }
 	}
@@ -105,7 +111,21 @@ function serializeVsCodeLmToolCall(
 		if (!serializedInput || typeof serializedInput !== "object" || Array.isArray(serializedInput)) {
 			return { ok: false, message: "VS Code LM returned a tool call with invalid serialized arguments." }
 		}
-		return { ok: true, id: chunk.callId, name: chunk.name, arguments: argumentsString }
+		const id = getVsCodeLmCanonicalCallId(chunk.callId)
+		if (id === chunk.callId) return { ok: true, id, name: chunk.name, arguments: argumentsString }
+		const providerItem = snapshotProviderResponseItem({
+			protocol: "vscode-lm",
+			providerId: client.vendor,
+			modelId: client.id,
+			modelVersion: client.version,
+			callId: chunk.callId,
+		})
+		if (!providerItem)
+			return {
+				ok: false,
+				message: "VS Code LM returned a tool call whose host ID exceeds the replay metadata limit.",
+			}
+		return { ok: true, id, name: chunk.name, arguments: argumentsString, providerItem }
 	} catch {
 		return { ok: false, message: "VS Code LM returned a tool call whose arguments could not be serialized." }
 	}
@@ -129,18 +149,17 @@ type VsCodeLmCompatibleRequestOptions = vscode.LanguageModelChatRequestOptions &
 const VSCODE_GPT_56_MIN_VERSION = "1.128.0"
 const VSCODE_COPILOT_THINKING_MIN_VERSION = "1.136.1"
 const VSCODE_LM_TOKEN_COUNT_TIMEOUT_MS = 5_000
-const VSCODE_LM_CLIENT_CACHE_MAX_SETTLED_ENTRIES = 32
-const VSCODE_LM_CLIENT_CACHE_MAX_TOTAL_ENTRIES = 64
+const VSCODE_LM_CLIENT_CACHE_MAX_ENTRIES = 32
+const VSCODE_LM_MAX_PENDING_SELECTIONS = 64
 
-type VsCodeLmClientCacheEntry = {
-	generation: number
-	promise: Promise<vscode.LanguageModelChat>
-	settled: boolean
-}
+type VsCodeLmSelectionResult = { models: vscode.LanguageModelChat[] } | { error: unknown }
+type VsCodeLmSelectionWaiter = (result: VsCodeLmSelectionResult) => void
 
-const vsCodeLmClientCache = new Map<string, VsCodeLmClientCacheEntry>()
+const vsCodeLmClientCache = new Map<string, vscode.LanguageModelChat>()
+const pendingVsCodeLmSelections = new Map<string, Set<VsCodeLmSelectionWaiter>>()
+const vsCodeLmClientOwners = new Set<() => void>()
+let vsCodeLmCatalogObservers: vscode.Disposable[] | undefined
 let vsCodeLmClientCacheGeneration = 0
-let vsCodeLmClientCacheOwners = 0
 
 function getVsCodeLmClientCacheKey(selector: vscode.LanguageModelChatSelector): string {
 	return JSON.stringify([
@@ -154,83 +173,120 @@ function getVsCodeLmClientCacheKey(selector: vscode.LanguageModelChatSelector): 
 function invalidateVsCodeLmClientCache(): void {
 	vsCodeLmClientCacheGeneration++
 	vsCodeLmClientCache.clear()
+	for (const reset of vsCodeLmClientOwners) reset()
 }
 
-/**
- * Keep selector churn bounded without breaking the single-flight contract. An
- * unresolved selection can still have multiple handlers awaiting it, so pending
- * entries are retained above the settled steady-state cap. A separate hard cap
- * only drops the oldest mapping; it does not cancel or reject existing waiters,
- * which still own the same promise and settle normally.
- */
-function trimVsCodeLmClientCache(): void {
-	while (vsCodeLmClientCache.size > VSCODE_LM_CLIENT_CACHE_MAX_SETTLED_ENTRIES) {
-		const settledEntry = [...vsCodeLmClientCache].find(([, entry]) => entry.settled)
-		if (!settledEntry) break
-		vsCodeLmClientCache.delete(settledEntry[0])
+function observeVsCodeLmCatalog(): void {
+	if (vsCodeLmCatalogObservers) return
+	const observers = [
+		vscode.workspace.onDidChangeConfiguration((event) => {
+			if (event.affectsConfiguration("lm")) invalidateVsCodeLmClientCache()
+		}),
+	]
+	try {
+		if (vscode.lm?.onDidChangeChatModels) {
+			observers.push(vscode.lm.onDidChangeChatModels(invalidateVsCodeLmClientCache))
+		}
+		vsCodeLmCatalogObservers = observers
+	} catch (error) {
+		for (const observer of observers) observer.dispose()
+		throw error
 	}
+}
 
-	while (vsCodeLmClientCache.size > VSCODE_LM_CLIENT_CACHE_MAX_TOTAL_ENTRIES) {
-		const oldestKey = vsCodeLmClientCache.keys().next().value
-		if (typeof oldestKey !== "string") return
+function releaseIdleVsCodeLmCatalog(): void {
+	if (vsCodeLmClientOwners.size || pendingVsCodeLmSelections.size) return
+	for (const observer of vsCodeLmCatalogObservers ?? []) observer.dispose()
+	vsCodeLmCatalogObservers = undefined
+}
+
+function retainVsCodeLmClientOwner(reset: () => void): vscode.Disposable {
+	observeVsCodeLmCatalog()
+	vsCodeLmClientOwners.add(reset)
+	return {
+		dispose: () => {
+			vsCodeLmClientOwners.delete(reset)
+			if (!vsCodeLmClientOwners.size) vsCodeLmClientCache.clear()
+			releaseIdleVsCodeLmCatalog()
+		},
+	}
+}
+
+function rememberVsCodeLmClient(key: string, client: vscode.LanguageModelChat): void {
+	vsCodeLmClientCache.delete(key)
+	vsCodeLmClientCache.set(key, client)
+	const oldestKey = vsCodeLmClientCache.keys().next().value
+	if (oldestKey !== undefined && vsCodeLmClientCache.size > VSCODE_LM_CLIENT_CACHE_MAX_ENTRIES) {
 		vsCodeLmClientCache.delete(oldestKey)
 	}
 }
 
-function getCachedVsCodeLmClient(
+function subscribeToVsCodeLmSelection(
 	selector: vscode.LanguageModelChatSelector,
-	resolve: () => Promise<vscode.LanguageModelChat>,
-): Promise<vscode.LanguageModelChat> {
-	if (vsCodeLmClientCacheOwners === 0) return resolve()
-	const key = getVsCodeLmClientCacheKey(selector)
-	const cached = vsCodeLmClientCache.get(key)
-	if (cached?.generation === vsCodeLmClientCacheGeneration) {
-		// Refresh insertion order so settled eviction approximates LRU while an
-		// in-flight entry continues to expose the exact same shared promise.
-		vsCodeLmClientCache.delete(key)
-		vsCodeLmClientCache.set(key, cached)
-		return cached.promise
-	}
-
-	const generation = vsCodeLmClientCacheGeneration
-	let entry: VsCodeLmClientCacheEntry
-	let promise: Promise<vscode.LanguageModelChat>
-	promise = resolve().then(
-		(client) => {
-			entry.settled = true
-			// VS Code documents that retained clients remain valid until its model-change
-			// event. If that event races selection, re-query instead of caching a stale client.
-			if (generation !== vsCodeLmClientCacheGeneration && vsCodeLmClientCacheOwners > 0) {
-				return getCachedVsCodeLmClient(selector, resolve)
-			}
-			trimVsCodeLmClientCache()
-			return client
-		},
-		(error) => {
-			entry.settled = true
-			if (generation !== vsCodeLmClientCacheGeneration && vsCodeLmClientCacheOwners > 0) {
-				return getCachedVsCodeLmClient(selector, resolve)
-			}
-			if (vsCodeLmClientCache.get(key)?.promise === promise) {
-				vsCodeLmClientCache.delete(key)
-			}
-			trimVsCodeLmClientCache()
+	signal: AbortSignal,
+): Promise<vscode.LanguageModelChat[]> {
+	signal.throwIfAborted()
+	const key = `${vsCodeLmClientCacheGeneration}:${getVsCodeLmClientCacheKey(selector)}`
+	let waiters = pendingVsCodeLmSelections.get(key)
+	if (!waiters) {
+		if (pendingVsCodeLmSelections.size >= VSCODE_LM_MAX_PENDING_SELECTIONS) {
+			throw Object.assign(new Error("Too many pending VS Code LM model selections. Try again shortly."), {
+				code: "ModelSelectionBusy",
+				phase: "model-selection",
+				retryable: true,
+				retryCategory: "transport",
+			})
+		}
+		observeVsCodeLmCatalog()
+		const pending = new Set<VsCodeLmSelectionWaiter>()
+		pendingVsCodeLmSelections.set(key, pending)
+		waiters = pending
+		const finish = (result: VsCodeLmSelectionResult) => {
+			pendingVsCodeLmSelections.delete(key)
+			for (const waiter of pending) waiter(result)
+			releaseIdleVsCodeLmCatalog()
+		}
+		// VS Code exposes no cancellation token for selection. Keep its slot and
+		// catalog generation until the host call settles, even with no waiters.
+		try {
+			void Promise.resolve(vscode.lm.selectChatModels(selector)).then(
+				(models) => finish({ models }),
+				(error) => finish({ error }),
+			)
+		} catch (error) {
+			finish({ error })
 			throw error
-		},
-	)
-	entry = { generation, promise, settled: false }
-	vsCodeLmClientCache.set(key, entry)
-	trimVsCodeLmClientCache()
-	return promise
+		}
+	}
+	signal.throwIfAborted()
+	const pending = waiters
+	return new Promise((resolve, reject) => {
+		const receive = (result: VsCodeLmSelectionResult) => {
+			signal.removeEventListener("abort", abort)
+			if ("error" in result) reject(result.error)
+			else resolve(result.models)
+		}
+		const abort = () => {
+			pending.delete(receive)
+			reject(signal.reason)
+		}
+		pending.add(receive)
+		signal.addEventListener("abort", abort, { once: true })
+	})
 }
 
-function evictPendingVsCodeLmClient(
-	selector: vscode.LanguageModelChatSelector,
-	promise: Promise<vscode.LanguageModelChat>,
-): void {
-	const key = getVsCodeLmClientCacheKey(selector)
-	if (vsCodeLmClientCache.get(key)?.promise === promise) {
-		vsCodeLmClientCache.delete(key)
+async function withVsCodeLmSelectionTimeout<T>(
+	operation: (signal: AbortSignal) => Promise<T>,
+	name: string,
+	signal?: AbortSignal,
+): Promise<T> {
+	const control = createLinkedAbortController({ signal })
+	const timeout = new ApiRequestIdleTimeout(name, getApiRequestTimeout(), (error) => control.controller.abort(error))
+	try {
+		return await timeout.wait(operation(control.signal))
+	} finally {
+		timeout.dispose()
+		control.dispose()
 	}
 }
 
@@ -718,6 +774,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 	private client: vscode.LanguageModelChat | null
 	/** A model-catalog refresh applies at the next new step, not between capture and dispatch/retry. */
 	private preparedClient: vscode.LanguageModelChat | undefined
+	private readonly lifetime = new AbortController()
 	private disposables: vscode.Disposable[]
 	private currentRequestCancellation: vscode.CancellationTokenSource | null
 	private currentRequestControl: LinkedAbortController | null
@@ -735,32 +792,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		this.currentResponseStatefulMarker = undefined
 
 		try {
-			// Listen for model changes and reset client
-			this.disposables.push(
-				vscode.workspace.onDidChangeConfiguration((event) => {
-					if (event.affectsConfiguration("lm")) {
-						try {
-							this.resetClient()
-						} catch (error) {
-							console.error("Error during configuration change cleanup:", error)
-						}
-					}
-				}),
-			)
-
-			if (vscode.lm.onDidChangeChatModels) {
-				this.disposables.push(
-					vscode.lm.onDidChangeChatModels(() => {
-						this.resetClient()
-					}),
-				)
-			}
-			vsCodeLmClientCacheOwners++
-			this.disposables.push({
-				dispose: () => {
-					if (--vsCodeLmClientCacheOwners === 0) invalidateVsCodeLmClientCache()
-				},
-			})
+			this.disposables.push(retainVsCodeLmClientOwner(() => (this.client = null)))
 		} catch (error) {
 			// Ensure cleanup if constructor fails
 			this.dispose()
@@ -803,6 +835,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		try {
 			const client = await this.getClient(control.signal)
 			throwIfVsCodeLmRequestAborted(control.signal, "model-selection")
+			this.lifetime.signal.throwIfAborted()
 			this.preparedClient = client
 		} finally {
 			control.dispose()
@@ -828,12 +861,16 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 	 * const chatClient = await createClient(selector);
 	 */
 	async createClient(selector: vscode.LanguageModelChatSelector): Promise<vscode.LanguageModelChat> {
-		return this.selectClient(selector, true)
+		return withVsCodeLmSelectionTimeout(
+			(signal) => this.selectClient(selector, signal),
+			"VS Code LM model selection",
+			this.lifetime.signal,
+		)
 	}
 
 	private async selectClient(
 		selector: vscode.LanguageModelChatSelector,
-		applyConfiguredTimeout: boolean,
+		signal: AbortSignal,
 	): Promise<vscode.LanguageModelChat> {
 		try {
 			if (
@@ -857,10 +894,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				selector.vendor === "copilot" && selector.family && !selector.id && !selector.version
 					? getVscodeLlmExactModelId(selector)
 					: undefined
-			const selection = vscode.lm.selectChatModels(catalogModelId ? { vendor: "copilot" } : selector)
-			const models = applyConfiguredTimeout
-				? await withApiRequestTimeout(selection, "VS Code LM model selection", getApiRequestTimeout())
-				: await selection
+			const models = await subscribeToVsCodeLmSelection(catalogModelId ? { vendor: "copilot" } : selector, signal)
 
 			const selectorEntries = Object.entries(selector).filter(
 				(entry): entry is [keyof vscode.LanguageModelChatSelector, string] =>
@@ -928,6 +962,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 	 * Tool calls handling is currently a work in progress.
 	 */
 	dispose(): void {
+		this.lifetime.abort()
 		for (const disposable of this.disposables) {
 			disposable.dispose()
 		}
@@ -948,6 +983,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		content: Array<Anthropic.Messages.ContentBlockParam>,
 		metadata?: ApiHandlerCountTokensMetadata,
 	): Promise<number> {
+		this.lifetime.signal.throwIfAborted()
 		if (metadata?.signal?.aborted) {
 			throw getAbortSignalReason(metadata.signal)
 		}
@@ -1024,7 +1060,8 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			signal: metadata?.signal,
 			deadline: remoteDeadline === undefined ? timeoutDeadline : Math.min(timeoutDeadline, remoteDeadline),
 		})
-		const disposeSignalBridge = bridgeAbortSignalToVsCodeCancellation(requestControl.signal, tempCancellation)
+		const countSignal = this.withLifetime(requestControl.signal)
+		const disposeSignalBridge = bridgeAbortSignalToVsCodeCancellation(countSignal, tempCancellation)
 		let linkedCancellation: vscode.Disposable | undefined
 
 		if (this.currentRequestCancellation) {
@@ -1044,11 +1081,9 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				return useFallback()
 			}
 
-			const tokenCount = await raceApiStreamAbort(
-				client.countTokens(text, tempCancellation.token),
-				requestControl.signal,
-			)
+			const tokenCount = await raceApiStreamAbort(client.countTokens(text, tempCancellation.token), countSignal)
 
+			this.lifetime.signal.throwIfAborted()
 			if (metadata?.signal?.aborted) {
 				throw getAbortSignalReason(metadata.signal)
 			}
@@ -1069,6 +1104,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 
 			return Math.ceil(tokenCount)
 		} catch (error) {
+			this.lifetime.signal.throwIfAborted()
 			if (metadata?.signal?.aborted) {
 				throw getAbortSignalReason(metadata.signal)
 			}
@@ -1111,19 +1147,6 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		}
 	}
 
-	private resetClient(): void {
-		this.client = null
-		invalidateVsCodeLmClientCache()
-	}
-
-	private resolveConfiguredClient(): Promise<vscode.LanguageModelChat> {
-		const selector = this.options.vsCodeLmModelSelector || {}
-		// Selection is shared across cold handlers. Each waiter owns its timeout and
-		// cancellation below so abandoning one request cannot strand a timer or
-		// cancel another handler that is awaiting the same VS Code host operation.
-		return getCachedVsCodeLmClient(selector, () => this.selectClient(selector, false))
-	}
-
 	private finishRequest(
 		cancellation: vscode.CancellationTokenSource,
 		requestControl: LinkedAbortController,
@@ -1150,39 +1173,52 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		cancellation.dispose()
 	}
 
+	private withLifetime(signal?: AbortSignal): AbortSignal {
+		return signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
+	}
+
 	private async getClient(signal?: AbortSignal): Promise<vscode.LanguageModelChat> {
+		this.lifetime.signal.throwIfAborted()
 		if (signal) {
 			throwIfVsCodeLmRequestAborted(signal, "model-selection")
 		}
+		if (this.client) return this.client
 
-		if (!this.client) {
+		try {
 			const selector = this.options.vsCodeLmModelSelector || {}
-			const pendingClient = this.resolveConfiguredClient()
-			try {
-				const client = await withApiRequestTimeout(
-					raceApiStreamAbort(pendingClient, signal),
-					"VS Code LM model selection",
-					getApiRequestTimeout(),
-				)
-				if (signal) {
-					throwIfVsCodeLmRequestAborted(signal, "model-selection")
-				}
-				if (!client) {
-					throw new vscode.CancellationError()
-				}
-				this.client = client
-			} catch (error) {
-				evictPendingVsCodeLmClient(selector, pendingClient)
-				if (signal?.aborted) {
-					throw getVsCodeLmRequestAbortError(signal, "model-selection")
-				}
-				const message = error instanceof Error ? error.message : "Unknown error"
-				console.error("Alpha <Language Model API>: Client creation failed:", message)
-				throw wrapVsCodeLmClientError(`Alpha <Language Model API>: Failed to create client: ${message}`, error)
+			const key = getVsCodeLmClientCacheKey(selector)
+			return await withVsCodeLmSelectionTimeout(
+				async (selectionSignal) => {
+					while (true) {
+						selectionSignal.throwIfAborted()
+						const generation = vsCodeLmClientCacheGeneration
+						try {
+							const client =
+								vsCodeLmClientCache.get(key) ?? (await this.selectClient(selector, selectionSignal))
+							selectionSignal.throwIfAborted()
+							if (generation !== vsCodeLmClientCacheGeneration) continue
+							if (this.disposables.length) {
+								rememberVsCodeLmClient(key, client)
+								this.client = client
+							}
+							return client
+						} catch (error) {
+							selectionSignal.throwIfAborted()
+							if (generation === vsCodeLmClientCacheGeneration) throw error
+						}
+					}
+				},
+				"VS Code LM model selection",
+				this.withLifetime(signal),
+			)
+		} catch (error) {
+			if (signal?.aborted) {
+				throw getVsCodeLmRequestAbortError(signal, "model-selection")
 			}
+			const message = error instanceof Error ? error.message : "Unknown error"
+			console.error("Alpha <Language Model API>: Client creation failed:", message)
+			throw wrapVsCodeLmClientError(`Alpha <Language Model API>: Failed to create client: ${message}`, error)
 		}
-
-		return this.client
 	}
 
 	override async *createMessage(
@@ -1333,7 +1369,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 				if (typeof chunk === "string") {
 					semanticOutputObserved ||= chunk.length > 0
 					accumulatedText.push(chunk)
-					reportedUsage = undefined
+					if (chunk.length > 0) reportedUsage = undefined
 					yield {
 						type: "text",
 						text: chunk,
@@ -1371,14 +1407,14 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 
 					accumulatedText.push(chunk.value)
 					semanticOutputObserved ||= chunk.value.length > 0
-					reportedUsage = undefined
+					if (chunk.value.length > 0) reportedUsage = undefined
 					yield {
 						type: "text",
 						text: chunk.value,
 					}
 				} else if (isToolIntent) {
 					semanticOutputObserved = true
-					const call = serializeVsCodeLmToolCall(chunk)
+					const call = serializeVsCodeLmToolCall(chunk, client)
 					if (!call.ok || tools.length === 0) {
 						toolValidationFailed = true
 						yield createApiStreamError({
@@ -1400,7 +1436,13 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 					}
 					accumulatedText.push(call.arguments)
 					reportedUsage = undefined
-					yield { type: "tool_call", id: call.id, name: call.name, arguments: call.arguments }
+					yield {
+						type: "tool_call",
+						id: call.id,
+						name: call.name,
+						arguments: call.arguments,
+						...(call.providerItem ? { providerItem: call.providerItem } : {}),
+					}
 					yield { type: "tool_call_end", id: call.id }
 				} else if (getVsCodeLmMetadataMimeType(chunk) === "usage") {
 					const usage = getVsCodeLmUsage(chunk)
@@ -1550,7 +1592,8 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		}
 	}
 
-	async completePrompt(prompt: string, metadata?: ApiHandlerSingleCompletionMetadata): Promise<string> {
+	async completePrompt(prompt: string, caller?: ApiHandlerSingleCompletionMetadata): Promise<string> {
+		const metadata = { ...caller, signal: this.withLifetime(caller?.signal) }
 		let cancellation: vscode.CancellationTokenSource | undefined
 		let responseIterator: AsyncIterator<unknown> | undefined
 		let streamIdleTimeout: ApiRequestIdleTimeout | undefined
@@ -1651,10 +1694,9 @@ async function discoverVsCodeLmModels() {
 	try {
 		// An unscoped selector waits for every VS Code vendor, including unrelated providers.
 		const models =
-			(await withApiRequestTimeout(
-				vscode.lm.selectChatModels({ vendor: "copilot" }),
+			(await withVsCodeLmSelectionTimeout(
+				(signal) => subscribeToVsCodeLmSelection({ vendor: "copilot" }, signal),
 				"VS Code LM model list refresh",
-				getApiRequestTimeout(),
 			)) || []
 		// Live selectors are the authority for account-specific routing. Static
 		// catalog entries describe capabilities, but must never become clickable

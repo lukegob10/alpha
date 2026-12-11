@@ -14,7 +14,7 @@ import { TaskToolCatalogCache } from "../TaskToolCatalogCache"
 
 vi.mock("../../../services/code-index/manager", () => ({
 	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true }),
+		getInstance: () => ({ isSearchAvailable: true }),
 	},
 }))
 

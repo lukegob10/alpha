@@ -80,6 +80,19 @@ describe("bounded command results", () => {
 		)
 	})
 
+	it.each([
+		[{ exit_code: 7 }, "commandSession.launcherExited"],
+		[{ signal: "SIGTERM" }, "commandSession.launcherSignalled"],
+	] as const)("distinguishes the exited launcher from the open command session", (leader, label) => {
+		const text = formatCommandToolResult(
+			{ wall_time_seconds: 1, session_id: 42, output: "", leader_exit: leader },
+			0,
+		)
+		expect(text).toContain(label)
+		expect(text).not.toContain("Process running")
+		expect(text).not.toContain("Process exited with code")
+	})
+
 	it("preserves the complete Codex header under a small output cap", () => {
 		const formatted = formatCommandToolResult(
 			{ wall_time_seconds: 0.125, output: "x".repeat(1_000), exit_code: 0 },

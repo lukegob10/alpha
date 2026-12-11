@@ -1,10 +1,22 @@
 import { describe, expect, it, vi } from "vitest"
-import { TaskLifecycleState, type AlphaMessage, type ExtensionMessage, type HistoryItem } from "@alpha-code/types"
+import * as path from "node:path"
+import * as vscode from "vscode"
+import {
+	TaskLifecycleState,
+	type AlphaMessage,
+	type ExtensionMessage,
+	type HistoryItem,
+	type WebviewMessage,
+} from "@alpha-code/types"
 
 import { AlphaProvider } from "../AlphaProvider"
 import { TaskSessionRegistry } from "../TaskSessionRegistry"
 import { Task } from "../../task/Task"
 import * as taskReadPreview from "../../task-persistence/taskReadPreview"
+import { openFile } from "../../../integrations/misc/open-file"
+import * as workspacePath from "../../../utils/path"
+
+vi.mock("../../../integrations/misc/open-file", () => ({ openFile: vi.fn() }))
 
 vi.mock("../../task/Task", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../task/Task")>()),
@@ -50,6 +62,95 @@ const createProvider = () => {
 	})
 	return { provider, taskSessions, post, finalize, postTaskState, postState, publishTranscript }
 }
+
+describe("workspace navigation receipt", () => {
+	function attach(provider: AlphaProvider, queue: Promise<void>) {
+		Object.assign(provider, { webviewMessageQueue: queue, webviewDisposables: [] })
+		let current = true
+		let receive!: (message: WebviewMessage) => Promise<void> | undefined
+		Reflect.get(provider, "setWebviewMessageListener").call(
+			provider,
+			{
+				onDidReceiveMessage: (listener: typeof receive) => {
+					receive = listener
+					return { dispose: vi.fn() }
+				},
+			},
+			() => current,
+		)
+		return { receive, detach: () => (current = false) }
+	}
+
+	it("opens file, mention and image paths from their receipt-time task despite a task switch", async () => {
+		vi.mocked(openFile).mockClear()
+		const executeCommand = vi.spyOn(vscode.commands, "executeCommand")
+		const { provider, taskSessions } = createProvider()
+		const queue = barrier()
+		const { receive } = attach(provider, queue.promise)
+		const originalRoot = path.resolve("worktree-a")
+		const first = Object.assign(createTask("task-a"), { cwd: originalRoot })
+		const next = Object.assign(createTask("task-b"), { cwd: path.resolve("worktree-b") })
+		taskSessions.register(first)
+		taskSessions.register(next, { focus: false })
+		const openingFile = receive({ type: "openFile", text: "shared.ts", values: { line: 4 } })
+		const openingMention = receive({ type: "openMention", text: "/shared.ts" })
+		taskSessions.focus(next.taskId)
+		const openingImage = receive({ type: "openImage", taskId: first.taskId, text: "shared.png" })
+		queue.resolve()
+		try {
+			await Promise.all([openingFile, openingMention, openingImage])
+			expect(openFile).toHaveBeenCalledTimes(2)
+			expect(openFile).toHaveBeenNthCalledWith(1, "shared.ts", { cwd: originalRoot, line: 4 })
+			expect(openFile).toHaveBeenNthCalledWith(2, path.join(originalRoot, "shared.ts"), { literalPath: true })
+			expect(executeCommand).toHaveBeenCalledWith(
+				"vscode.open",
+				vscode.Uri.file(path.join(originalRoot, "shared.png")),
+			)
+		} finally {
+			executeCommand.mockRestore()
+		}
+	})
+
+	it("keeps the draft folder active at receipt and drops messages from a detached view", async () => {
+		vi.mocked(openFile).mockClear()
+		const { provider } = createProvider()
+		const queue = barrier()
+		const originalRoot = path.resolve("draft-a")
+		const getWorkspacePath = vi.spyOn(workspacePath, "getWorkspacePath").mockReturnValue(originalRoot)
+		const { receive, detach } = attach(provider, queue.promise)
+		const openingFile = receive({ type: "openFile", text: "shared.ts" })
+		getWorkspacePath.mockReturnValue(path.resolve("draft-b"))
+		queue.resolve()
+		try {
+			await openingFile
+			expect(openFile).toHaveBeenCalledExactlyOnceWith("shared.ts", { cwd: originalRoot })
+			const dropped = receive({ type: "openFile", text: "dismissed.ts" })
+			detach()
+			await dropped
+			expect(openFile).toHaveBeenCalledOnce()
+		} finally {
+			getWorkspacePath.mockRestore()
+		}
+	})
+
+	it("requires a workspace for relative source navigation and keeps absolute file opens available", async () => {
+		vi.mocked(openFile).mockClear()
+		const { provider } = createProvider()
+		const { receive } = attach(provider, Promise.resolve())
+		const getWorkspacePath = vi.spyOn(workspacePath, "getWorkspacePath").mockReturnValue("")
+		try {
+			await receive({ type: "openFile", text: "shared.ts" })
+			await receive({ type: "openMention", text: "/shared.ts" })
+			expect(openFile).not.toHaveBeenCalled()
+
+			const absolutePath = path.resolve("shared.ts")
+			await receive({ type: "openFile", text: absolutePath })
+			expect(openFile).toHaveBeenCalledExactlyOnceWith(absolutePath, undefined)
+		} finally {
+			getWorkspacePath.mockRestore()
+		}
+	})
+})
 
 describe("blank-task navigation generations", () => {
 	function setupCompletedReopen() {
@@ -216,7 +317,10 @@ describe("blank-task navigation generations", () => {
 			hydration.resolve()
 			await opening
 			await publishing(full)
-			expect(post).toHaveBeenLastCalledWith({ type: "state", state: full })
+			expect(post).toHaveBeenLastCalledWith({
+				type: "state",
+				state: { ...full, taskNavigationGeneration: provider.getTaskNavigationGeneration() },
+			})
 		} finally {
 			hydration.resolve()
 			release.resolve()
@@ -481,6 +585,80 @@ describe("blank-task navigation generations", () => {
 			success: false,
 		})
 	})
+
+	it.each(["explicit", "legacy"] as const)(
+		"abandons a superseded foreground %s history restore while resolving its profile",
+		async (kind) => {
+			const { provider, post, taskSessions } = createProvider()
+			const lookupEntered = barrier()
+			const lookupReleased = barrier()
+			const saved = createTask("saved")
+			const next = createTask("next")
+			taskSessions.register(next, { focus: false })
+			const profile = { id: "saved-profile-id", name: "saved-profile", apiProvider: "openai" }
+			const writeSettings = vi.fn(async () => undefined)
+			const onCreated = vi.fn()
+			Object.assign(provider, {
+				taskStack: [],
+				taskCreationCallback: onCreated,
+				context: { workspaceState: { get: () => false } },
+				contextProxy: { getValues: () => ({}) },
+				getProviderSettingsSnapshot: () => ({ apiProvider: "openai" }),
+				updateGlobalState: writeSettings,
+				providerSettingsManager: {
+					getModeConfigId: async () => profile.id,
+					listConfig: async () => {
+						if (kind === "explicit") {
+							lookupEntered.resolve()
+							await lookupReleased.promise
+						}
+						return [profile]
+					},
+					getProfile: async () => {
+						lookupEntered.resolve()
+						await lookupReleased.promise
+						return profile
+					},
+				},
+				agentControlStore: { retryPendingMailboxClaimSettlements: async () => undefined },
+			})
+			vi.spyOn(provider, "getTaskWithId").mockResolvedValue({
+				historyItem: {
+					id: saved.taskId,
+					mode: "architect",
+					...(kind === "explicit" ? { apiConfigName: profile.name } : {}),
+				} as HistoryItem,
+				taskDirPath: "/task",
+				apiConversationHistoryFilePath: "/task/api.json",
+				uiMessagesFilePath: "/task/ui.json",
+				apiConversationHistory: [],
+			})
+			let opened: boolean | undefined
+			await vi.mocked(Task).withImplementation(
+				function (options) {
+					options.onCreated?.(saved)
+					return saved
+				},
+				async () => {
+					const opening = provider.showTaskWithId(saved.taskId)
+					try {
+						expect(await Promise.race([lookupEntered.promise.then(() => "lookup"), opening])).toBe("lookup")
+						await provider.showTaskWithId(next.taskId)
+					} finally {
+						lookupReleased.resolve()
+						opened = await opening
+					}
+				},
+			)
+
+			expect(provider.getActiveTaskId()).toBe(next.taskId)
+			expect(provider.getLiveTask(saved.taskId)).toBeUndefined()
+			expect(onCreated).not.toHaveBeenCalled()
+			expect(writeSettings).not.toHaveBeenCalled()
+			expect(opened).toBe(false)
+			expect(post).toHaveBeenCalledWith({ type: "taskOpenResult", taskId: saved.taskId, success: false })
+		},
+	)
 
 	it("finishes mandatory completion finalization without replacing a newer selection", async () => {
 		const { provider, taskSessions, finalize, postTaskState, post } = createProvider()

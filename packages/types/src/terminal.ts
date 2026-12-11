@@ -10,6 +10,8 @@ export const commandExecutionStatusSchema = z.discriminatedUnion("status", [
 		taskId: z.string().optional(),
 		toolCallId: z.string().optional(),
 		status: z.literal("started"),
+		/** Physical command identity. The row's executionId also spans transport fallback. */
+		processExecutionId: z.string().min(1).optional(),
 		pid: z.number().optional(),
 		command: z.string(),
 	}),

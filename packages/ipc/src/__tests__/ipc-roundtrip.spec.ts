@@ -116,6 +116,13 @@ it.each(endpointForms)(
 			})
 			expect(await receivedFirst).toEqual([firstEvent])
 			expect(await receivedSecond).toEqual([secondEvent])
+			phase = "broadcast event"
+			const receivedBroadcast = [first, second].map((client) =>
+				once(client, IpcMessageType.TaskEvent, { signal }),
+			)
+			server.broadcast({ type: IpcMessageType.TaskEvent, origin: IpcOrigin.Server, data: firstEvent })
+			expect(await Promise.all(receivedBroadcast)).toEqual([[firstEvent], [firstEvent]])
+
 			const disconnected = [
 				once(first, IpcMessageType.Disconnect, { signal }),
 				once(second, IpcMessageType.Disconnect, { signal }),

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import * as vscode from "vscode"
 
 import type { AlphaProvider } from "../AlphaProvider"
+import type { Task } from "../../task/Task"
 import { webviewMessageHandler } from "../webviewMessageHandler"
 import { ProviderProfileUnavailableError } from "../../config/ProviderSettingsManager"
 import i18next from "../../../i18n"
@@ -155,6 +156,8 @@ describe("saved provider selection availability", () => {
 		}
 		vi.spyOn(vscode.window, "showInformationMessage").mockImplementationOnce(showConfirmation)
 		const original = { id: "old", name: "Saved", availability: "invalid" as const }
+		const task = { taskId: "original" } as Task
+		const target = { task, mode: "code" } as const
 		const listConfig = vi.fn(async () => [original])
 		const remove = vi.fn(async () => undefined)
 		const provider = {
@@ -162,12 +165,33 @@ describe("saved provider selection availability", () => {
 			deleteProviderProfile: remove,
 			log: vi.fn(),
 		} as unknown as AlphaProvider
-		const pending = webviewMessageHandler(provider, { type: "deleteApiConfiguration", text: "Saved" })
+		const pending = webviewMessageHandler(
+			provider,
+			{ type: "deleteApiConfiguration", text: "Saved", apiConfigurationDeleteId: "old" },
+			{ providerProfileAction: { target } },
+		)
 		await entered.promise
 		listConfig.mockResolvedValue([{ ...original, id: "successor" }])
 		confirm(common.answers.yes)
 		await pending
 
-		expect(remove).toHaveBeenCalledExactlyOnceWith(original)
+		expect(remove).toHaveBeenCalledExactlyOnceWith(original, target)
+	})
+
+	it("does not confirm deletion for a different profile that reused the displayed name", async () => {
+		const confirm = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined)
+		const remove = vi.fn()
+		const provider = {
+			providerSettingsManager: { listConfig: vi.fn().mockResolvedValue([{ name: "Saved", id: "successor" }]) },
+			deleteProviderProfile: remove,
+		} as unknown as AlphaProvider
+		await webviewMessageHandler(provider, {
+			type: "deleteApiConfiguration",
+			text: "Saved",
+			apiConfigurationDeleteId: "old",
+		})
+		expect(confirm).not.toHaveBeenCalled()
+		expect(remove).not.toHaveBeenCalled()
+		expect(vscode.window.showErrorMessage).toHaveBeenCalledOnce()
 	})
 })

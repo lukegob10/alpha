@@ -55,6 +55,7 @@ const successfulResult: ApiMessage = {
 interface RecoveryBoundary {
 	apiConversationHistory: ApiMessage[]
 	alphaMessages: AlphaMessage[]
+	resumeTaskFromHistory(): Promise<void>
 	recoverIncompleteCanonicalToolCallsForResume(): Promise<void>
 	recoverConversationRewind(): Promise<void>
 	buildCleanConversationHistory(history: ApiMessage[]): Anthropic.MessageParam[]
@@ -150,6 +151,41 @@ function results(history: ApiMessage[]) {
 }
 
 describe("cold recovery conformance across durable owners", () => {
+	it.each([
+		{ text: "null", retainedReceipt: true },
+		{ text: "{", retainedReceipt: true },
+		{ text: "[]", retainedReceipt: true },
+		{ text: '"legacy"', retainedReceipt: true },
+		{ text: '{"apiProtocol":"openai"}', retainedReceipt: false },
+		{ text: '{"cost":0}', retainedReceipt: true },
+		{ text: '{"cancelReason":"user_cancelled"}', retainedReceipt: true },
+	])("reopens history safely with a saved request receipt of $text", async ({ text, retainedReceipt }) => {
+		const options = { taskId: TASK_ID, globalStoragePath: directory }
+		const savedRequest: AlphaMessage = { ts: 1, type: "say", say: "user_feedback", text: instruction }
+		const receipt: AlphaMessage = { ts: 2, type: "say", say: "api_req_started", text }
+		await saveTaskMessages({ ...options, messages: [savedRequest, receipt] })
+		const uiPath = path.join(directory, "tasks", TASK_ID, "ui_messages.json")
+		const originalUi = await fs.readFile(uiPath, "utf8")
+		await save(retained)
+		const task = await coldTask(await journal())
+		const ask = vi.fn().mockResolvedValue({ response: "noButtonClicked" })
+		const postTaskStateToWebview = vi.fn()
+		Object.assign(task, {
+			apiConversationHistory: [],
+			providerRef: { deref: () => ({ getLiveTaskIds: () => [], postTaskStateToWebview }) },
+			ask,
+			initiateTaskLoop: vi.fn().mockResolvedValue(undefined),
+		})
+
+		await task.resumeTaskFromHistory()
+
+		expect(task.alphaMessages).toEqual(retainedReceipt ? [savedRequest, receipt] : [savedRequest])
+		expect(task.apiConversationHistory).toEqual(retained)
+		expect(postTaskStateToWebview).toHaveBeenCalledOnce()
+		expect(ask).toHaveBeenCalledWith("resume_task")
+		expect(await fs.readFile(uiPath, "utf8")).toBe(originalUi)
+	})
+
 	// Codex ac558e2a normalize.rs repairs missing outputs without executing calls.
 	// Alpha intentionally preserves indeterminate effects rather than generic aborted text.
 	it.each([

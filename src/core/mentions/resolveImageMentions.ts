@@ -16,8 +16,9 @@ const MAX_IMAGES_PER_MESSAGE = 20
 export interface ResolveImageMentionsOptions {
 	text: string
 	images?: string[]
-	cwd: string
+	cwd?: string
 	alphaIgnoreController?: { validateAccess: (filePath: string) => boolean }
+	signal?: AbortSignal
 	/** Whether the current model supports images. Defaults to true. */
 	supportsImages?: boolean
 	/** Maximum size per image file in MB. Defaults to 5MB. */
@@ -69,17 +70,19 @@ export async function resolveImageMentions({
 	images,
 	cwd,
 	alphaIgnoreController,
+	signal,
 	supportsImages = true,
 	maxImageFileSize = DEFAULT_MAX_IMAGE_FILE_SIZE_MB,
 	maxTotalImageSize = DEFAULT_MAX_TOTAL_IMAGE_SIZE_MB,
 }: ResolveImageMentionsOptions): Promise<ResolveImageMentionsResult> {
+	signal?.throwIfAborted()
 	const existingImages = Array.isArray(images) ? images : []
 	if (existingImages.length >= MAX_IMAGES_PER_MESSAGE) {
 		return { text, images: existingImages.slice(0, MAX_IMAGES_PER_MESSAGE) }
 	}
 
 	// If model doesn't support images, skip image processing entirely
-	if (!supportsImages) {
+	if (!supportsImages || !cwd) {
 		return { text, images: existingImages }
 	}
 
@@ -100,6 +103,7 @@ export async function resolveImageMentions({
 	const newImages: string[] = []
 
 	for (const mention of imageMentions) {
+		signal?.throwIfAborted()
 		if (existingImages.length + newImages.length >= MAX_IMAGES_PER_MESSAGE) {
 			break
 		}
@@ -117,6 +121,7 @@ export async function resolveImageMentions({
 		// Validate image size limits (matches read_file behavior)
 		try {
 			const [realCwd, realPath] = await Promise.all([fs.realpath(cwd), fs.realpath(absPath)])
+			signal?.throwIfAborted()
 			if (!isPathWithinCwd(realPath, realCwd)) continue
 			if (alphaIgnoreController && !alphaIgnoreController.validateAccess(realPath)) continue
 			// Read the admitted target so a later alias change cannot redirect the read.
@@ -135,7 +140,7 @@ export async function resolveImageMentions({
 
 			const { dataUrl, buffer } = await readImageAsDataUrlWithBuffer(
 				realPath,
-				undefined,
+				signal,
 				Math.floor(
 					Math.min(maxImageFileSize, maxTotalImageSize - imageMemoryTracker.getTotalMemoryUsed()) *
 						1024 *
@@ -146,6 +151,7 @@ export async function resolveImageMentions({
 
 			imageMemoryTracker.addMemoryUsage(buffer.length / (1024 * 1024))
 		} catch {
+			signal?.throwIfAborted()
 			// Fail-soft: skip unreadable/missing files.
 			continue
 		}

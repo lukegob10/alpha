@@ -31,8 +31,10 @@ vi.mock("vscode", () => {
 })
 
 // Mock persistence helpers used by provider reopen flow BEFORE importing provider
-vi.mock("../core/task-persistence/taskMessages", () => ({
+vi.mock(import("../core/task-persistence/taskMessages"), async (importOriginal) => ({
+	...(await importOriginal()),
 	readTaskMessages: vi.fn().mockResolvedValue([]),
+	saveTaskMessages: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock("../core/task-persistence", () => ({
 	readApiMessages: vi.fn().mockResolvedValue([]),

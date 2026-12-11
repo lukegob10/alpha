@@ -7,6 +7,7 @@ import { AlphaCodeEventName, type HistoryItem } from "@alpha-code/types"
 import { taskMetadata } from "../../task-persistence/taskMetadata"
 import { TaskHistoryStore } from "../../task-persistence/TaskHistoryStore"
 import { AlphaProvider } from "../../webview/AlphaProvider"
+import { webviewMessageHandler } from "../../webview/webviewMessageHandler"
 import { Task } from "../Task"
 import { WorkspaceMutationGate } from "../WorkspaceMutationGate"
 
@@ -101,6 +102,131 @@ describe("Task metadata mode ownership", () => {
 		Reflect.set(provider, "getLiveTask", (taskId: string) => (taskId === task.taskId ? task : undefined))
 		return { store, item, provider, task, workspaceMutationGate }
 	}
+
+	const approvalHarness = async (initial: "ask" | "bypass") => {
+		const harness = await makeHarness("code", "interrupted")
+		const { provider, task, item, store } = harness
+		await store.upsert({ ...item, approvalMode: initial })
+		Object.assign(task, { taskApprovalMode: initial, taskApprovalModePersistence: Promise.resolve(true) })
+		vi.spyOn(provider, "canAcceptTaskInput").mockReturnValue(true)
+		vi.spyOn(provider, "postStateToWebview").mockResolvedValue(undefined)
+		const post = vi.spyOn(provider, "postMessageToWebview").mockResolvedValue(undefined)
+		const select = (approvalMode: "ask" | "bypass") =>
+			webviewMessageHandler(provider, {
+				type: "setTaskApprovalMode",
+				taskApprovalModeUpdate: { requestId: approvalMode, taskId: item.id, approvalMode },
+			})
+		return { ...harness, select, post }
+	}
+
+	it.each([
+		{ initial: "ask", selected: "bypass", effective: "ask" },
+		{ initial: "bypass", selected: "ask", effective: "ask" },
+	] as const)(
+		"keeps $effective authority when selecting $selected fails and permits retry",
+		async ({ initial, selected, effective }) => {
+			const { task, item, provider, post, select } = await approvalHarness(initial)
+			const entered = deferred()
+			const released = deferred()
+			vi.spyOn(provider, "updateTaskHistory").mockImplementationOnce(async () => {
+				entered.resolve()
+				await released.promise
+				throw new Error("Injected approval history write failure")
+			})
+			const pending = select(selected)
+			try {
+				await entered.promise
+				expect(post).not.toHaveBeenCalled()
+				expect(task.getTaskApprovalMode()).toBe(effective)
+			} finally {
+				released.resolve()
+				await pending
+			}
+			expect(post).toHaveBeenCalledWith(
+				expect.objectContaining({
+					taskApprovalModeUpdateResult: expect.objectContaining({
+						status: "rejected",
+					}),
+				}),
+			)
+			expect(task.getTaskApprovalMode()).toBe(effective)
+			expect((await makeStore(storage, stores)).get(item.id)?.approvalMode).toBe(initial)
+			await select(selected)
+			expect(post).toHaveBeenCalledWith(
+				expect.objectContaining({
+					taskApprovalModeUpdateResult: expect.objectContaining({
+						status: "applied",
+						approvalMode: selected,
+					}),
+				}),
+			)
+			expect(task.getTaskApprovalMode()).toBe(selected)
+			expect((await makeStore(storage, stores)).get(item.id)?.approvalMode).toBe(selected)
+		},
+	)
+
+	it.each(["revoked", "replaced"] as const)(
+		"discards a permission increase %s before its durable write",
+		async (cause) => {
+			const { task, provider, item, select, post } = await approvalHarness("ask")
+			const entered = deferred()
+			const released = deferred()
+			const write = provider.updateTaskHistory.bind(provider)
+			vi.spyOn(provider, "updateTaskHistory").mockImplementationOnce(async (next, options) => {
+				entered.resolve()
+				await released.promise
+				return write(next, options)
+			})
+			const granting = select("bypass")
+			let revoking: Promise<void> | undefined
+			try {
+				await entered.promise
+				if (cause === "revoked") revoking = select("ask")
+				else vi.spyOn(provider, "getLiveTask").mockReturnValue(undefined)
+			} finally {
+				released.resolve()
+				await Promise.all([granting, revoking])
+			}
+			expect(post).toHaveBeenCalledWith(
+				expect.objectContaining({
+					taskApprovalModeUpdateResult: expect.objectContaining({
+						requestId: "bypass",
+						status: cause === "revoked" ? "rejected" : "targetUnavailable",
+					}),
+				}),
+			)
+			expect(task.getTaskApprovalMode()).toBe("ask")
+			expect((await makeStore(storage, stores)).get(item.id)?.approvalMode).toBe("ask")
+		},
+	)
+
+	it("keeps an acknowledged approval restriction after a delayed lifecycle write", async () => {
+		const { provider, task, item, store, select } = await approvalHarness("bypass")
+		const entered = deferred()
+		const released = deferred()
+		const projected = deferred()
+		const write = provider.updateTaskHistory.bind(provider)
+		vi.spyOn(provider, "updateTaskHistory").mockImplementation(async (next, options) => {
+			if (next.status !== "active" || next.approvalMode !== "bypass") return write(next, options)
+			entered.resolve()
+			await released.promise
+			try {
+				return await write(next, options)
+			} finally {
+				projected.resolve()
+			}
+		})
+		provider.markCompletionWait(task.taskId, "verification")
+		try {
+			await entered.promise
+			await select("ask")
+			expect(store.get(item.id)?.approvalMode).toBe("ask")
+		} finally {
+			released.resolve()
+		}
+		await projected.promise
+		expect((await makeStore(storage, stores)).get(item.id)).toMatchObject({ approvalMode: "ask", status: "active" })
+	})
 
 	it("preserves newer durable metadata when a mode switch starts from a stale history row", async () => {
 		const { store, item, provider, task } = await makeHarness("code", "interrupted")

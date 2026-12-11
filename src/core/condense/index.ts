@@ -67,7 +67,9 @@ export function toolCallToText(block: Record<string, unknown>): string {
 	const nestedFunction = typeof block.function === "object" && block.function !== null ? block.function : undefined
 	const functionRecord = nestedFunction as { name?: unknown; arguments?: unknown } | undefined
 	const name = block.name ?? functionRecord?.name ?? "unknown"
-	const input = block.input ?? functionRecord?.arguments ?? ""
+	// Match saved-call replay precedence while preserving the original argument text.
+	const input =
+		"input" in block ? block.input : "arguments" in block ? block.arguments : (functionRecord?.arguments ?? "")
 	const renderedInput = typeof input === "object" && input !== null ? JSON.stringify(input, null, 2) : String(input)
 	return `[Tool Use: ${String(name)}]${formatToolCallId(getToolCallId(block))}\n${renderedInput}`
 }
@@ -190,7 +192,7 @@ export function hasToolCallResultIntegrity(messages: ApiMessage[]): boolean {
 
 export const DEFAULT_RECENT_TAIL_TOKENS = 16_384
 
-const MAX_PRESERVED_USER_MESSAGE_TOKENS = 20_000
+export const MAX_PRESERVED_USER_MESSAGE_TOKENS = 20_000
 const USER_MESSAGE_RECORD_PATTERN = /^<user_message>[\s\S]*<\/user_message>$/i
 const USER_MESSAGE_TRUNCATION_GAP = "\n\n[... middle content omitted during compaction ...]\n\n"
 const USER_MESSAGE_TRUNCATION_NOTE = "[This user message was shortened to fit the compaction budget.]"
@@ -395,6 +397,7 @@ export function getLogicalStepStarts(messages: ApiMessage[]): number[] {
 
 export type RecentTailSelection = {
 	startIndex: number
+	/** Tokens charged to the tail budget, excluding records already reserved by the caller. */
 	tokens: number
 	/** A whole newest step is summarized instead of retaining a partial transaction. */
 	newestStepTooLarge: boolean
@@ -408,6 +411,7 @@ export async function selectRecentTail(
 	minimumStartIndex = 1,
 	signal?: AbortSignal,
 	countContext?: TokenCountContext,
+	reservedMessages?: ReadonlySet<ApiMessage>,
 ): Promise<RecentTailSelection> {
 	const operation = countContext ?? createTokenCountContext(apiHandler, { signal })
 	const starts = getLogicalStepStarts(messages)
@@ -418,7 +422,12 @@ export async function selectRecentTail(
 		const start = starts[index]
 		if (start < minimumStartIndex || messages[start].isSummary) break
 		signal?.throwIfAborted()
-		const stepTokens = await countHistoryTokens(messages.slice(start, startIndex), apiHandler, operation)
+		const step = messages.slice(start, startIndex)
+		const stepTokens = await countHistoryTokens(
+			reservedMessages?.size ? step.filter((message) => !reservedMessages.has(message)) : step,
+			apiHandler,
+			operation,
+		)
 		signal?.throwIfAborted()
 		if (!Number.isFinite(stepTokens) || stepTokens < 0) {
 			return { startIndex: messages.length, tokens: Number.NaN, newestStepTooLarge: false }
@@ -506,10 +515,16 @@ async function truncateVerbatimUserMessage(
 	return { message: bestMessage, tokens: bestTokens }
 }
 
-type VerbatimUserMessageSelection = { messages: ApiMessage[]; tokens: number; sources: ApiMessage[] }
+type VerbatimUserMessageSelection = {
+	messages: ApiMessage[]
+	tokens: number
+	sources: ApiMessage[]
+	/** The newest eligible prefix record, if even a marked excerpt of it could not fit. */
+	unrepresentedNewest?: ApiMessage
+}
 
 /** Retain recent direct user records verbatim without copying tool or generated user content. */
-async function selectVerbatimUserMessages(
+export async function selectVerbatimUserMessages(
 	prefixMessages: ApiMessage[],
 	tailMessages: ApiMessage[],
 	tokenBudget: number,
@@ -522,6 +537,7 @@ async function selectVerbatimUserMessages(
 	const selected: ApiMessage[] = []
 	const sources: ApiMessage[] = []
 	let tokens = 0
+	let unrepresentedNewest: ApiMessage | undefined
 
 	for (let index = prefixMessages.length - 1; index >= 0; index--) {
 		const source = prefixMessages[index]
@@ -538,6 +554,7 @@ async function selectVerbatimUserMessages(
 			return { messages: [], tokens: Number.NaN, sources: [] }
 		}
 		if (tokens + messageTokens > tokenBudget) {
+			if (sources.length === 0) unrepresentedNewest = source
 			// Newer user records win. If the next record is too large, retain a
 			// clearly marked middle-truncated excerpt within the remaining budget,
 			// then stop before older records.
@@ -553,6 +570,7 @@ async function selectVerbatimUserMessages(
 				return { messages: [], tokens: Number.NaN, sources: [] }
 			}
 			if (!truncated.message) break
+			unrepresentedNewest = undefined
 			selected.push(truncated.message)
 			sources.push(source)
 			tokens += truncated.tokens
@@ -564,7 +582,7 @@ async function selectVerbatimUserMessages(
 		tokens += messageTokens
 	}
 
-	return { messages: selected.reverse(), tokens, sources: sources.reverse() }
+	return { messages: selected.reverse(), tokens, sources: sources.reverse(), unrepresentedNewest }
 }
 
 export async function countContextTokens(
@@ -598,7 +616,10 @@ export async function countContextTokens(
  * a message made entirely of orphan results is removed.  This is useful after
  * truncation, where a call and result may have been hidden as a pair.
  */
-export function filterOrphanToolResults(messages: ApiMessage[]): ApiMessage[] {
+export function filterOrphanToolResults(
+	messages: ApiMessage[],
+	projectionSources?: Map<ApiMessage, ApiMessage>,
+): ApiMessage[] {
 	const pendingCallIds = new Set<string>()
 	let changed = false
 	const filtered = messages
@@ -615,7 +636,10 @@ export function filterOrphanToolResults(messages: ApiMessage[]): ApiMessage[] {
 			if (filteredContent.length === message.content.length) return message
 			changed = true
 			if (filteredContent.length === 0) return null
-			return { ...message, content: filteredContent }
+			const projected = { ...message, content: filteredContent }
+			// A record can be normalized twice, before and after hiding a window.
+			projectionSources?.set(projected, projectionSources.get(message) ?? message)
+			return projected
 		})
 		.filter((message): message is ApiMessage => message !== null)
 
@@ -1600,18 +1624,29 @@ export function getMessagesSinceLastSummary(messages: ApiMessage[]): ApiMessage[
 export function getEffectiveApiHistory(
 	messages: ApiMessage[],
 	nativeScope?: NativeCompactionScope | null,
+	projectionSources?: Map<ApiMessage, ApiMessage>,
 ): ApiMessage[] {
 	// Revoked or incompatible native summaries cannot replace their archive.
 	// Restoring the original complete history lets the new route compact locally.
-	const availableMessages = messages.filter(
-		(message) =>
-			!message.native_compaction ||
-			(message.provider_state_replay_disabled !== true &&
-				(nativeScope === undefined ||
-					(nativeScope !== null &&
-						message.native_compaction.provider === nativeScope.provider &&
-						message.native_compaction.modelId === nativeScope.modelId))),
-	)
+	let localSummaryTs: number | undefined
+	const availableMessages = messages.filter((message) => {
+		if (!message.native_compaction) {
+			if (message.isSummary) localSummaryTs = message.ts
+			return true
+		}
+		// Codex 68015075 installs the new prefix before its retained suffix. Alpha stores
+		// that suffix in place, so an older native checkpoint can follow a newer local
+		// summary. Both writers stamp markers after all existing records; unstamped
+		// legacy markers retain their positional ordering.
+		if (localSummaryTs !== undefined && message.ts !== undefined && message.ts < localSummaryTs) return false
+		return (
+			message.provider_state_replay_disabled !== true &&
+			(nativeScope === undefined ||
+				(nativeScope !== null &&
+					message.native_compaction.provider === nativeScope.provider &&
+					message.native_compaction.modelId === nativeScope.modelId))
+		)
+	})
 	const lastSummary = findLast(availableMessages, (msg) => msg.isSummary === true)
 	const existingSummaryIds = new Set<string>()
 	for (const msg of availableMessages) {
@@ -1620,7 +1655,7 @@ export function getEffectiveApiHistory(
 	// Filter orphan results against the fresh-start history before truncation and
 	// again afterward: a truncation marker can hide the only matching call.
 	const activeMessages = lastSummary
-		? filterOrphanToolResults(availableMessages.slice(availableMessages.indexOf(lastSummary)))
+		? filterOrphanToolResults(availableMessages.slice(availableMessages.indexOf(lastSummary)), projectionSources)
 		: availableMessages
 
 	const existingTruncationIds = new Set<string>()
@@ -1630,14 +1665,18 @@ export function getEffectiveApiHistory(
 		}
 	}
 
-	// Deleted markers restore originals; carried user copies belong to the summary
+	// Deleted markers restore originals; carried user copies belong to the marker
 	// that produced them and must disappear with it, including before cleanup runs.
 	return filterOrphanToolResults(
 		activeMessages.filter(
 			(msg) =>
-				!(msg.condenseCopyParent && !existingSummaryIds.has(msg.condenseCopyParent)) &&
-				!(msg.truncationParent && existingTruncationIds.has(msg.truncationParent)),
+				!(
+					msg.condenseCopyParent &&
+					!existingSummaryIds.has(msg.condenseCopyParent) &&
+					!existingTruncationIds.has(msg.condenseCopyParent)
+				) && !(msg.truncationParent && existingTruncationIds.has(msg.truncationParent)),
 		),
+		projectionSources,
 	)
 }
 
@@ -1670,7 +1709,12 @@ export function cleanupAfterTruncation(messages: ApiMessage[]): ApiMessage[] {
 	// Copies are derived records, so rewind removes them instead of reactivating
 	// them alongside their originals. Legacy records without ownership stay intact.
 	return messages
-		.filter((msg) => !msg.condenseCopyParent || existingSummaryIds.has(msg.condenseCopyParent))
+		.filter(
+			(msg) =>
+				!msg.condenseCopyParent ||
+				existingSummaryIds.has(msg.condenseCopyParent) ||
+				existingTruncationIds.has(msg.condenseCopyParent),
+		)
 		.map((msg) => {
 			let needsUpdate = false
 

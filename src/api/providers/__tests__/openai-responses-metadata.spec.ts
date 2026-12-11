@@ -2,6 +2,7 @@ import { OpenAiHandler } from "../openai"
 import { buildOpenAiResponsesInput } from "../openai-responses"
 import { AgentResponseAccumulator } from "../../../core/agent/AgentResponseAccumulator"
 import { buildCanonicalAssistantHistoryContent } from "../../../core/task-persistence/canonicalAssistantHistory"
+import { OPENAI_CALL_ID_MAX_LENGTH, truncateOpenAiCallId } from "../../../utils/tool-id"
 
 const { responsesCreate } = vi.hoisted(() => ({ responsesCreate: vi.fn() }))
 vi.mock("openai", () => ({
@@ -136,6 +137,51 @@ describe("native Responses item metadata round trips", () => {
 			expect(JSON.stringify(input)).not.toContain("url_citation")
 		}
 		expect(saved[0].content.some((block: { providerItem?: unknown }) => block.providerItem)).toBe(true)
+	})
+
+	it("pairs overlength legacy calls on replay and preserves a later native call with the preferred short ID", async () => {
+		const longId = "legacy".repeat(15)
+		const patchId = longId + "_patch"
+		const nativeCall = { ...call, call_id: truncateOpenAiCallId(longId) }
+		const native = await sample([completed([nativeCall])])
+		const saved = [
+			{
+				role: "assistant",
+				content: [
+					{ type: "tool_use", id: longId, name: "read_file", input: { path: "old.ts" } },
+					{ type: "tool_use", id: patchId, name: "apply_patch", input: { patch: "legacy patch" } },
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: longId, content: "old content" },
+					{ type: "tool_result", tool_use_id: patchId, content: "patch result" },
+				],
+			},
+			{ role: "assistant", content: buildCanonicalAssistantHistoryContent(native) },
+			{
+				role: "user",
+				content: [{ type: "tool_result", tool_use_id: nativeCall.call_id, content: "native content" }],
+			},
+		]
+		const snapshot = JSON.stringify(saved)
+		const input = buildOpenAiResponsesInput("", undefined, saved, false, true, destination)
+		const ids = input.map((item) => ("call_id" in item ? item.call_id : undefined))
+		expect(ids.slice(0, 2)).toEqual([expect.any(String), expect.any(String)])
+		expect(ids[0]!.length).toBeLessThanOrEqual(OPENAI_CALL_ID_MAX_LENGTH)
+		expect(ids[1]!.length).toBeLessThanOrEqual(OPENAI_CALL_ID_MAX_LENGTH)
+		expect(new Set([ids[0], ids[1], nativeCall.call_id]).size).toBe(3)
+		expect(input).toEqual([
+			{ type: "function_call", call_id: ids[0], name: "read_file", arguments: '{"path":"old.ts"}' },
+			{ type: "custom_tool_call", call_id: ids[1], name: "apply_patch", input: "legacy patch" },
+			{ type: "function_call_output", call_id: ids[0], output: "old content" },
+			{ type: "custom_tool_call_output", call_id: ids[1], output: "patch result" },
+			nativeCall,
+			{ type: "function_call_output", call_id: nativeCall.call_id, output: "native content" },
+		])
+		expect(JSON.stringify(saved)).toBe(snapshot)
+		expect(buildOpenAiResponsesInput("", undefined, JSON.parse(snapshot), false, true, destination)).toEqual(input)
 	})
 
 	it("retains completed item envelopes after cancellation without making the response successful", async () => {

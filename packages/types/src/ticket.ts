@@ -305,6 +305,7 @@ export const ticketRequestSchema = z
 				action: z.literal("create"),
 				input: createTicketSchema,
 				initialStatus: ticketStatusSchema.optional(),
+				creationId: ticketIdSchema.optional(),
 			}),
 			z.object({ action: z.literal("update"), input: updateTicketSchema }),
 			z.object({ action: z.literal("delete"), input: deleteTicketSchema }),
@@ -320,8 +321,10 @@ export const ticketRequestSchema = z
 	})
 	.strict()
 export type TicketRequest = z.infer<typeof ticketRequestSchema>
+export const ticketOpenReceiptSchema = z.object({ type: z.literal("ticketOpenAccepted"), requestId: z.guid() }).strict()
+export type TicketPanelMessage = TicketRequest | { type: "ticketsReady" } | z.infer<typeof ticketOpenReceiptSchema>
 export type TicketResponse =
-	| { type: "ticketOpen"; target: TicketTarget }
+	| { type: "ticketOpen"; requestId: string; target: TicketTarget }
 	| { type: "ticketProjects"; projects: { id: string; name: string }[]; language: string; error?: string }
 	| { type: "ticketChanged"; project: string }
 	| {

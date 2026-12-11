@@ -1,5 +1,6 @@
 import * as fs from "fs/promises"
 import * as path from "path"
+import { createHash } from "crypto"
 import type { Connection, Table } from "@lancedb/lancedb"
 
 import { t } from "../../../i18n"
@@ -74,7 +75,7 @@ type LanceDbRecord = {
 }
 
 export class LanceDbVectorStore implements IVectorStore {
-	private db?: Connection
+	private database?: { connection: Connection; directory: string; tableName: string }
 	private table?: Table
 	private lexicalDirty = true
 	private lexicalRefresh?: Promise<void>
@@ -86,19 +87,36 @@ export class LanceDbVectorStore implements IVectorStore {
 		private readonly vectorSize: number,
 		private readonly indexIdentity = "code-index-" + CODE_INDEX_VERSION,
 	) {
-		this.dbPath = path.isAbsolute(localIndexPath || "")
-			? path.normalize(localIndexPath!)
-			: path.join(workspacePath, localIndexPath || DEFAULT_LOCAL_INDEX_PATH)
+		this.dbPath = path.resolve(workspacePath, localIndexPath || DEFAULT_LOCAL_INDEX_PATH)
 	}
 
-	private async getDb(): Promise<Connection> {
-		if (!this.db) {
+	private async resolveTarget() {
+		const [directory, workspace] = await Promise.all([fs.realpath(this.dbPath), fs.realpath(this.workspacePath)])
+		// The default table belongs to this workspace. Other directories can contain several workspaces' indexes
+		// or a legacy table with no record of its owner.
+		const tableName =
+			directory === path.join(workspace, DEFAULT_LOCAL_INDEX_PATH)
+				? TABLE_NAME
+				: `${TABLE_NAME}_${createHash("sha256").update(workspace).digest("hex")}`
+		return { directory, tableName }
+	}
+
+	async getCacheIdentity(): Promise<string> {
+		const { directory, tableName } = this.database ?? (await this.resolveTarget())
+		return createHash("sha256")
+			.update(JSON.stringify(["lancedb", directory, tableName, this.indexIdentity, this.vectorSize]))
+			.digest("hex")
+	}
+
+	private async getDb() {
+		if (!this.database) {
 			const lancedb = await loadLanceDb()
 			await fs.mkdir(this.dbPath, { recursive: true })
-			this.db = await lancedb.connect(this.dbPath)
+			const target = await this.resolveTarget()
+			this.database = { ...target, connection: await lancedb.connect(target.directory) }
 		}
 
-		return this.db
+		return this.database
 	}
 
 	private async getTable(): Promise<Table | undefined> {
@@ -106,21 +124,13 @@ export class LanceDbVectorStore implements IVectorStore {
 			return this.table
 		}
 
-		const db = await this.getDb()
-		if (!(await this.tableExists(db))) {
+		const { connection, tableName } = await this.getDb()
+		if (!(await this.collectionExists())) {
 			return undefined
 		}
 
-		this.table = await db.openTable(TABLE_NAME)
+		this.table = await connection.openTable(tableName)
 		return this.table
-	}
-
-	private async tableExists(db = this.db): Promise<boolean> {
-		if (!db) {
-			db = await this.getDb()
-		}
-
-		return (await db.tableNames()).includes(TABLE_NAME)
 	}
 
 	private metadataRecord(indexingComplete: boolean): LanceDbRecord {
@@ -194,13 +204,13 @@ export class LanceDbVectorStore implements IVectorStore {
 	}
 
 	private async createFreshTable(): Promise<void> {
-		const db = await this.getDb()
+		const { connection, tableName } = await this.getDb()
 		const lancedb = await loadLanceDb()
-		if (await this.tableExists(db)) {
-			await db.dropTable(TABLE_NAME)
+		if (await this.collectionExists()) {
+			await connection.dropTable(tableName)
 		}
 
-		this.table = await db.createTable(TABLE_NAME, [this.metadataRecord(false)], { mode: "overwrite" })
+		this.table = await connection.createTable(tableName, [this.metadataRecord(false)], { mode: "overwrite" })
 		await this.table.createIndex("lexicalText", {
 			config: lancedb.Index.fts({ baseTokenizer: "whitespace", stem: false, removeStopWords: false }),
 		})
@@ -416,15 +426,16 @@ export class LanceDbVectorStore implements IVectorStore {
 	}
 
 	async deleteCollection(): Promise<void> {
-		const db = await this.getDb()
-		if (await this.tableExists(db)) {
-			await db.dropTable(TABLE_NAME)
+		const { connection, tableName } = await this.getDb()
+		if (await this.collectionExists()) {
+			await connection.dropTable(tableName)
 		}
 		this.table = undefined
 	}
 
 	async collectionExists(): Promise<boolean> {
-		return this.tableExists()
+		const { connection, tableName } = await this.getDb()
+		return (await connection.tableNames()).includes(tableName)
 	}
 
 	async hasIndexedData(): Promise<boolean> {

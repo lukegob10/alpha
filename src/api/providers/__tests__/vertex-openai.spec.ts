@@ -173,19 +173,19 @@ describe("native Vertex OpenAI partner adapter", () => {
 		expect(GoogleAuth).toHaveBeenCalledWith({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] })
 		expect(create).toHaveBeenCalledWith(expect.objectContaining({ model: "partner-model" }), expect.anything())
 	})
-	it.each([{ vertexKeyFile: "google.json" }, { vertexJsonCredentials: '{"client_email":"test@example.com"}' }])(
-		"supports explicit credentials %j",
-		async (credentials) => {
-			await new VertexOpenAiHandler({ ...options, ...credentials }).completePrompt("hello")
-			expect(GoogleAuth).toHaveBeenCalledWith(
-				expect.objectContaining(
-					credentials.vertexKeyFile
-						? { keyFile: "google.json" }
-						: { credentials: { client_email: "test@example.com" } },
-				),
-			)
-		},
-	)
+	it.each([
+		{ vertexKeyFile: "google.json" },
+		{ vertexJsonCredentials: '{"client_email":"test@example.com","private_key":"fixture-key"}' },
+	])("supports explicit credentials %j", async (credentials) => {
+		await new VertexOpenAiHandler({ ...options, ...credentials }).completePrompt("hello")
+		expect(GoogleAuth).toHaveBeenCalledWith(
+			expect.objectContaining(
+				credentials.vertexKeyFile
+					? { keyFile: "google.json" }
+					: { credentials: { client_email: "test@example.com", private_key: "fixture-key" } },
+			),
+		)
+	})
 	it("refreshes Google credentials between requests", async () => {
 		const handler = new VertexOpenAiHandler(options)
 		await handler.completePrompt("first")

@@ -20,6 +20,7 @@ import { GlobalFileNames } from "../../shared/globalFileNames"
 import { ensureSettingsDirectoryExists } from "../../utils/globalContext"
 import { atomicWriteText, withFileLock } from "../task-persistence/atomicWrite"
 import { t } from "../../i18n"
+import { parseModeShareYaml, stringifyModeShareYaml } from "./modeShareYaml"
 
 const ALPHAMODES_FILENAME = ".alphamodes"
 const MAX_RULE_EXPORT_ENTRIES = 20_000
@@ -107,11 +108,11 @@ export class CustomModesManager {
 	private static readonly cacheTTL = 10_000
 
 	private disposables: vscode.Disposable[] = []
+	private projectWatchers: vscode.Disposable[] = []
 	private writeQueue: Promise<void> = Promise.resolve()
 	private settingsFileCreation?: Promise<void>
-	private cachedModes: ModeConfig[] | null = null
-	private cachedAt: number = 0
-	private loadingModes?: Promise<ModeConfig[]>
+	private cachedModes?: { workspacePath: string; modes: ModeConfig[]; loadedAt: number }
+	private loadingModes?: { workspacePath: string; promise: Promise<ModeConfig[]> }
 	private cacheGeneration = 0
 	private disposed = false
 
@@ -165,15 +166,9 @@ export class CustomModesManager {
 		})
 	}
 
-	private async getWorkspaceAlphaModes(): Promise<string | undefined> {
-		const workspaceFolders = vscode.workspace.workspaceFolders
-
-		if (!workspaceFolders || workspaceFolders.length === 0) {
-			return undefined
-		}
-
-		const workspaceRoot = getWorkspacePath()
-		const alphaModesPath = path.join(workspaceRoot, ALPHAMODES_FILENAME)
+	private async getWorkspaceAlphaModes(workspacePath: string): Promise<string | undefined> {
+		if (!workspacePath) return undefined
+		const alphaModesPath = path.join(workspacePath, ALPHAMODES_FILENAME)
 		const exists = await fileExistsAtPath(alphaModesPath)
 		return exists ? alphaModesPath : undefined
 	}
@@ -336,79 +331,94 @@ export class CustomModesManager {
 		const settingsPath = await this.getCustomModesFilePath()
 		if (this.disposed) return
 
-		const watch = (filePath: string, validateSettings = false) => {
-			const watcher = vscode.workspace.createFileSystemWatcher(filePath)
+		const watch = (pattern: vscode.GlobPattern, validateSettings = false): vscode.Disposable => {
+			const watcher = vscode.workspace.createFileSystemWatcher(pattern)
 			const refresh = () =>
-				this.refreshMergedState(validateSettings ? "settingsChange" : "refresh").catch((error) => {
-					if (this.disposed) return
-					if (validateSettings && error instanceof z.ZodError) {
-						vscode.window.showErrorMessage(t("common:customModes.errors.invalidFormat"))
-					} else {
-						console.error("[CustomModesManager] Error handling file change for", filePath, error)
-					}
-				})
-			this.disposables.push(
+				this.refreshMergedState(getWorkspacePath(), validateSettings ? "settingsChange" : "refresh").catch(
+					(error) => {
+						if (this.disposed) return
+						if (validateSettings && error instanceof z.ZodError) {
+							vscode.window.showErrorMessage(t("common:customModes.errors.invalidFormat"))
+						} else {
+							console.error("[CustomModesManager] Error handling file change for", pattern, error)
+						}
+					},
+				)
+			return vscode.Disposable.from(
 				watcher.onDidChange(refresh),
 				watcher.onDidCreate(refresh),
 				watcher.onDidDelete(refresh),
 				watcher,
 			)
 		}
-		watch(settingsPath, true)
-		if (vscode.workspace.workspaceFolders?.length) {
-			watch(path.join(getWorkspacePath(), ALPHAMODES_FILENAME))
+		const watchProjects = () => {
+			for (const watcher of this.projectWatchers) watcher.dispose()
+			this.projectWatchers = (vscode.workspace.workspaceFolders ?? [])
+				.filter(({ uri }) => uri.scheme === "file")
+				.map((folder) => watch(new vscode.RelativePattern(folder, ALPHAMODES_FILENAME)))
 		}
+		this.disposables.push(
+			watch(settingsPath, true),
+			vscode.workspace.onDidChangeWorkspaceFolders(() => {
+				this.clearCache()
+				watchProjects()
+			}),
+		)
+		watchProjects()
 	}
 
-	public async getCustomModes(): Promise<ModeConfig[]> {
+	public async getCustomModes(workspacePath = getWorkspacePath()): Promise<ModeConfig[]> {
 		const generation = this.cacheGeneration
 		try {
-			const modes = await this.getOrLoadCustomModes("read")
+			const modes = await this.getOrLoadCustomModes(workspacePath, "read")
 			if (this.disposed || generation === this.cacheGeneration) return modes
 		} catch (error) {
 			// A direct reader can join a settings watcher, whose validation is stricter.
 			if (this.disposed || (generation === this.cacheGeneration && !(error instanceof z.ZodError))) throw error
 		}
-		return this.getCustomModes()
+		return this.getCustomModes(workspacePath)
 	}
 
-	private async getOrLoadCustomModes(source: ModeLoadSource): Promise<ModeConfig[]> {
+	private async getOrLoadCustomModes(workspacePath: string, source: ModeLoadSource): Promise<ModeConfig[]> {
 		// Check if we have a valid cached result.
-		const now = Date.now()
-
-		if (this.cachedModes && now - this.cachedAt < CustomModesManager.cacheTTL) {
-			return this.cachedModes
+		const cached = this.cachedModes
+		if (
+			cached &&
+			cached.workspacePath === workspacePath &&
+			Date.now() - cached.loadedAt < CustomModesManager.cacheTTL
+		) {
+			return cached.modes
 		}
-		if (this.loadingModes) return this.loadingModes
+		if (this.loadingModes && this.loadingModes.workspacePath === workspacePath) return this.loadingModes.promise
 
-		const loading = this.loadCustomModes(this.cacheGeneration, source)
-		this.loadingModes = loading
+		const generation = this.cacheGeneration
+		const promise = this.loadCustomModes(workspacePath, source).then(async (modes) => {
+			const isCurrent = () =>
+				!this.disposed && generation === this.cacheGeneration && this.loadingModes?.promise === promise
+			if (isCurrent() && workspacePath === getWorkspacePath()) {
+				await this.context.globalState.update("customModes", modes)
+			}
+			if (source === "read" && isCurrent()) this.cachedModes = { workspacePath, modes, loadedAt: Date.now() }
+			return modes
+		})
+		this.loadingModes = { workspacePath, promise }
 		try {
-			return await loading
+			return await promise
 		} finally {
-			if (this.loadingModes === loading) this.loadingModes = undefined
+			if (this.loadingModes?.promise === promise) this.loadingModes = undefined
 		}
 	}
 
-	private async loadCustomModes(generation: number, source: ModeLoadSource): Promise<ModeConfig[]> {
+	private async loadCustomModes(workspacePath: string, source: ModeLoadSource): Promise<ModeConfig[]> {
 		const settingsPath = await this.getCustomModesFilePath()
 		const settingsModes = await this.loadModesFromFile(settingsPath, source === "settingsChange")
-		const alphaModesPath = await this.getWorkspaceAlphaModes()
+		const alphaModesPath = await this.getWorkspaceAlphaModes(workspacePath)
 		const projectModes = alphaModesPath ? await this.loadModesFromFile(alphaModesPath) : []
 		const projectSlugs = new Set(projectModes.map(({ slug }) => slug))
-		const mergedModes = [...projectModes, ...settingsModes.filter(({ slug }) => !projectSlugs.has(slug))]
-
-		// An invalidated read must never overwrite the current projection.
-		if (this.disposed || generation !== this.cacheGeneration) return mergedModes
-		await this.context.globalState.update("customModes", mergedModes)
-		if (source === "read" && !this.disposed && generation === this.cacheGeneration) {
-			this.cachedModes = mergedModes
-			this.cachedAt = Date.now()
-		}
-		return mergedModes
+		return [...projectModes, ...settingsModes.filter(({ slug }) => !projectSlugs.has(slug))]
 	}
 
-	public async updateCustomMode(slug: string, config: ModeConfig): Promise<void> {
+	public async updateCustomMode(slug: string, config: ModeConfig, workspacePath = getWorkspacePath()): Promise<void> {
 		try {
 			// Validate the mode configuration before saving
 			const validationResult = modeConfigSchema.safeParse(config)
@@ -422,43 +432,17 @@ export class CustomModesManager {
 				throw new Error(errorMessage)
 			}
 
-			const isProjectMode = config.source === "project"
-			let targetPath: string
-
-			if (isProjectMode) {
-				const workspaceFolders = vscode.workspace.workspaceFolders
-
-				if (!workspaceFolders || workspaceFolders.length === 0) {
-					logger.error("Failed to update project mode: No workspace folder found", { slug })
-					throw new Error(t("common:customModes.errors.noWorkspaceForProject"))
-				}
-
-				const workspaceRoot = getWorkspacePath()
-				targetPath = path.join(workspaceRoot, ALPHAMODES_FILENAME)
-				const exists = await fileExistsAtPath(targetPath)
-
-				logger.info(`${exists ? "Updating" : "Creating"} project mode in ${ALPHAMODES_FILENAME}`, {
-					slug,
-					workspace: workspaceRoot,
-				})
-			} else {
-				targetPath = await this.getCustomModesFilePath()
-			}
+			const source = config.source === "project" ? "project" : "global"
+			const targetPath = await this.getModeSettingsPath(source, workspacePath)
 
 			await this.queueWrite(async () => {
-				// Ensure source is set correctly based on target file.
-				const modeWithSource = {
-					...config,
-					source: isProjectMode ? ("project" as const) : ("global" as const),
-				}
-
 				await this.updateModesInFile(targetPath, (modes) => {
 					const updatedModes = modes.filter((m) => m.slug !== slug)
-					updatedModes.push(modeWithSource)
+					updatedModes.push({ ...config, source })
 					return updatedModes
 				})
 
-				await this.refreshMergedState()
+				await this.refreshMergedState(workspacePath)
 			})
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error)
@@ -466,6 +450,12 @@ export class CustomModesManager {
 			vscode.window.showErrorMessage(t("common:customModes.errors.updateFailed", { error: errorMessage }))
 			throw error
 		}
+	}
+
+	private async getModeSettingsPath(source: "project" | "global", workspacePath: string): Promise<string> {
+		if (source === "global") return this.getCustomModesFilePath()
+		if (!workspacePath) throw new Error(t("common:customModes.errors.noWorkspaceForProject"))
+		return path.join(workspacePath, ALPHAMODES_FILENAME)
 	}
 
 	private async updateModesInFile(filePath: string, operation: (modes: ModeConfig[]) => ModeConfig[]): Promise<void> {
@@ -494,12 +484,15 @@ export class CustomModesManager {
 		})
 	}
 
-	private async refreshMergedState(source: Exclude<ModeLoadSource, "read"> = "refresh"): Promise<void> {
+	private async refreshMergedState(
+		workspacePath: string,
+		source: Exclude<ModeLoadSource, "read"> = "refresh",
+	): Promise<void> {
 		if (this.disposed) return
 		this.clearCache()
 		const generation = this.cacheGeneration
 		try {
-			await this.getOrLoadCustomModes(source)
+			await this.getOrLoadCustomModes(workspacePath, source)
 		} catch (error) {
 			if (this.disposed || generation !== this.cacheGeneration) return
 			throw error
@@ -507,91 +500,54 @@ export class CustomModesManager {
 		if (!this.disposed && generation === this.cacheGeneration) await this.onUpdate()
 	}
 
-	public async deleteCustomMode(slug: string): Promise<void> {
+	public async getCustomModeRulesFolder(
+		slug: string,
+		workspacePath = getWorkspacePath(),
+	): Promise<string | undefined> {
+		const mode = (await this.getCustomModes(workspacePath)).find((candidate) => candidate.slug === slug)
+		const directory = mode && this.getRulesFolder(slug, mode.source, workspacePath)
+		return directory && (await fileExistsAtPath(directory)) ? directory : undefined
+	}
+
+	public async deleteCustomMode(slug: string, workspacePath = getWorkspacePath()): Promise<boolean> {
 		try {
-			const settingsPath = await this.getCustomModesFilePath()
-			const alphaModesPath = await this.getWorkspaceAlphaModes()
+			const mode = (await this.getCustomModes(workspacePath)).find((candidate) => candidate.slug === slug)
+			if (!mode) throw new Error(t("common:customModes.errors.modeNotFound"))
 
-			const settingsModes = await this.loadModesFromFile(settingsPath)
-			const workspaceFileModes = alphaModesPath ? await this.loadModesFromFile(alphaModesPath) : []
-
-			// Find the mode in either file
-			const projectMode = workspaceFileModes.find((m) => m.slug === slug)
-			const globalMode = settingsModes.find((m) => m.slug === slug)
-
-			if (!projectMode && !globalMode) {
-				throw new Error(t("common:customModes.errors.modeNotFound"))
-			}
-
-			// Determine which mode to use for rules folder path calculation
-			const modeToDelete = projectMode || globalMode
-
+			const source = mode.source ?? "global"
+			const settingsPath = await this.getModeSettingsPath(source, workspacePath)
+			const rulesFolder = this.getRulesFolder(slug, source, workspacePath)
 			await this.queueWrite(async () => {
-				// Delete from project first if it exists there
-				if (projectMode && alphaModesPath) {
-					await this.updateModesInFile(alphaModesPath, (modes) => modes.filter((m) => m.slug !== slug))
-				}
-
-				// Delete from global settings if it exists there
-				if (globalMode) {
-					await this.updateModesInFile(settingsPath, (modes) => modes.filter((m) => m.slug !== slug))
-				}
-
-				// Delete associated rules folder
-				if (modeToDelete) {
-					await this.deleteRulesFolder(slug, modeToDelete)
-				}
-
-				await this.refreshMergedState()
+				await this.updateModesInFile(settingsPath, (modes) => {
+					const remaining = modes.filter((mode) => mode.slug !== slug)
+					if (remaining.length === modes.length) throw new Error(t("common:customModes.errors.modeNotFound"))
+					return remaining
+				})
+				if (rulesFolder) await this.deleteRulesFolder(rulesFolder)
+				await this.refreshMergedState(workspacePath)
 			})
+			return true
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error)
 			vscode.window.showErrorMessage(t("common:customModes.errors.deleteFailed", { error: errorMessage }))
+			return false
 		}
 	}
 
-	/**
-	 * Deletes the rules folder for a specific mode
-	 * @param slug - The mode slug
-	 * @param mode - The mode configuration to determine the scope
-	 */
-	private async deleteRulesFolder(slug: string, mode: ModeConfig): Promise<void> {
+	private getRulesFolder(slug: string, source: ModeConfig["source"], workspacePath: string): string | undefined {
+		if (source !== "project") return path.join(getGlobalConfigDirectory(), `rules-${slug}`)
+		return workspacePath ? path.join(getProjectConfigDirectory(workspacePath), `rules-${slug}`) : undefined
+	}
+
+	private async deleteRulesFolder(rulesFolderPath: string): Promise<void> {
 		try {
-			// Determine the scope based on source (project or global)
-			const scope = mode.source || "global"
-
-			// Determine the rules folder path
-			let rulesFolderPaths: string[]
-			if (scope === "project") {
-				const workspacePath = getWorkspacePath()
-				if (workspacePath) {
-					rulesFolderPaths = [path.join(getProjectConfigDirectory(workspacePath), `rules-${slug}`)]
-				} else {
-					return // No workspace, can't delete project rules
-				}
-			} else {
-				rulesFolderPaths = [path.join(getGlobalConfigDirectory(), `rules-${slug}`)]
-			}
-
-			// Check if the rules folder exists and delete it
-			for (const rulesFolderPath of rulesFolderPaths) {
-				if (!(await fileExistsAtPath(rulesFolderPath))) continue
-				try {
-					await fs.rm(rulesFolderPath, { recursive: true, force: true })
-					logger.info(`Deleted rules folder for mode ${slug}: ${rulesFolderPath}`)
-				} catch (error) {
-					logger.error(`Failed to delete rules folder for mode ${slug}: ${error}`)
-					// Notify the user about the failure
-					vscode.window.showWarningMessage(
-						t("common:customModes.errors.rulesCleanupFailed", { rulesFolderPath }),
-					)
-					// Continue even if folder deletion fails
-				}
-			}
+			if (await fileExistsAtPath(rulesFolderPath)) await fs.rm(rulesFolderPath, { recursive: true, force: true })
 		} catch (error) {
-			logger.error(`Error deleting rules folder for mode ${slug}`, {
+			logger.error("Failed to delete mode rules folder", {
+				rulesFolderPath,
 				error: error instanceof Error ? error.message : String(error),
 			})
+			vscode.window.showWarningMessage(t("common:customModes.errors.rulesCleanupFailed", { rulesFolderPath }))
 		}
 	}
 
@@ -619,15 +575,14 @@ export class CustomModesManager {
 	 * @param slug - The mode identifier to check
 	 * @returns True if the mode has rules files with content, false otherwise
 	 */
-	public async checkRulesDirectoryHasContent(slug: string): Promise<boolean> {
+	public async checkRulesDirectoryHasContent(slug: string, workspacePath = getWorkspacePath()): Promise<boolean> {
 		try {
 			// First, find the mode to determine its source
-			const allModes = await this.getCustomModes()
+			const allModes = await this.getCustomModes(workspacePath)
 			const mode = allModes.find((m) => m.slug === slug)
 
 			if (!mode) {
 				// If not in custom modes, check if it's in .alphamodes (project-specific)
-				const workspacePath = getWorkspacePath()
 				if (!workspacePath) {
 					return false
 				}
@@ -663,7 +618,6 @@ export class CustomModesManager {
 				modeRulesDir = path.join(globalConfigDir, `rules-${slug}`)
 			} else {
 				// Project mode rules use the canonical Alpha directory.
-				const workspacePath = getWorkspacePath()
 				if (!workspacePath) {
 					return false
 				}
@@ -713,20 +667,23 @@ export class CustomModesManager {
 	 * @param customPrompts - Optional custom prompts to merge into the export
 	 * @returns Success status with YAML content or error message
 	 */
-	public async exportModeWithRules(slug: string, customPrompts?: PromptComponent): Promise<ExportResult> {
+	public async exportModeWithRules(
+		slug: string,
+		customPrompts?: PromptComponent,
+		workspacePath = getWorkspacePath(),
+	): Promise<ExportResult> {
 		try {
 			if (!modeConfigSchema.shape.slug.safeParse(slug).success) return { success: false, error: "Mode not found" }
 			// Import modes from shared to check built-in modes
 			const { modes: builtInModes } = await import("../../shared/modes")
 
 			// Get all current modes
-			const allModes = await this.getCustomModes()
+			const allModes = await this.getCustomModes(workspacePath)
 			let mode = allModes.find((m) => m.slug === slug)
 
 			// If mode not found in custom modes, check if it's a built-in mode that has been customized
 			if (!mode) {
 				// Only check workspace-based modes if workspace is available
-				const workspacePath = getWorkspacePath()
 				if (workspacePath) {
 					const alphaModesPath = path.join(workspacePath, ALPHAMODES_FILENAME)
 					try {
@@ -764,7 +721,6 @@ export class CustomModesManager {
 				baseDir = getGlobalConfigDirectory()
 			} else {
 				// For project modes, use the workspace directory
-				const workspacePath = getWorkspacePath()
 				if (!workspacePath) {
 					return { success: false, error: "No workspace found" }
 				}
@@ -803,7 +759,7 @@ export class CustomModesManager {
 				customModes: [exportMode],
 			}
 
-			const yamlContent = yaml.stringify(exportData)
+			const yamlContent = await stringifyModeShareYaml(exportData)
 
 			return { success: true, yaml: yamlContent }
 		} catch (error) {
@@ -880,25 +836,23 @@ export class CustomModesManager {
 	public async importModeWithRules(
 		yamlContent: string,
 		source: "global" | "project" = "project",
+		workspacePath = getWorkspacePath(),
 	): Promise<ImportResult> {
 		try {
-			let parsed: unknown
-			try {
-				parsed = yaml.parse(yamlContent)
-			} catch (error) {
+			const parsed = await parseModeShareYaml(yamlContent)
+			if (!parsed.success) {
 				return {
 					success: false,
-					error: `Invalid YAML format: ${error instanceof Error ? error.message : String(error)}`,
+					error: `Invalid YAML format: ${parsed.message}`,
 				}
 			}
-			const document = importedModesDocumentSchema.safeParse(parsed)
+			const document = importedModesDocumentSchema.safeParse(parsed.document)
 			if (!document.success) {
 				return { success: false, error: "Invalid import format: Expected 'customModes' array in YAML" }
 			}
 
-			const workspacePath = source === "project" ? getWorkspacePath() : undefined
 			if (source === "project" && !workspacePath) return { success: false, error: "No workspace found" }
-			const baseDir = workspacePath ? getProjectConfigDirectory(workspacePath) : getGlobalConfigDirectory()
+			const baseDir = source === "project" ? getProjectConfigDirectory(workspacePath) : getGlobalConfigDirectory()
 			const importedSlugs = new Set<string>()
 			const preparedModes: { mode: ModeConfig; rulesFiles: RuleFile[] }[] = []
 			// Reject malformed entries anywhere in the document before replacing any saved modes or rules.
@@ -923,11 +877,17 @@ export class CustomModesManager {
 				})
 			}
 
-			for (const { mode, rulesFiles } of preparedModes) {
-				await this.updateCustomMode(mode.slug, mode)
-				await this.importRulesFiles(path.join(baseDir, `rules-${mode.slug}`), rulesFiles)
-			}
-			await this.refreshMergedState()
+			const targetPath = await this.getModeSettingsPath(source, workspacePath)
+			await this.queueWrite(async () => {
+				for (const { mode, rulesFiles } of preparedModes) {
+					await this.updateModesInFile(targetPath, (modes) => [
+						...modes.filter(({ slug }) => slug !== mode.slug),
+						mode,
+					])
+					await this.importRulesFiles(path.join(baseDir, `rules-${mode.slug}`), rulesFiles)
+				}
+				await this.refreshMergedState(workspacePath)
+			})
 			return { success: true, slug: preparedModes[0]?.mode.slug }
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error)
@@ -937,18 +897,18 @@ export class CustomModesManager {
 	}
 
 	private clearCache(): void {
-		this.cachedModes = null
-		this.cachedAt = 0
+		this.cachedModes = undefined
 		this.cacheGeneration++
 		this.loadingModes = undefined
 	}
 
 	dispose(): void {
 		this.disposed = true
-		for (const disposable of this.disposables) {
+		for (const disposable of [...this.disposables, ...this.projectWatchers]) {
 			disposable.dispose()
 		}
 
 		this.disposables = []
+		this.projectWatchers = []
 	}
 }

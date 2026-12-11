@@ -40,6 +40,11 @@ export type CopyProgressCallback = (progress: CopyProgress) => void
 const execFileAsync = promisify(execFile)
 const MAX_DISCOVERY_ENTRIES = 100_000
 const MAX_DISCOVERY_DEPTH = 64
+const MAX_PROGRESS_SCAN_STATS = 8
+
+function isFileSystemError(error: unknown, code: string): boolean {
+	return typeof error === "object" && error !== null && "code" in error && error.code === code
+}
 
 /**
  * Service for managing .worktreeinclude files and copying files to new worktrees.
@@ -114,16 +119,18 @@ export class WorktreeIncludeService {
 	 * Create a .worktreeinclude file with the specified content
 	 */
 	async createWorktreeInclude(dir: string, content: string): Promise<void> {
-		await fs.writeFile(path.join(dir, ".worktreeinclude"), content, "utf-8")
+		await fs.writeFile(path.join(dir, ".worktreeinclude"), content, { encoding: "utf-8", flag: "wx" })
 	}
 
 	/**
 	 * Copy files matching .worktreeinclude patterns from source to target.
-	 * Only copies files that are ALSO in .gitignore (to avoid copying tracked files).
+	 * Eligible paths must also match .gitignore. Existing destination contents are preserved.
 	 *
 	 * @param sourceDir - The source directory containing the files to copy
-	 * @param targetDir - The target directory where files will be copied
+	 * @param targetDir - The existing checkout directory where files will be copied
 	 * @param onProgress - Optional callback to report copy progress (size-based)
+	 * @param cancellation - Optional cancellation and subprocess cleanup owner
+	 * @param options - Managed startup requires configuration, discovery and copy errors to propagate
 	 * @returns Array of copied file/directory paths
 	 */
 	async copyWorktreeIncludeFiles(
@@ -131,40 +138,18 @@ export class WorktreeIncludeService {
 		targetDir: string,
 		onProgress?: CopyProgressCallback,
 		cancellation?: WorktreeProcessCancellation,
+		{ requireComplete = false }: { requireComplete?: boolean } = {},
 	): Promise<string[]> {
 		cancellation?.signal.throwIfAborted()
 		const worktreeIncludePath = path.join(sourceDir, ".worktreeinclude")
 		const gitignorePath = path.join(sourceDir, ".gitignore")
 
-		// Check if both files exist
-		let hasWorktreeInclude = false
-		let hasGitignore = false
-
-		try {
-			await fs.access(worktreeIncludePath)
-			hasWorktreeInclude = true
-		} catch {
-			hasWorktreeInclude = false
-		}
-
-		try {
-			await fs.access(gitignorePath)
-			hasGitignore = true
-		} catch {
-			hasGitignore = false
-		}
-
-		if (!hasWorktreeInclude || !hasGitignore) {
-			return []
-		}
-
-		// Parse both files
-		const worktreeIncludePatterns = await this.parseIgnoreFile(worktreeIncludePath)
-		const gitignorePatterns = await this.parseIgnoreFile(gitignorePath)
-
-		if (worktreeIncludePatterns.length === 0 || gitignorePatterns.length === 0) {
-			return []
-		}
+		const worktreeIncludePatterns = await this.parseIgnoreFile(worktreeIncludePath, requireComplete)
+		cancellation?.signal.throwIfAborted()
+		if (worktreeIncludePatterns.length === 0) return []
+		const gitignorePatterns = await this.parseIgnoreFile(gitignorePath, requireComplete)
+		cancellation?.signal.throwIfAborted()
+		if (gitignorePatterns.length === 0) return []
 
 		// Create ignore matchers
 		const worktreeIncludeMatcher = ignore().add(worktreeIncludePatterns)
@@ -175,6 +160,7 @@ export class WorktreeIncludeService {
 			sourceDir,
 			worktreeIncludeMatcher,
 			gitignoreMatcher,
+			requireComplete,
 			cancellation?.signal,
 		)
 		cancellation?.signal.throwIfAborted()
@@ -183,6 +169,7 @@ export class WorktreeIncludeService {
 			return []
 		}
 
+		const checkout = await fs.realpath(targetDir)
 		let bytesCopied = 0
 
 		// Report initial progress
@@ -195,14 +182,14 @@ export class WorktreeIncludeService {
 		for (const item of itemsToCopy) {
 			cancellation?.signal.throwIfAborted()
 			const sourcePath = path.join(sourceDir, item)
-			const targetPath = path.join(targetDir, item)
 
 			try {
 				const stats = await fs.stat(sourcePath)
+				if (!stats.isDirectory()) onProgress?.({ bytesCopied, itemName: item })
+				const targetPath = await this.prepareDestination(checkout, item, cancellation?.signal)
 
 				if (stats.isDirectory()) {
-					// Copy directory with progress tracking
-					bytesCopied = await this.copyDirectoryWithProgress(
+					bytesCopied = await this.copyDirectoryToNewPath(
 						sourcePath,
 						targetPath,
 						item,
@@ -211,12 +198,7 @@ export class WorktreeIncludeService {
 						cancellation,
 					)
 				} else {
-					// Report progress before copying
-					onProgress?.({ bytesCopied, itemName: item })
-
-					// Ensure parent directory exists
-					await fs.mkdir(path.dirname(targetPath), { recursive: true })
-					await fs.copyFile(sourcePath, targetPath)
+					await fs.copyFile(sourcePath, targetPath, fs.constants.COPYFILE_EXCL)
 
 					// Update bytes copied
 					if (onProgress) bytesCopied += this.getSizeOnDisk(stats)
@@ -228,12 +210,84 @@ export class WorktreeIncludeService {
 				onProgress?.({ bytesCopied, itemName: item })
 			} catch (error) {
 				if (cancellation?.signal.aborted || error instanceof WorktreeProcessCleanupError) throw error
+				if (requireComplete) throw new Error(`Failed to copy .worktreeinclude item "${item}"`, { cause: error })
 				// Log but don't fail on individual copy errors
 				console.error(`Failed to copy ${item}:`, error)
 			}
 		}
 
 		return copiedItems
+	}
+
+	private async assertLiteralDestinationParent(parent: string): Promise<void> {
+		if (path.relative(parent, await fs.realpath(parent)) !== "")
+			throw new Error("The worktree include destination parent changed")
+	}
+
+	private async prepareDestination(checkout: string, item: string, signal?: AbortSignal): Promise<string> {
+		const components = item.split("/")
+		const leaf = components.pop()!
+		let parent = checkout
+		for (const component of components) {
+			await this.assertLiteralDestinationParent(parent)
+			signal?.throwIfAborted()
+			parent = path.join(parent, component)
+			await fs.mkdir(parent).catch((error: unknown) => {
+				if (!isFileSystemError(error, "EEXIST")) throw error
+			})
+		}
+		await this.assertLiteralDestinationParent(parent)
+		signal?.throwIfAborted()
+		return path.join(parent, leaf)
+	}
+
+	private async copyDirectoryToNewPath(
+		source: string,
+		target: string,
+		itemName: string,
+		bytesCopiedBefore: number,
+		onProgress?: CopyProgressCallback,
+		cancellation?: WorktreeProcessCancellation,
+	): Promise<number> {
+		const existing = await fs.lstat(target).catch((error: unknown) => {
+			if (!isFileSystemError(error, "ENOENT")) throw error
+			return undefined
+		})
+		if (existing) throw new Error("The destination directory item already exists")
+
+		// Stage beside the destination to keep native writes in a private directory.
+		// A populated destination created during copying cannot be replaced by rename.
+		const parent = path.dirname(target)
+		await this.assertLiteralDestinationParent(parent)
+		cancellation?.signal.throwIfAborted()
+		const staging = await fs.mkdtemp(path.join(parent, ".alpha-"))
+		const staged = path.join(staging, "files")
+		let bytesCopied: number
+		try {
+			bytesCopied = await this.copyDirectoryWithProgress(
+				source,
+				staged,
+				itemName,
+				bytesCopiedBefore,
+				onProgress,
+				cancellation,
+			)
+			await this.assertLiteralDestinationParent(parent)
+			cancellation?.signal.throwIfAborted()
+			await fs.rename(staged, target)
+		} catch (error) {
+			if (error instanceof WorktreeProcessCleanupError) throw error
+			try {
+				await this.assertLiteralDestinationParent(parent)
+				await fs.rm(staging, { recursive: true, force: true })
+			} catch (cleanupError) {
+				throw new AggregateError([error, cleanupError], "Worktree include staging cleanup failed")
+			}
+			throw error
+		}
+		await this.assertLiteralDestinationParent(parent)
+		await fs.rmdir(staging)
+		return bytesCopied
 	}
 
 	/**
@@ -249,37 +303,30 @@ export class WorktreeIncludeService {
 		return stats.size
 	}
 
-	/**
-	 * Recursively calculate directory size on disk using Node.js fs.
-	 * Uses parallel processing for better performance on large directories.
-	 */
 	private async getDirectorySizeRecursive(dirPath: string, signal?: AbortSignal): Promise<number> {
 		signal?.throwIfAborted()
-		try {
-			const entries = await fs.readdir(dirPath, { withFileTypes: true })
+		const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => [])
+		let size = 0
+		for (let offset = 0; offset < entries.length; offset += MAX_PROGRESS_SCAN_STATS) {
+			signal?.throwIfAborted()
+			const batch = entries.slice(offset, offset + MAX_PROGRESS_SCAN_STATS)
 			const sizes = await Promise.all(
-				entries.map(async (entry) => {
-					signal?.throwIfAborted()
-					const entryPath = path.join(dirPath, entry.name)
-					try {
-						if (entry.isFile()) {
-							const stats = await fs.stat(entryPath)
-							return this.getSizeOnDisk(stats)
-						} else if (entry.isDirectory()) {
-							return await this.getDirectorySizeRecursive(entryPath, signal)
-						}
-						return 0
-					} catch {
-						signal?.throwIfAborted()
-						return 0 // Skip inaccessible files
-					}
+				batch.map(async (entry) => {
+					if (!entry.isFile()) return 0
+					const stats = await fs.stat(path.join(dirPath, entry.name)).catch(() => undefined)
+					return stats ? this.getSizeOnDisk(stats) : 0
 				}),
 			)
-			return sizes.reduce((sum, size) => sum + size, 0)
-		} catch {
-			signal?.throwIfAborted()
-			return 0
+			size += sizes.reduce((sum, fileSize) => sum + fileSize, 0)
+			// Finish the batch before descending so nested directories share the same limit.
+			for (const entry of batch) {
+				if (entry.isDirectory()) {
+					size += await this.getDirectorySizeRecursive(path.join(dirPath, entry.name), signal)
+				}
+			}
 		}
+		signal?.throwIfAborted()
+		return size
 	}
 
 	/**
@@ -293,8 +340,6 @@ export class WorktreeIncludeService {
 		onProgress?: CopyProgressCallback,
 		cancellation?: WorktreeProcessCancellation,
 	): Promise<number> {
-		// Ensure parent directory exists
-		await fs.mkdir(path.dirname(target), { recursive: true })
 		cancellation?.signal.throwIfAborted()
 
 		const isWindows = process.platform === "win32"
@@ -323,7 +368,7 @@ export class WorktreeIncludeService {
 			while (!signal.aborted) {
 				await delay(500, undefined, { signal })
 				if (signal.aborted) return
-				const currentSize = await this.getDirectorySizeRecursive(target, cancellation?.signal)
+				const currentSize = await this.getDirectorySizeRecursive(target, signal)
 				if (signal.aborted) return
 				onProgress({ bytesCopied: bytesCopiedBefore + currentSize, itemName })
 			}
@@ -345,14 +390,18 @@ export class WorktreeIncludeService {
 	/**
 	 * Parse a .gitignore-style file and return the patterns
 	 */
-	private async parseIgnoreFile(filePath: string): Promise<string[]> {
+	private async parseIgnoreFile(filePath: string, requireComplete: boolean): Promise<string[]> {
 		try {
 			const content = await fs.readFile(filePath, "utf-8")
 			return content
 				.split("\n")
 				.map((line) => line.trim())
 				.filter((line) => line && !line.startsWith("#"))
-		} catch {
+		} catch (error) {
+			if (requireComplete && !isFileSystemError(error, "ENOENT"))
+				throw new Error(`Failed to read worktree include configuration "${path.basename(filePath)}"`, {
+					cause: error,
+				})
 			return []
 		}
 	}
@@ -364,6 +413,7 @@ export class WorktreeIncludeService {
 		sourceDir: string,
 		includeMatcher: Ignore,
 		gitignoreMatcher: Ignore,
+		requireComplete: boolean,
 		signal?: AbortSignal,
 	): Promise<string[]> {
 		const matchingItems: string[] = []
@@ -374,11 +424,20 @@ export class WorktreeIncludeService {
 			signal?.throwIfAborted()
 			const directory = pending.pop()!
 			const directoryPath = path.join(sourceDir, directory.relativePath)
-			if (directory.relativePath) {
-				const stats = await fs.lstat(directoryPath).catch(() => undefined)
-				if (!stats?.isDirectory() || stats.isSymbolicLink()) continue
+			let entries
+			try {
+				if (directory.relativePath) {
+					const stats = await fs.lstat(directoryPath)
+					if (!stats.isDirectory() || stats.isSymbolicLink()) continue
+				}
+				entries = await fs.readdir(directoryPath, { withFileTypes: true })
+			} catch (error) {
+				if (requireComplete)
+					throw new Error(`Failed to scan .worktreeinclude directory "${directory.relativePath || "."}"`, {
+						cause: error,
+					})
+				continue
 			}
-			const entries = await fs.readdir(directoryPath, { withFileTypes: true }).catch(() => [])
 			for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
 				if (++visited > MAX_DISCOVERY_ENTRIES) {
 					throw new Error(".worktreeinclude discovery exceeded its file entry limit")

@@ -5,16 +5,12 @@ import CodeAccordion from "../common/CodeAccordion"
 
 interface FileDiff {
 	path: string
-	changeCount: number
-	key: string
-	content: string
+	changeCount?: number
+	key?: string
+	content?: string
 	originalContent?: string
 	finalContent?: string
 	diffStats?: { added: number; removed: number }
-	diffs?: Array<{
-		content: string
-		startLine?: number
-	}>
 }
 
 interface BatchDiffApprovalProps {

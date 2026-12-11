@@ -228,6 +228,53 @@ describe("Task transcript turn attribution", () => {
 		expect(task.alphaMessages.filter(({ turn }) => turn?.terminalStatus === "completed")).toHaveLength(2)
 	})
 
+	it.each(["active", "completed"] as const)(
+		"preserves pending checks only when queued input joins an %s turn",
+		async (boundary) => {
+			const { task, events } = fixture()
+			const opening = "Verify the parser."
+			const guidance = "Also check the logs."
+			const receipt = {
+				checkId: "parser",
+				executionId: "tests",
+				definitionDigest: "a".repeat(64),
+				status: "running" as const,
+				observedAt: 1,
+			}
+			task.workContext = { receipts: [receipt], skills: [] }
+			Object.assign(task, {
+				commandExecutionEvidence: new Map([
+					["check", { executionId: "tests", status: "running", acceptanceChecks: [receipt] }],
+				]),
+			})
+			const openingMessageTs = await task["sayOpeningInput"]("text", opening)
+			const enqueue = () => {
+				task.messageQueueService.addMessage(guidance)
+			}
+			if (boundary === "completed")
+				vi.mocked(task["maybeCompactAfterTurn"]).mockImplementationOnce(async () => enqueue())
+			let observedStatus: string | undefined
+			vi.mocked(task.runAgentRequests)
+				.mockImplementationOnce(async () => {
+					if (boundary === "active") enqueue()
+					await task.say("text", "Parser checked.", undefined, false)
+					return completedResponse("Parser checked.")
+				})
+				.mockImplementationOnce(async () => {
+					observedStatus = task.workContext?.receipts[0].status
+					task.messageQueueService.acknowledgeMessages(task.messageQueueService.getClaimedMessageIds())
+					await task.say("text", "Logs checked.", undefined, false)
+					return completedResponse("Logs checked.")
+				})
+			await task["initiateTaskLoop"]([{ type: "text", text: opening }], undefined, { openingMessageTs })
+			expect(events.filter(({ type }) => type === "turn_started")).toHaveLength(boundary === "active" ? 1 : 2)
+			expect(task.alphaMessages.find(({ text }) => text === guidance)?.turn?.inputKind).toBe(
+				boundary === "active" ? "steer" : "start",
+			)
+			expect(observedStatus).toBe(boundary === "active" ? "running" : "stale")
+		},
+	)
+
 	it("resumes an open identity without replacing its original opening input", async () => {
 		const snapshot = createAgentLifecycleSnapshot({
 			taskId: "turn-attribution-task",

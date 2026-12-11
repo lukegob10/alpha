@@ -306,15 +306,44 @@ export async function exerciseRenderedAcceptance(
 		if (await evaluate<boolean>(`(${dockToggle}).getAttribute('aria-expanded')==='true'`)) {
 			await click(dockToggle)
 		}
+		await check(`(${dockToggle})?.getAttribute('aria-expanded')==='false'`)
 		const readDock = () =>
 			evaluate<{
 				width: number
+				height: number
 				centerOffset: number
 				rowsHeight: number
 				viewportHeight: number
+				transcriptHeight: number
+				transcriptScrollTop: number
+				overlapsTranscript: boolean
 				clipped: boolean
 			}>(
-				`(()=>{const e=d.querySelector('.subagent-dock'),r=e.getBoundingClientRect(),p=e.parentElement.getBoundingClientRect(),b=e.querySelector(':scope > button'),rows=d.getElementById(b.getAttribute('aria-controls')),rr=rows.getBoundingClientRect();return {width:r.width,centerOffset:Math.abs((r.left+r.right-p.left-p.right)/2),rowsHeight:rr.height,viewportHeight:d.defaultView.innerHeight,clipped:[...rows.querySelectorAll('button')].some(b=>{const x=b.getBoundingClientRect();return x.width>0&&(x.left<rr.left-1||x.right>rr.right+1)})}})()`,
+				`(() => {
+					const trigger = ${dockToggle};
+					const dock = trigger.parentElement;
+					const bounds = dock.getBoundingClientRect();
+					const container = dock.parentElement.getBoundingClientRect();
+					const rows = d.getElementById(trigger.getAttribute('aria-controls'));
+					const panel = rows.getBoundingClientRect();
+					const scroller = d.querySelector('[data-chat-transcript-scroller]');
+					const transcript = scroller.getBoundingClientRect();
+					return {
+						width: bounds.width,
+						height: bounds.height,
+						centerOffset: Math.abs((bounds.left + bounds.right - container.left - container.right) / 2),
+						rowsHeight: panel.height,
+						viewportHeight: d.defaultView.innerHeight,
+						transcriptHeight: transcript.height,
+						transcriptScrollTop: scroller.scrollTop,
+						overlapsTranscript: panel.bottom <= trigger.getBoundingClientRect().top &&
+							panel.top < transcript.bottom && panel.bottom > transcript.top,
+						clipped: [...rows.querySelectorAll('button')].some(button => {
+							const rect = button.getBoundingClientRect();
+							return rect.width > 0 && (rect.left < panel.left - 1 || rect.right > panel.right + 1);
+						})
+					};
+				})()`,
 			)
 		const collapsed = await readDock()
 		assert.ok(collapsed.width > 0 && collapsed.width <= 272)
@@ -323,8 +352,26 @@ export async function exerciseRenderedAcceptance(
 		await check("!!d.querySelector('.subagent-dock > button svg.lucide-bot')")
 		await capture("compact-subagent-dock-closed")
 		await openDock()
+		await check(`(${dockToggle})?.getAttribute('aria-expanded')==='true'`)
 		const expanded = await readDock()
+		await fs.writeFile(
+			path.join(directory, "ui-compact-subagent-dock.json"),
+			JSON.stringify({ nonce, collapsed, expanded }, null, 2),
+			{ flag: "wx" },
+		)
 		assert.equal(expanded.width, collapsed.width, "Expanding the menu must retain its compact width")
+		assert.equal(expanded.height, collapsed.height, "Expanding the menu must keep the dock height fixed")
+		assert.equal(
+			expanded.transcriptHeight,
+			collapsed.transcriptHeight,
+			"The transcript must keep its viewport height",
+		)
+		assert.equal(
+			expanded.transcriptScrollTop,
+			collapsed.transcriptScrollTop,
+			"The transcript must keep its scroll position",
+		)
+		assert.equal(expanded.overlapsTranscript, true, "The open menu must overlay the transcript above its trigger")
 		assert.ok(expanded.centerOffset <= 1)
 		assert.ok(expanded.rowsHeight > 0 && expanded.rowsHeight <= Math.min(240, expanded.viewportHeight * 0.32) + 1)
 		assert.equal(expanded.clipped, false, "Task controls must fit inside the compact list")
@@ -332,11 +379,12 @@ export async function exerciseRenderedAcceptance(
 			"![...d.querySelectorAll('.subagent-dock button')].some(e=>/^Activity(?:\\s|\\()/.test(e.textContent.trim()))",
 		)
 		await capture("compact-subagent-dock-open")
-		await fs.writeFile(
-			path.join(directory, "ui-compact-subagent-dock.json"),
-			JSON.stringify({ nonce, collapsed, expanded }, null, 2),
-			{ flag: "wx" },
-		)
+		await evaluate(`((${dockToggle}).focus({ preventScroll: true }), true)`)
+		await dialogDriver.key("Tab")
+		await check(`d.getElementById((${dockToggle}).getAttribute('aria-controls')).contains(d.activeElement)`)
+		await dialogDriver.key("Escape")
+		await check(`d.activeElement===(${dockToggle}) && (${dockToggle}).getAttribute('aria-expanded')==='false'`)
+		await openDock()
 	}
 	const stages = [
 		"settings-edit",

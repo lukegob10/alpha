@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest"
 
 import {
+	getChatHandoffIntent,
 	isExplicitIndependentTaskRequest,
 	isExplicitThreadForkRequest,
-	isStandaloneFreshChatRequest,
 } from "../independentTaskAuthorization"
 import { extractUserRequestText } from "../requestWorkClass"
 
@@ -41,6 +41,14 @@ describe("isExplicitIndependentTaskRequest", () => {
 		'Please find my saved profile "Live review 42" and use it to create a new thread in Alpha. Use that profile\'s configured model and reasoning.',
 		"Use this to start a new chat for the parser.",
 		"Please use that to launch a separate task for review.",
+		"Let’s create a new thread.",
+		"A new chat or a new thread, please.",
+		"New chat.",
+		"Can we launch a new thread?",
+		"Please spawn two new chat threads for the review.",
+		"I want to, yeah, launch a new chat.",
+		"I'd like to create a new thread and work on this.",
+		"Can we create a new thread? And then finish the parser review we outlined.",
 	])("accepts a direct request: %s", (request) => {
 		expect(isExplicitIndependentTaskRequest(request)).toBe(true)
 	})
@@ -50,6 +58,9 @@ describe("isExplicitIndependentTaskRequest", () => {
 		"Fix the parser and use sub-agents where useful.",
 		"Investigate why Alpha created a new thread instead of a sub-agent.",
 		"How do I create a new thread?",
+		"Launch a sub-agent to review this chat.",
+		"Spawn a worker thread to parse the file.",
+		"Spawn two new chat threads. Actually, don't spawn them.",
 		"Please don't create a new thread.",
 		"Create a task ticket for the parser bug.",
 		"Create a new task in Jira for the migration.",
@@ -160,31 +171,66 @@ describe("isExplicitIndependentTaskRequest", () => {
 	})
 })
 
-describe("isStandaloneFreshChatRequest", () => {
-	it.each([
-		"Open another chat or thread.",
-		"Could you open up another chat?",
-		"Can you do this in a new chat?",
-		"Please use a fresh thread for this work.",
-		"I'd like a fresh conversation.",
-		"Open another chat, please.",
-	])("recognizes the single action: %s", (request) => {
-		expect(isExplicitIndependentTaskRequest(request)).toBe(true)
-		expect(isStandaloneFreshChatRequest(request)).toBe(true)
-	})
-
+describe("delegation during a chat handoff", () => {
 	it.each([
 		"Open another chat and spawn a subagent to review the parser.",
 		"Open another chat. Delegate the review to a subagent.",
 		"Open another chat for this work with help from two subagents.",
-		"Open another chat. Actually, don't open it.",
-		"Open another chat when I approve.",
-		"Open another chat with the same transcript.",
-		"How do I open another chat?",
-		'"Open another chat."',
-		"Open the chat named Parser Review.",
-	])("leaves the request outside this narrow route: %s", (request) => {
-		expect(isStandaloneFreshChatRequest(request)).toBe(false)
+		"Open another chat. Use 22 sub-agents for the code review.",
+		"Create another chat and use any subagents you need for the review.",
+		"Create a new thread and then I want to use sub agents.",
+		"Launch a new chat and have it use sub-agents to review this.",
+		"Open a new thread, then ask that chat to delegate the review to subagents.",
+		"Create a new thread, use subagents there for a review.",
+		"Use sub-agents in a new chat for the review.",
+		"Create a new thread and work on this using subagents.",
+		"Launch a new chat. And use sub-agents to review it.",
+		"Create a new thread and in it, use two sub-agents for review.",
+		"Start another conversation to use a subagent for the review.",
+	])("assigns delegation to the new primary chat: %s", (request) => {
+		expect(getChatHandoffIntent(request)).toEqual({
+			createThread: true,
+			delegateHere: false,
+			delegateInNewChat: true,
+		})
+	})
+
+	it("allows delegation in both chats when both are named", () => {
+		expect(getChatHandoffIntent("Create a new thread and use sub-agents in both chats.")).toEqual({
+			createThread: true,
+			delegateHere: true,
+			delegateInNewChat: true,
+		})
+	})
+
+	it.each([
+		"Use subagents if needed. Start a fresh chat for the docs.",
+		"Open another chat. Here, use subagents for the code review.",
+		"Open another chat and use subagents in the current thread.",
+	])("preserves separately requested delegation in the launching chat: %s", (request) => {
+		expect(getChatHandoffIntent(request)).toEqual({
+			createThread: true,
+			delegateHere: true,
+			delegateInNewChat: false,
+		})
+	})
+
+	it.each([
+		"Open another chat or thread.",
+		"Can you do this in a new chat?",
+		"This chat is long. Let’s create a new thread to finish the review.",
+		"Create a new chat to investigate subagents.",
+		"Start another conversation to explain how to use subagents.",
+		"Create a new chat and delegate the fix there.",
+		"Create a new chat. Don't spawn subagents.",
+		'Open another chat. The log says "Spawn a subagent".',
+		"How do I spawn a subagent in a new chat?",
+		"Explain how to open a new chat and use sub-agents in a new chat.",
+		"Create a new chat without using sub-agents.",
+		"Create a new chat and use subagents. Actually, don't use subagents.",
+		"Create a new chat. Use subagents only after I approve.",
+	])("keeps the independent-chat request separate from delegation: %s", (request) => {
+		expect(getChatHandoffIntent(request)).toMatchObject({ delegateHere: false, delegateInNewChat: false })
 	})
 })
 
@@ -200,7 +246,9 @@ describe("isExplicitThreadForkRequest", () => {
 		"I'd like a fork of this conversation.",
 		"Create a new chat with the same conversation history.",
 		"Create a new thread and preserve the entire conversation history.",
-		"Start a new chat and keep the same context.",
+		"Start a new chat and copy the full transcript from this chat.",
+		"Start a new chat and retain the full conversation history in the new chat.",
+		"Start a new chat and copy the full transcript for review.",
 		"Fork this\nchat for another approach.",
 		"Fork this chat\nDon't change any files.",
 		"Fork this chat, don't fork it, fork this chat instead.",
@@ -213,6 +261,9 @@ describe("isExplicitThreadForkRequest", () => {
 		"Create a fresh chat and work on tickets ALPHA-42 and ALPHA-43.",
 		"Create a new chat and keep context for ticket ALPHA-42.",
 		"Start a new chat with context for the next ticket.",
+		"Start a new chat and keep the same context.",
+		"Can we launch a new thread with the history of what's going on?",
+		"Start a new chat and keep the conversation history as context.",
 		"This chat is long. Create a new thread and continue the work.",
 		"Continue working on the parser.",
 		"How does Codex fork a chat?",

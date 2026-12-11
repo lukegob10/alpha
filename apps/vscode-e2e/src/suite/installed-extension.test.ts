@@ -3,7 +3,9 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import * as vscode from "vscode"
-import "./workflow.test"
+
+// Only register workflow tests when the caller selects an installed scenario.
+if (process.env.ALPHA_E2E_SCENARIO_ID) module.require("./workflow.test")
 
 suite("Installed extension identity", () => {
 	test("runs the selected installed artifact with one active Alpha identity", async function () {

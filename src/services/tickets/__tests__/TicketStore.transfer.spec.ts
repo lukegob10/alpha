@@ -2,15 +2,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs/promises"
 import os from "os"
 import path from "path"
+import * as yaml from "yaml"
 import type { TicketTransferEntry } from "@alpha-code/types"
 import { TicketStore } from "../TicketStore"
 
 vi.mock("fs/promises", async (importOriginal) => ({ ...(await importOriginal<typeof import("fs/promises")>()) }))
+vi.mock("yaml", async (importOriginal) => ({ ...(await importOriginal<typeof import("yaml")>()) }))
 
 describe("TicketStore portable transfers", () => {
 	let home: string
 	let source: TicketStore
 	let target: TicketStore
+	async function batchEntries(): Promise<TicketTransferEntry[]> {
+		const template = await source.create({ name: "Imported ticket" })
+		const [entry] = await source.exportTickets({})
+		return Array.from({ length: 9 }, (_, index) => {
+			const id = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`
+			return { ...entry, path: `backlog/${id}.md`, markdown: entry.markdown.replace(template.id, id) }
+		})
+	}
+
 	beforeEach(async () => {
 		home = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-ticket-transfer-"))
 		const first = path.join(home, "source-project")
@@ -173,18 +184,18 @@ describe("TicketStore portable transfers", () => {
 		const first = await source.create({ name: "First" })
 		const second = await source.create({ name: "Second" })
 		const plan = await target.previewImport(await source.exportTickets({}))
-		const actualRename = fs.rename
-		const rename = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		const actualLink = fs.link
+		const link = vi.spyOn(fs, "link").mockImplementation(async (from, to) => {
 			if (String(to).endsWith(`${first.id}.md`))
 				throw Object.assign(new Error("disk unavailable"), { code: "EIO" })
-			return actualRename(from, to)
+			return actualLink(from, to)
 		})
 		await expect(target.importTickets(plan, { mode: "update", resetStatus: false })).rejects.toThrow(
 			"disk unavailable",
 		)
 		expect(await fs.readFile(path.join(target.directory, ".import.json"), "utf8")).toContain(second.id)
 		await expect(target.list()).rejects.toThrow("import pending")
-		rename.mockRestore()
+		link.mockRestore()
 		await target.recoverPendingMoves()
 		expect((await target.list()).total).toBe(2)
 		expect((await target.read(first.id)).name).toBe("First")
@@ -216,6 +227,39 @@ describe("TicketStore portable transfers", () => {
 		expect(await fs.readFile(file, "utf8")).toBe(external)
 	})
 
+	it("services host events while validating a durable batch before the first ticket write", async () => {
+		const entries = await batchEntries()
+		const operations = entries.map((entry) => ({
+			id: path.basename(entry.path, ".md"),
+			status: entry.status,
+			text: entry.markdown,
+		}))
+		const lastId = operations[8].id
+		operations[8].id = "00000000-0000-4000-8000-999999999999"
+		const journal = path.join(target.directory, ".import.json")
+		const text = JSON.stringify({ version: 1, operations })
+		await fs.mkdir(target.directory, { recursive: true })
+		await fs.writeFile(journal, text)
+		const actualRead = fs.readFile
+		let hostServiced = false
+		const read = vi.spyOn(fs, "readFile").mockImplementation(async (file, options) => {
+			const content = await actualRead(file, options)
+			if (file === journal) setImmediate(() => (hostServiced = true))
+			return content
+		})
+		const actualParse = yaml.parseDocument
+		let hostServicedBeforeLastParse: boolean | undefined
+		vi.spyOn(yaml, "parseDocument").mockImplementation((...args) => {
+			if (args[0].includes(lastId)) hostServicedBeforeLastParse = hostServiced
+			return actualParse(...args)
+		})
+		await expect(target.recoverPendingMoves()).rejects.toThrow("Invalid ticket import ID")
+		read.mockRestore()
+		expect(hostServicedBeforeLastParse).toBe(true)
+		expect(await fs.readdir(target.directory)).toEqual([".import.json"])
+		expect(await fs.readFile(journal, "utf8")).toBe(text)
+	})
+
 	it("honors cancellation before durable import intent", async () => {
 		await source.create({ name: "Ticket" })
 		const plan = await target.previewImport(await source.exportTickets({}))
@@ -225,6 +269,31 @@ describe("TicketStore portable transfers", () => {
 			"cancel import",
 		)
 		await expect(fs.stat(target.directory)).rejects.toMatchObject({ code: "ENOENT" })
+	})
+
+	it("cancels between staging tickets before reserving references or writing the journal", async () => {
+		await target.create({ name: "Local ticket" })
+		const entries = await batchEntries()
+		// The final entry fits on input. Adding the copy's provenance metadata would exceed the file limit.
+		entries[8].markdown = `${entries[8].markdown}## Extra notes\n`.padEnd(99990, "x")
+		const plan = await target.previewImport(entries)
+		const abort = new AbortController()
+		const cancelled = new Error("cancel during staging")
+		const sequenceFile = path.join(target.directory, ".sequence.json")
+		const previousSequence = await fs.readFile(sequenceFile, "utf8")
+		const actualRead = fs.readFile
+		const read = vi.spyOn(fs, "readFile").mockImplementation(async (file, options) => {
+			const content = await actualRead(file, options)
+			if (file === sequenceFile) setImmediate(() => abort.abort(cancelled))
+			return content
+		})
+		await expect(target.importTickets(plan, { mode: "copy", resetStatus: false }, abort.signal)).rejects.toBe(
+			cancelled,
+		)
+		read.mockRestore()
+		expect(await fs.readFile(sequenceFile, "utf8")).toBe(previousSequence)
+		await expect(fs.stat(path.join(target.directory, ".import.json"))).rejects.toMatchObject({ code: "ENOENT" })
+		expect((await target.list()).total).toBe(1)
 	})
 
 	it("cancels before durable intent when cancellation arrives during reference reservation", async () => {

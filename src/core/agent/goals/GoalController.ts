@@ -523,7 +523,7 @@ export class GoalController {
 				}
 			})
 			if (generation !== this.steeringGeneration || !this.boundaryAllows(boundary)) return undefined
-			this.pendingReservation = reservation
+			this.pendingReservation = reservation && { ...reservation }
 			return reservation
 		})
 	}
@@ -533,23 +533,29 @@ export class GoalController {
 		boundary: GoalIdleBoundary,
 	): Promise<TaskGoal | undefined> {
 		return this.serialize(async () => {
+			const pending = this.pendingReservation
 			if (
-				!this.pendingReservation ||
-				this.pendingReservation.reservationId !== reservation.reservationId ||
-				reservation.taskId !== this.options.taskId ||
-				reservation.steeringGeneration !== this.steeringGeneration ||
-				!this.boundaryAllows(boundary)
+				!pending ||
+				pending.reservationId !== reservation.reservationId ||
+				pending.taskId !== reservation.taskId ||
+				pending.steeringGeneration !== reservation.steeringGeneration ||
+				pending.goalId !== reservation.goalId ||
+				pending.controlVersion !== reservation.controlVersion ||
+				pending.continuationCount !== reservation.continuationCount
 			) {
 				return undefined
 			}
+			// Claim the matching reservation in this lane before a host callback or storage operation can fail.
+			this.pendingReservation = undefined
+			if (!this.boundaryAllows(boundary)) return undefined
 			const admitted = await this.options.store.transact((state) => {
 				const goal = state.goal
 				if (
-					reservation.steeringGeneration !== this.steeringGeneration ||
+					pending.steeringGeneration !== this.steeringGeneration ||
 					!this.canContinue(goal, boundary) ||
-					goal.goalId !== reservation.goalId ||
-					goal.controlVersion !== reservation.controlVersion ||
-					goal.continuationCount !== reservation.continuationCount ||
+					goal.goalId !== pending.goalId ||
+					goal.controlVersion !== pending.controlVersion ||
+					goal.continuationCount !== pending.continuationCount ||
 					goal.continuationCount >= goal.maxContinuations
 				) {
 					return undefined
@@ -558,9 +564,7 @@ export class GoalController {
 				this.touch(goal)
 				return goal
 			})
-			if (this.pendingReservation?.reservationId === reservation.reservationId)
-				this.pendingReservation = undefined
-			if (reservation.steeringGeneration !== this.steeringGeneration || !this.boundaryAllows(boundary)) {
+			if (pending.steeringGeneration !== this.steeringGeneration || !this.boundaryAllows(boundary)) {
 				return undefined
 			}
 			return this.project(admitted)

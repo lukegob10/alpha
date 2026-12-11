@@ -3,33 +3,24 @@
 import os from "os"
 import * as path from "path"
 
-import { arePathsEqual, getReadablePath, getWorkspacePath } from "../path"
+import { arePathsEqual, getReadablePath, getWorkspacePath, getWorkspacePathForContext } from "../path"
 
-// Mock modules
+type MockUri = { scheme: string; fsPath: string }
+type MockWorkspaceFolder = { uri: MockUri; name: string; index: number }
 
-vi.mock("vscode", () => ({
-	window: {
-		activeTextEditor: {
-			document: {
-				uri: { fsPath: "/test/workspaceFolder/file.ts" },
-			},
+const vscodeMocks = vi.hoisted(() => {
+	vi.resetModules()
+	return {
+		window: { activeTextEditor: undefined as { document: { uri: MockUri } } | undefined },
+		workspace: {
+			workspaceFolders: undefined as MockWorkspaceFolder[] | undefined,
+			getWorkspaceFolder: vi.fn<(uri: MockUri) => MockWorkspaceFolder | undefined>(),
 		},
-	},
-	workspace: {
-		workspaceFolders: [
-			{
-				uri: { fsPath: "/test/workspace" },
-				name: "test",
-				index: 0,
-			},
-		],
-		getWorkspaceFolder: vi.fn().mockReturnValue({
-			uri: {
-				fsPath: "/test/workspaceFolder",
-			},
-		}),
-	},
-}))
+		Uri: { file: (fsPath: string) => ({ scheme: "file", fsPath }) },
+	}
+})
+
+vi.mock("vscode", () => vscodeMocks)
 describe("Path Utilities", () => {
 	const originalPlatform = process.platform
 	// Helper to mock VS Code configuration
@@ -57,12 +48,54 @@ describe("Path Utilities", () => {
 		})
 	})
 	describe("getWorkspacePath", () => {
-		it("should return the current workspace path", () => {
-			const workspacePath = "/Users/test/project"
-			expect(getWorkspacePath(workspacePath)).toBe("/Users/test/project")
+		const first = { uri: { scheme: "file", fsPath: "/projects/first" }, name: "first", index: 0 }
+		const second = { uri: { scheme: "file", fsPath: "/projects/second" }, name: "second", index: 1 }
+		const virtual = { uri: { scheme: "example-fs", fsPath: "/projects/virtual" }, name: "virtual", index: 0 }
+
+		beforeEach(() => {
+			vscodeMocks.window.activeTextEditor = undefined
+			vscodeMocks.workspace.workspaceFolders = undefined
+			vscodeMocks.workspace.getWorkspaceFolder.mockReset()
 		})
 
-		it("should return undefined when outside a workspace", () => {})
+		it("uses the active editor's file-backed folder in a multi-root window", () => {
+			const uri = { scheme: "file", fsPath: "/projects/second/index.ts" }
+			vscodeMocks.window.activeTextEditor = { document: { uri } }
+			vscodeMocks.workspace.workspaceFolders = [first, second]
+			vscodeMocks.workspace.getWorkspaceFolder.mockReturnValue(second)
+
+			expect(getWorkspacePath("/fallback")).toBe(second.uri.fsPath)
+			expect(vscodeMocks.workspace.getWorkspaceFolder).toHaveBeenCalledWith(uri)
+		})
+
+		it("uses the first file-backed folder when the active editor belongs to a virtual folder", () => {
+			vscodeMocks.window.activeTextEditor = { document: { uri: virtual.uri } }
+			vscodeMocks.workspace.workspaceFolders = [virtual, first, second]
+			vscodeMocks.workspace.getWorkspaceFolder.mockReturnValue(virtual)
+
+			expect(getWorkspacePath()).toBe(first.uri.fsPath)
+		})
+
+		it("does not return a virtual URI's fsPath as a native workspace path", () => {
+			vscodeMocks.workspace.workspaceFolders = [virtual]
+
+			expect(getWorkspacePath()).toBe("")
+		})
+
+		it("preserves the caller's fallback in a folderless window", () => {
+			expect(getWorkspacePath()).toBe("")
+			expect(getWorkspacePath("/fallback")).toBe("/fallback")
+		})
+
+		it("resolves a file context against its workspace folder instead of the active editor", () => {
+			const uri = { scheme: "file", fsPath: "/projects/second/index.ts" }
+			vscodeMocks.window.activeTextEditor = { document: { uri: first.uri } }
+			vscodeMocks.workspace.workspaceFolders = [first, second]
+			vscodeMocks.workspace.getWorkspaceFolder.mockReturnValue(second)
+
+			expect(getWorkspacePathForContext(uri.fsPath)).toBe(second.uri.fsPath)
+			expect(vscodeMocks.workspace.getWorkspaceFolder).toHaveBeenCalledWith(uri)
+		})
 	})
 	describe("arePathsEqual", () => {
 		describe("on Windows", () => {

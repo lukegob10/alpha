@@ -108,6 +108,7 @@ export const providerProfilesSchema = z.object({
 })
 
 export type ProviderProfiles = z.infer<typeof providerProfilesSchema>
+type VersionedProviderSettingsEntry = ProviderSettingsEntry & { version: string }
 
 /** Only an untouched bootstrap profile may yield to the pre-branding store. */
 function isEmptyDefaultProfile(value: unknown): boolean {
@@ -123,13 +124,12 @@ function isEmptyDefaultProfile(value: unknown): boolean {
 	return Object.keys(value).every((key) => Object.hasOwn(providerProfilesSchema.shape, key))
 }
 
-function profileIdentities(profiles: ProviderProfiles): [string, string][] {
-	return [
-		...Object.entries(profiles.apiConfigs).flatMap(([name, value]): [string, string][] =>
-			value.id && !Object.hasOwn(profiles.retainedApiConfigs ?? {}, name) ? [[name, value.id]] : [],
-		),
-		...Object.entries(profiles.retainedApiConfigs ?? {}).map(([name, value]): [string, string] => [name, value.id]),
-	]
+function* profileIdentities(profiles: ProviderProfiles, includeUnassigned = false): IterableIterator<[string, string]> {
+	const retained = profiles.retainedApiConfigs ?? {}
+	for (const [name, profile] of Object.entries(profiles.apiConfigs)) {
+		if ((profile.id || includeUnassigned) && !Object.hasOwn(retained, name)) yield [name, profile.id || ""]
+	}
+	for (const [name, profile] of Object.entries(retained)) yield [name, profile.id]
 }
 
 /** Preserve reference identity after an explicit same-name import repairs saved settings. */
@@ -380,8 +380,10 @@ export class ProviderSettingsManager {
 					isDirty = true
 				}
 
-				if (!providerProfiles.migrations.rateLimitSecondsMigrated) {
-					await this.migrateRateLimitSeconds(providerProfiles)
+				if (
+					!providerProfiles.migrations.rateLimitSecondsMigrated &&
+					(await this.migrateRateLimitSeconds(providerProfiles))
+				) {
 					providerProfiles.migrations.rateLimitSecondsMigrated = true
 					isDirty = true
 				}
@@ -434,29 +436,23 @@ export class ProviderSettingsManager {
 		}
 	}
 
-	private async migrateRateLimitSeconds(providerProfiles: ProviderProfiles) {
+	private async migrateRateLimitSeconds(providerProfiles: ProviderProfiles): Promise<boolean> {
+		let stored: unknown
 		try {
-			let rateLimitSeconds: number | undefined
-
-			try {
-				rateLimitSeconds = await this.context.globalState.get<number>("rateLimitSeconds")
-			} catch (error) {
-				console.error("[MigrateRateLimitSeconds] Error getting global rate limit:", error)
-			}
-
-			if (rateLimitSeconds === undefined) {
-				// Failed to get the existing value, use the default.
-				rateLimitSeconds = 0
-			}
-
-			for (const [_name, apiConfig] of Object.entries(providerProfiles.apiConfigs)) {
-				if (apiConfig.rateLimitSeconds === undefined) {
-					apiConfig.rateLimitSeconds = rateLimitSeconds
-				}
-			}
-		} catch (error) {
-			console.error(`[MigrateRateLimitSeconds] Failed to migrate rate limit settings:`, error)
+			stored = await this.context.globalState.get<unknown>("rateLimitSeconds")
+		} catch {
+			console.warn("[MigrateRateLimitSeconds] Could not read the legacy rate limit. Migration will retry.")
+			return false
 		}
+		// Only an absent setting has the historical default. Keep invalid or unreadable values retryable.
+		if (stored !== undefined && (typeof stored !== "number" || !Number.isFinite(stored))) {
+			console.warn("[MigrateRateLimitSeconds] Invalid legacy rate limit. Migration will retry.")
+			return false
+		}
+		for (const apiConfig of Object.values(providerProfiles.apiConfigs)) {
+			apiConfig.rateLimitSeconds ??= stored ?? 0
+		}
+		return true
 	}
 
 	private async migrateOpenAiHeaders(providerProfiles: ProviderProfiles) {
@@ -525,11 +521,18 @@ export class ProviderSettingsManager {
 	 * List all available configs with metadata.
 	 */
 	public async listConfig(): Promise<ProviderSettingsEntry[]> {
+		return (await this.getProfileCatalog()).entries
+	}
+
+	public async getProfileCatalog(): Promise<{ currentApiConfigName: string; entries: ProviderSettingsEntry[] }> {
 		try {
 			return await this.lock(async () => {
 				const providerProfiles = await this.load()
 
-				return this.profileEntries(providerProfiles)
+				return {
+					currentApiConfigName: providerProfiles.currentApiConfigName,
+					entries: this.profileEntries(providerProfiles),
+				}
 			})
 		} catch (error) {
 			throw new Error(`Failed to list configs: ${error}`)
@@ -537,32 +540,49 @@ export class ProviderSettingsManager {
 	}
 
 	private profileEntries(providerProfiles: ProviderProfiles): ProviderSettingsEntry[] {
-		const validEntries: ProviderSettingsEntry[] = Object.entries(providerProfiles.apiConfigs)
-			.filter(([name]) => !Object.hasOwn(providerProfiles.retainedApiConfigs ?? {}, name))
-			.map(([name, apiConfig]) => ({
-				name,
-				id: apiConfig.id || "",
-				version: profileVersion(apiConfig),
-				apiProvider: apiConfig.apiProvider,
-				modelId: this.cleanModelId(getModelId(apiConfig)),
-				...(this.isUnsupportedProvider(apiConfig.apiProvider) ? { availability: "unsupported" as const } : {}),
-			}))
-		const retainedEntries: ProviderSettingsEntry[] = Object.entries(providerProfiles.retainedApiConfigs ?? {}).map(
-			([name, { id, value }]) => {
-				const invalidFields = getInvalidProviderFields(value)
-				return {
-					name,
-					id,
-					version: profileVersion(value),
-					...(isRecord(value) && typeof value.apiProvider === "string" && value.apiProvider
-						? { apiProvider: value.apiProvider }
-						: {}),
-					availability: "invalid",
-					invalidFields: invalidFields.length ? invalidFields : ["configuration"],
-				}
-			},
+		const retained = providerProfiles.retainedApiConfigs ?? {}
+		const validEntries = Object.entries(providerProfiles.apiConfigs)
+			.filter(([name]) => !Object.hasOwn(retained, name))
+			.map(([name, apiConfig]) => this.validProfileEntry(name, apiConfig))
+		const retainedEntries = Object.entries(retained).map(([name, { id, value }]) =>
+			this.retainedProfileEntry(name, id, value),
 		)
 		return [...validEntries, ...retainedEntries]
+	}
+
+	private validProfileEntry(name: string, apiConfig: ProviderSettingsWithId): VersionedProviderSettingsEntry {
+		return {
+			name,
+			id: apiConfig.id || "",
+			version: profileVersion(apiConfig),
+			apiProvider: apiConfig.apiProvider,
+			modelId: this.cleanModelId(getModelId(apiConfig)),
+			...(this.isUnsupportedProvider(apiConfig.apiProvider) ? { availability: "unsupported" as const } : {}),
+		}
+	}
+
+	private retainedProfileEntry(name: string, id: string, value: unknown): VersionedProviderSettingsEntry {
+		const invalidFields = getInvalidProviderFields(value)
+		return {
+			name,
+			id,
+			version: profileVersion(value),
+			...(isRecord(value) && typeof value.apiProvider === "string" && value.apiProvider
+				? { apiProvider: value.apiProvider }
+				: {}),
+			availability: "invalid",
+			invalidFields: invalidFields.length ? invalidFields : ["configuration"],
+		}
+	}
+
+	private findProfileByName(profiles: ProviderProfiles, name: string): VersionedProviderSettingsEntry | undefined {
+		if (profiles.retainedApiConfigs && Object.hasOwn(profiles.retainedApiConfigs, name)) {
+			const { id, value } = profiles.retainedApiConfigs[name]
+			return this.retainedProfileEntry(name, id, value)
+		}
+		return Object.hasOwn(profiles.apiConfigs, name)
+			? this.validProfileEntry(name, profiles.apiConfigs[name])
+			: undefined
 	}
 
 	private isUnsupportedProvider(value: unknown): boolean {
@@ -572,18 +592,21 @@ export class ProviderSettingsManager {
 	private resolveProfile(
 		providerProfiles: ProviderProfiles,
 		params: { name: string } | { id: string },
-	): ProviderSettingsEntry {
-		const entries = this.profileEntries(providerProfiles).filter((candidate) =>
-			"name" in params ? candidate.name === params.name : candidate.id === params.id,
-		)
-		if ("id" in params && entries.length > 1) throw this.ambiguousIdentityError(params.id)
-		const entry = entries[0]
-		if (!entry)
-			throw new Error(
-				"name" in params
-					? `Config with name '${params.name}' not found`
-					: `Config with ID '${params.id}' not found`,
-			)
+	): VersionedProviderSettingsEntry {
+		if ("name" in params) {
+			const entry = this.findProfileByName(providerProfiles, params.name)
+			if (!entry) throw new Error(`Config with name '${params.name}' not found`)
+			return entry
+		}
+
+		let matchedName: string | undefined
+		for (const [name, id] of profileIdentities(providerProfiles, params.id === "")) {
+			if (id !== params.id) continue
+			if (matchedName !== undefined) throw this.ambiguousIdentityError(params.id)
+			matchedName = name
+		}
+		const entry = matchedName === undefined ? undefined : this.findProfileByName(providerProfiles, matchedName)
+		if (!entry) throw new Error(`Config with ID '${params.id}' not found`)
 		return entry
 	}
 
@@ -679,17 +702,25 @@ export class ProviderSettingsManager {
 	 * Name-based creation and legacy callers retain their existing ID-import semantics.
 	 */
 	public saveConfig(
+		target: string | ProviderProfileSaveTarget | ProviderProfileCreateTarget,
+		config: ProviderSettingsWithId,
+		options: { activate: true },
+	): Promise<ProviderProfileSaved & { configuration: ProviderSettings }>
+	public saveConfig(
 		target: ProviderProfileSaveTarget | ProviderProfileCreateTarget,
 		config: ProviderSettingsWithId,
+		options?: { canSave?: () => boolean },
 	): Promise<ProviderProfileSaved>
 	public saveConfig(name: string, config: ProviderSettingsWithId): Promise<string>
 	public async saveConfig(
 		target: string | ProviderProfileSaveTarget | ProviderProfileCreateTarget,
 		config: ProviderSettingsWithId,
-	): Promise<string | ProviderProfileSaved> {
+		options?: { activate?: true; canSave?: () => boolean },
+	): Promise<string | ProviderProfileSaved | (ProviderProfileSaved & { configuration: ProviderSettings })> {
 		try {
 			return await this.lock(async () => {
 				const providerProfiles = await this.load()
+				if (options?.canSave && !options.canSave()) throw new ProviderProfileSaveError("conflict")
 				let name: string
 				let id: string
 				if (typeof target !== "string") z.record(z.string(), z.unknown()).parse(config)
@@ -738,6 +769,9 @@ export class ProviderSettingsManager {
 				// provider-specific keys) to avoid data loss — passthrough() keeps
 				// unknown keys that strict parse() would strip.
 				const providerValue = configToSave.apiProvider
+				if (options?.activate && this.isUnsupportedProvider(providerValue)) {
+					throw new ProviderProfileSaveError("invalid")
+				}
 				const isUnsupportedProvider =
 					typeof providerValue === "string" &&
 					!isProviderName(providerValue) &&
@@ -748,11 +782,15 @@ export class ProviderSettingsManager {
 					: typeof providerValue === "string" && isRetiredProvider(providerValue)
 						? providerSettingsWithIdSchema.passthrough().parse(configToSave)
 						: discriminatedProviderSettingsWithIdSchema.parse(configToSave)
+				const savedConfig = { ...filteredConfig, id } as ProviderSettingsWithId
+				const saved = { id, name, version: profileVersion(savedConfig) }
 				const updated = {
 					...providerProfiles,
+					// Selection and profile contents share one persistence receipt.
+					currentApiConfigName: options?.activate ? name : providerProfiles.currentApiConfigName,
 					apiConfigs: {
 						...providerProfiles.apiConfigs,
-						[name]: { ...filteredConfig, id } as ProviderSettingsWithId,
+						[name]: savedConfig,
 					},
 				}
 				if (updated.retainedApiConfigs) {
@@ -764,21 +802,15 @@ export class ProviderSettingsManager {
 					await this.store(updated)
 				} catch (error) {
 					if (typeof target !== "string" && error instanceof ProviderProfileCommitPendingError) {
-						throw new ProviderProfileSaveError("applyFailed", {
-							id,
-							name,
-							version: profileVersion(updated.apiConfigs[name]),
-						})
+						throw new ProviderProfileSaveError("applyFailed", saved)
 					}
 					throw error
 				}
-				return typeof target === "string"
-					? id
-					: {
-							id,
-							name,
-							version: profileVersion(updated.apiConfigs[name]),
-						}
+				if (options?.activate) {
+					const { id: _id, ...configuration } = savedConfig
+					return { ...saved, configuration }
+				}
+				return typeof target === "string" ? id : saved
 			})
 		} catch (error) {
 			if (typeof target !== "string") {
@@ -796,16 +828,19 @@ export class ProviderSettingsManager {
 		return { ...snapshot.configuration, id: snapshot.id, name: snapshot.name }
 	}
 
-	/** Capture editor contents and their precondition together; task settings can intentionally remain frozen. */
-	public async getProfileSnapshot(params: { name: string } | { id: string }): Promise<ProviderProfileSnapshot> {
+	/** Capture contents and their precondition together. Admission requires an available profile. */
+	public async getProfileSnapshot(
+		params: { name: string } | { id: string },
+		options?: { requireAvailable?: boolean },
+	): Promise<ProviderProfileSnapshot> {
 		try {
 			return await this.lock(async () => {
 				const providerProfiles = await this.load()
 				const entry = this.resolveProfile(providerProfiles, params)
-				if (entry.availability === "invalid") this.assertAvailable(entry)
+				if (options?.requireAvailable || entry.availability === "invalid") this.assertAvailable(entry)
 				const profile = providerProfiles.apiConfigs[entry.name]
 				const { id: _id, ...configuration } = profile
-				return { id: entry.id, name: entry.name, version: profileVersion(profile), configuration }
+				return { id: entry.id, name: entry.name, version: entry.version, configuration }
 			})
 		} catch (error) {
 			if (error instanceof ProviderProfileUnavailableError) throw error
@@ -817,7 +852,7 @@ export class ProviderSettingsManager {
 	public async getAvailableProfile(name: string): Promise<ProviderSettings | undefined> {
 		return this.lock(async () => {
 			const profiles = await this.load()
-			const entry = this.profileEntries(profiles).find((candidate) => candidate.name === name)
+			const entry = this.findProfileByName(profiles, name)
 			if (!entry) return undefined
 			this.assertAvailable(entry)
 			const { id: _id, ...settings } = profiles.apiConfigs[entry.name]

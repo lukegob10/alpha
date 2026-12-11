@@ -37,6 +37,15 @@ function vertexConfig(overrides: Record<string, unknown> = {}) {
 }
 
 describe("CodeIndexConfigManager", () => {
+	it("revokes search enablement for loaded roots before they reload a global disable", () => {
+		const proxy = createContextProxy(vertexConfig())
+		const managers = Array.from({ length: 2 }, () => new CodeIndexConfigManager(proxy as unknown as ContextProxy))
+
+		expect(managers.map((manager) => manager.isFeatureEnabled)).toEqual([true, true])
+		proxy.setState(vertexConfig({ codebaseIndexEnabled: false }))
+		expect(managers.map((manager) => manager.isFeatureEnabled)).toEqual([false, false])
+	})
+
 	it.each([
 		["openai-native", "codebaseIndexOpenAiApiKey", "text-embedding-3-large", 3072],
 		["openai-native", "codebaseIndexOpenAiApiKey", "text-embedding-3-small", 1536],

@@ -1,4 +1,4 @@
-import { parsePatch, createTwoFilesPatch } from "diff"
+import { parsePatch, createPatch, createTwoFilesPatch } from "diff"
 
 /**
  * Diff utilities for backend (extension) use.
@@ -8,6 +8,28 @@ import { parsePatch, createTwoFilesPatch } from "diff"
 export interface DiffStats {
 	added: number
 	removed: number
+}
+
+export interface PatchPreviewRequest {
+	filename: string
+	originalContent: string
+	finalContent: string
+}
+
+export interface PatchPreview {
+	diff: string
+	diffStats: DiffStats | null
+}
+
+/** Format a patch body for display. The caller supplies a normalized filename. */
+export function createPrettyPatch(filename: string, originalContent: string, finalContent: string): string {
+	const patch = createPatch(filename, originalContent, finalContent, undefined, undefined, { context: 3 })
+	return patch.split("\n").slice(4).join("\n")
+}
+
+export function createPatchPreview({ filename, originalContent, finalContent }: PatchPreviewRequest): PatchPreview {
+	const diff = sanitizeUnifiedDiff(createPrettyPatch(filename, originalContent, finalContent))
+	return { diff, diffStats: computeDiffStats(diff) }
 }
 
 /**
@@ -21,42 +43,33 @@ export function sanitizeUnifiedDiff(diff: string): string {
 /**
  * Compute +/− counts from a unified diff (ignores headers/hunk lines)
  */
-export function computeUnifiedDiffStats(diff?: string): DiffStats | null {
+export function computeDiffStats(diff?: string): DiffStats | null {
 	if (!diff) return null
 
 	try {
 		const patches = parsePatch(diff)
-		if (!patches || patches.length === 0) return null
+		if (patches.length === 0) return null
 
 		let added = 0
 		let removed = 0
 
-		for (const p of patches) {
-			for (const h of (p as any).hunks ?? []) {
-				for (const l of h.lines ?? []) {
-					const ch = (l as string)[0]
-					if (ch === "+") added++
-					else if (ch === "-") removed++
+		for (const patch of patches) {
+			for (const hunk of patch.hunks) {
+				for (const line of hunk.lines) {
+					if (line.startsWith("+")) added++
+					else if (line.startsWith("-")) removed++
 				}
 			}
 		}
 
-		if (added > 0 || removed > 0) return { added, removed }
-		return { added: 0, removed: 0 }
+		return { added, removed }
 	} catch {
 		// If parsing fails for any reason, signal no stats
 		return null
 	}
 }
 
-/**
- * Compute diff stats from any supported diff format (unified or search-replace)
- * Tries unified diff format first, then falls back to search-replace format
- */
-export function computeDiffStats(diff?: string): DiffStats | null {
-	if (!diff) return null
-	return computeUnifiedDiffStats(diff)
-}
+export { computeDiffStats as computeUnifiedDiffStats }
 
 /**
  * Build a unified diff for a brand new file (all content lines are additions).

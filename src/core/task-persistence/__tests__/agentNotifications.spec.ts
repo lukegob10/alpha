@@ -3,6 +3,7 @@ import type { AgentMailboxEntry } from "@alpha-code/types"
 import {
 	getPersistedAgentNotificationIds,
 	isAgentResultNotification,
+	recoverLegacyWaitAgentNotifications,
 	serializeAgentNotification,
 } from "../agentNotifications"
 import type { ApiMessage } from "../apiMessages"
@@ -38,6 +39,37 @@ const waitHistory = (body = serializeAgentNotification(notification), isError = 
 		],
 	},
 ]
+
+it("keeps legacy prose, unsuccessful waits and previously sampled reports out of the pending mail set", async () => {
+	const lookup = vi.fn(async () => () => [notification])
+	for (const history of [
+		waitHistory(serializeAgentNotification({ ...notification, payload: { summary: "Other text" } })),
+		waitHistory(undefined, true),
+		waitHistory().slice(1),
+		[...waitHistory(), { role: "assistant" as const, content: "Reviewed the final report." }],
+	]) {
+		expect(await recoverLegacyWaitAgentNotifications(history, lookup, (text) => text)).toBe(history)
+	}
+})
+
+it("retains a legacy report before a later correction across an empty inference response", async () => {
+	const history = waitHistory()
+	const result = history[1]!
+	if (!Array.isArray(result.content)) throw new Error("Expected wait blocks")
+	result.input_origin = "human"
+	result.content.push({ type: "text", text: "Use the updated checksum instead." })
+	history.push({ role: "assistant", content: [{ type: "text", text: " " }] })
+	const recovered = await recoverLegacyWaitAgentNotifications(
+		history,
+		async () => () => [notification],
+		(text) => text,
+	)
+	expect(recovered.slice(1, 4)).toMatchObject([
+		{ content: [{ type: "tool_result" }] },
+		{ input_origin: "agent", agent_message_id: notification.eventId },
+		{ input_origin: "human", content: [{ type: "text", text: "Use the updated checksum instead." }] },
+	])
+})
 
 const persistedWaitFormats = [
 	{

@@ -137,6 +137,8 @@ export interface ApiHandler {
 	dispose?(): void
 	/** Additive capability declaration; absent means legacy stream semantics. */
 	readonly streamCapabilities?: ApiStreamCapabilities
+	/** Enforces allowedFunctionNames on the wire while retaining historical tool declarations. */
+	readonly supportsAllowedFunctionNames?: boolean
 
 	createMessage(
 		systemPrompt: string,

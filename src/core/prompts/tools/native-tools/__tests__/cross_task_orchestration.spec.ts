@@ -51,13 +51,16 @@ describe("thread orchestration tool surface", () => {
 			tools.flatMap((tool) =>
 				tool.type === "function" && tool.function.name === name ? [tool.function.description] : [],
 			)[0]
-		expect(description("create_thread")).toContain("empty conversation history")
-		expect(description("create_thread")).toContain("concise, self-contained prompt with ticket references")
-		expect(description("create_thread")).toContain("do not copy the old transcript or compaction summary")
-		expect(description("fork_thread")).toContain(
-			"only when the user explicitly requests a fork or retaining that history",
-		)
-		expect(description("fork_thread")).toContain("remains idle")
+		const create = description("create_thread")
+		expect(create).toMatch(/explicitly requests a new task, thread, or chat/i)
+		expect(create).toContain("self-contained first prompt")
+		expect(create).toMatch(/objective, essential decisions, constraints, and relevant references/i)
+		expect(create).toMatch(/starts with .*prompt and its own history/i)
+		expect(create).toMatch(/keep the source transcript and compaction summary out/i)
+
+		const fork = description("fork_thread")
+		expect(fork).toMatch(/explicitly requests a fork or asks to retain the transcript/i)
+		expect(fork).toMatch(/excludes an unfinished source turn and remains idle/i)
 	})
 
 	it("retains historical task schemas only when provider replay explicitly needs them", () => {

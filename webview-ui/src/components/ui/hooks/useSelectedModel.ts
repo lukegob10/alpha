@@ -11,18 +11,27 @@ import {
 	getVscodeLlmModelInfo,
 	vertexDefaultModelId,
 	vertexModels,
+	getVertexCatalogId,
 	resolveVertexOpenAiModelInfo,
 	vscodeLlmDefaultModelId,
 } from "@alpha-code/types"
 
 import { stringifyVsCodeLmModelSelector } from "../../../../../src/shared/vsCodeSelectorUtils"
 
+interface SelectedModel {
+	provider: NonNullable<ProviderSettings["apiProvider"]>
+	id: string
+	info: ModelInfo | undefined
+	isLoading: boolean
+	isError: boolean
+}
+
 /**
  * Resolve the model metadata used by the webview from the executable
  * providers. Provider discovery and model fetching belong to their provider
  * adapters; this hook only projects the current settings into UI metadata.
  */
-export const useSelectedModel = (apiConfiguration?: ProviderSettings) => {
+export const useSelectedModel = (apiConfiguration?: ProviderSettings): SelectedModel => {
 	const provider = apiConfiguration?.apiProvider ?? "vertex"
 
 	if (!isProviderName(provider)) {
@@ -38,13 +47,14 @@ export const useSelectedModel = (apiConfiguration?: ProviderSettings) => {
 	if (provider === "vertex") {
 		const id = apiConfiguration?.apiModelId ?? vertexDefaultModelId
 		const family = id.trim().toLowerCase()
+		const catalogId = getVertexCatalogId(family.startsWith("gemini") ? family : id)
 		const info =
 			family.includes("claude") || family.startsWith("gemini")
-				? (vertexModels as Record<string, ModelInfo>)[id]
+				? catalogId && vertexModels[catalogId]
 				: resolveVertexOpenAiModelInfo(id.trim())
 		return {
 			provider,
-			id,
+			id: catalogId ?? id,
 			info,
 			isLoading: false,
 			isError: false,
@@ -77,7 +87,7 @@ export const useSelectedModel = (apiConfiguration?: ProviderSettings) => {
 					apiConfiguration?.vsCodeLmContextSize,
 				),
 				contextWindowIncludesOutput: false,
-			} as ModelInfo,
+			},
 			isLoading: false,
 			isError: false,
 		}

@@ -1,6 +1,7 @@
 import {
 	BoundedDelegationManager,
 	InternalTaskCancellationError,
+	HostShutdownInterruption,
 	type InternalTaskRunner,
 } from "../BoundedDelegationManager"
 import { buildInternalTaskEnvelope, type InternalTaskPolicy } from "../InternalTaskEnvelope"
@@ -161,6 +162,32 @@ describe("bounded delegation", () => {
 
 		releaseFirst()
 		await expect(first).resolves.toMatchObject({ taskId: "a", status: "completed" })
+	})
+
+	it("interrupts queued and pre-aborted admissions while an accepted turn finishes its durable cleanup", async () => {
+		const accepted = barrier()
+		const durable = barrier()
+		const runner = vi.fn<InternalTaskRunner>(async (item, signal, acceptCompletion) => {
+			acceptCompletion()
+			accepted.resolve()
+			await durable.promise
+			expect(signal.aborted).toBe(false)
+			return result(item.id)
+		})
+		const manager = new BoundedDelegationManager(runner, 1)
+		const parent = new AbortController()
+		const finishing = manager.run(envelope("accepted"), parent.signal)
+		await accepted.promise
+		const queued = manager.run(envelope("queued"), parent.signal)
+		parent.abort(new HostShutdownInterruption())
+		durable.resolve()
+		const late = manager.run(envelope("after-shutdown"), parent.signal)
+		await expect(Promise.all([finishing, queued, late])).resolves.toMatchObject([
+			{ taskId: "accepted", status: "completed", stopReason: "completed" },
+			{ taskId: "queued", status: "interrupted", stopReason: "interrupted" },
+			{ taskId: "after-shutdown", status: "interrupted", stopReason: "interrupted" },
+		])
+		expect(runner).toHaveBeenCalledTimes(1)
 	})
 
 	it("does not invoke a capacity-ready child cancelled before its runner starts", async () => {

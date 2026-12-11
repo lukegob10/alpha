@@ -87,7 +87,6 @@ export const CreateSkillDialog: React.FC<CreateSkillDialogProps> = ({
 
 	// Multi-mode selection state (same pattern as SkillsSettings mode dialog)
 	const [selectedModes, setSelectedModes] = useState<string[]>([])
-	const [isAnyMode, setIsAnyMode] = useState(true)
 
 	// Get available modes for the checkboxes (built-in + custom modes)
 	const availableModes = useMemo(() => {
@@ -102,7 +101,6 @@ export const CreateSkillDialog: React.FC<CreateSkillDialogProps> = ({
 		setDescription("")
 		setSource(hasWorkspace ? "project" : "global")
 		setSelectedModes([])
-		setIsAnyMode(true)
 		setNameError(null)
 		setDescriptionError(null)
 	}, [hasWorkspace])
@@ -123,31 +121,8 @@ export const CreateSkillDialog: React.FC<CreateSkillDialogProps> = ({
 		setDescriptionError(null)
 	}, [])
 
-	// Handle "Any mode" toggle - mutually exclusive with specific modes
-	const handleAnyModeToggle = useCallback((checked: boolean) => {
-		if (checked) {
-			setIsAnyMode(true)
-			setSelectedModes([]) // Clear specific modes when "Any mode" is selected
-		} else {
-			setIsAnyMode(false)
-		}
-	}, [])
-
-	// Handle specific mode toggle - unchecks "Any mode" when a specific mode is selected
 	const handleModeToggle = useCallback((modeSlug: string, checked: boolean) => {
-		if (checked) {
-			setIsAnyMode(false) // Uncheck "Any mode" when selecting a specific mode
-			setSelectedModes((prev) => [...prev, modeSlug])
-		} else {
-			setSelectedModes((prev) => {
-				const newModes = prev.filter((m) => m !== modeSlug)
-				// If no modes selected, default back to "Any mode"
-				if (newModes.length === 0) {
-					setIsAnyMode(true)
-				}
-				return newModes
-			})
-		}
+		setSelectedModes((modes) => (checked ? [...modes, modeSlug] : modes.filter((mode) => mode !== modeSlug)))
 	}, [])
 
 	const handleCreate = useCallback(() => {
@@ -165,21 +140,18 @@ export const CreateSkillDialog: React.FC<CreateSkillDialogProps> = ({
 			return
 		}
 
-		// Send message to create skill
-		// Convert to modeSlugs: undefined for "Any mode", or array of selected modes
-		const modeSlugs = isAnyMode ? undefined : selectedModes.length > 0 ? selectedModes : undefined
 		vscode.postMessage({
 			type: "createSkill",
 			skillName: name,
 			source,
 			skillDescription: description,
-			skillModeSlugs: modeSlugs,
+			skillModeSlugs: selectedModes.length > 0 ? selectedModes : undefined,
 		})
 
 		// Close dialog and notify parent
 		handleClose()
 		onSkillCreated()
-	}, [name, description, source, isAnyMode, selectedModes, handleClose, onSkillCreated])
+	}, [name, description, source, selectedModes, handleClose, onSkillCreated])
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
@@ -278,8 +250,8 @@ export const CreateSkillDialog: React.FC<CreateSkillDialogProps> = ({
 								<div className="flex items-center gap-3 p-1 rounded-lg hover:bg-vscode-list-hoverBackground">
 									<Checkbox
 										id="create-mode-any"
-										checked={isAnyMode}
-										onCheckedChange={(checked) => handleAnyModeToggle(checked === true)}
+										checked={selectedModes.length === 0}
+										onCheckedChange={() => setSelectedModes([])}
 									/>
 									<label htmlFor="create-mode-any" className="flex-1 cursor-pointer font-medium">
 										{t("settings:skills.modeDialog.anyMode")}

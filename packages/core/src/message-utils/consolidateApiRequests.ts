@@ -1,14 +1,11 @@
 import type { AlphaMessage } from "@alpha-code/types"
 
+import { sameMessageFields } from "./sameMessageFields.js"
+
 const completedRequests = new WeakMap<
 	AlphaMessage,
 	{ source: AlphaMessage; finishText: string | undefined; message: AlphaMessage; projected: AlphaMessage }
 >()
-
-function sameMessageFields(message: AlphaMessage, snapshot: AlphaMessage): boolean {
-	const fields = Object.keys(message) as (keyof AlphaMessage)[]
-	return fields.length === Object.keys(snapshot).length && fields.every((field) => message[field] === snapshot[field])
-}
 
 /**
  * Consolidates API request start and finish messages in an array of AlphaMessage objects.

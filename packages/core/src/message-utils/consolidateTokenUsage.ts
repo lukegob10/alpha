@@ -16,20 +16,31 @@ export type ParsedApiReqStartedTextType = {
 	apiProtocol?: "anthropic" | "openai"
 }
 
-const completedUsage = new WeakMap<AlphaMessage, { text: string; value: ParsedApiReqStartedTextType }>()
+const completedUsage = new WeakMap<AlphaMessage, { text: string; value: Partial<ParsedApiReqStartedTextType> }>()
 
-function parseApiRequestUsage(message: AlphaMessage): ParsedApiReqStartedTextType {
+function isUsageRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function tokenCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function parseApiRequestUsage(message: AlphaMessage): Partial<ParsedApiReqStartedTextType> {
 	const text = message.text ?? ""
 	const cached = message.partial === true ? undefined : completedUsage.get(message)
 	if (cached && cached.text === text) return cached.value
-	const parsed: ParsedApiReqStartedTextType = JSON.parse(text)
-	const { tokensIn, tokensOut, cacheWrites, cacheReads, cost } = parsed
-	const value = { tokensIn, tokensOut, cacheWrites, cacheReads, cost }
+	const parsed: unknown = JSON.parse(text)
+	const usage = isUsageRecord(parsed) ? parsed : {}
+	const value = {
+		tokensIn: tokenCount(usage.tokensIn),
+		tokensOut: tokenCount(usage.tokensOut),
+		cacheWrites: tokenCount(usage.cacheWrites),
+		cacheReads: tokenCount(usage.cacheReads),
+		cost: typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0 ? usage.cost : undefined,
+	}
 	// Retain only numeric usage fields from the parsed payload, excluding provider request bodies.
-	if (
-		message.partial !== true &&
-		Object.values(value).every((field) => field === undefined || typeof field === "number")
-	) {
+	if (message.partial !== true) {
 		completedUsage.set(message, { text, value })
 	} else {
 		completedUsage.delete(message)
@@ -116,27 +127,17 @@ export function consolidateTokenUsage(messages: AlphaMessage[]): TokenUsage {
 		}
 		if (message.type === "say" && message.say === "api_req_started" && message.text) {
 			try {
-				const parsedText = parseApiRequestUsage(message)
-				const { tokensIn, tokensOut, cacheWrites, cacheReads, cost } = parsedText
+				const { tokensIn, tokensOut, cacheWrites, cacheReads, cost } = parseApiRequestUsage(message)
+				result.totalTokensIn += tokensIn ?? 0
+				result.totalTokensOut += tokensOut ?? 0
+				result.totalCost += cost ?? 0
 
-				if (typeof tokensIn === "number") {
-					result.totalTokensIn += tokensIn
-				}
-
-				if (typeof tokensOut === "number") {
-					result.totalTokensOut += tokensOut
-				}
-
-				if (typeof cacheWrites === "number") {
+				if (cacheWrites !== undefined) {
 					result.totalCacheWrites = (result.totalCacheWrites ?? 0) + cacheWrites
 				}
 
-				if (typeof cacheReads === "number") {
+				if (cacheReads !== undefined) {
 					result.totalCacheReads = (result.totalCacheReads ?? 0) + cacheReads
-				}
-
-				if (typeof cost === "number") {
-					result.totalCost += cost
 				}
 			} catch (error) {
 				console.error("Error parsing JSON:", error)
@@ -155,13 +156,12 @@ export function consolidateTokenUsage(messages: AlphaMessage[]): TokenUsage {
 
 		if (message.type === "say" && message.say === "api_req_started" && message.text) {
 			try {
-				const parsedText = parseApiRequestUsage(message)
-				const { tokensIn, tokensOut } = parsedText
+				const { tokensIn, tokensOut } = parseApiRequestUsage(message)
 
 				// Since tokensIn now stores TOTAL input tokens (including cache tokens),
 				// we no longer need to add cacheWrites and cacheReads separately.
 				// This applies to both Anthropic and OpenAI protocols.
-				result.contextTokens = (tokensIn || 0) + (tokensOut || 0)
+				result.contextTokens = (tokensIn ?? 0) + (tokensOut ?? 0)
 			} catch {
 				// Ignore JSON parse errors
 				continue

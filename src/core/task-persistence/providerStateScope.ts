@@ -67,6 +67,7 @@ export function hasOpaqueProviderState(value: unknown): boolean {
 	return (
 		message.native_compaction !== undefined ||
 		message.encrypted_content !== undefined ||
+		typeof message.reasoning_content === "string" ||
 		message.vscodeLmStatefulMarker !== undefined ||
 		(Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) ||
 		(Array.isArray(message.content) &&

@@ -6,7 +6,7 @@ import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
 
 vi.mock("../../../services/code-index/manager", () => ({
 	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true }),
+		getInstance: () => ({ isSearchAvailable: true }),
 	},
 }))
 
@@ -482,7 +482,7 @@ describe("request-independent tool authority", () => {
 		},
 	)
 
-	it("routes a standalone fresh-chat request in Code without delegating", async () => {
+	it("routes a fresh-chat handoff in Code without delegating", async () => {
 		for (const apiProvider of ["vscode-lm", "vertex"] as const) {
 			const replay = apiProvider === "vertex"
 			const base = options({
@@ -496,13 +496,13 @@ describe("request-independent tool authority", () => {
 					},
 				],
 			})
-			const standalone = "Open another chat or thread."
-			const mixed = "Open another chat and spawn a subagent to review the parser."
+			const handoff = "Can we launch a new thread and keep the same context for the parser review?"
+			const mixed = "Open another chat and spawn a subagent here to review the parser."
 			const before = await buildNativeToolsArrayWithRestrictions({ ...base, userRequestText: mixed })
 			expect(before.surface?.isCallable("create_thread"), apiProvider).toBe(true)
 			expect(before.surface?.isCallable("spawn_agent"), apiProvider).toBe(true)
 
-			const fresh = await buildNativeToolsArrayWithRestrictions({ ...base, userRequestText: standalone })
+			const fresh = await buildNativeToolsArrayWithRestrictions({ ...base, userRequestText: handoff })
 			expect(namesOf(fresh.tools), apiProvider).toContain("create_thread")
 			expect(fresh.surface?.isCallable("create_thread"), apiProvider).toBe(true)
 			expect(fresh.surface?.isCallable("fork_thread"), apiProvider).toBe(false)
@@ -522,7 +522,7 @@ describe("request-independent tool authority", () => {
 				const denied = await buildNativeToolsArrayWithRestrictions({
 					...base,
 					...restrictions,
-					userRequestText: standalone,
+					userRequestText: handoff,
 				})
 				expect(denied.surface?.isCallable("create_thread"), apiProvider).toBe(false)
 				expect(denied.surface?.isCallable("spawn_agent"), apiProvider).toBe(false)
@@ -530,7 +530,23 @@ describe("request-independent tool authority", () => {
 		}
 	})
 
-	it("avoids delegation when Plan cannot open a requested fresh chat", async () => {
+	it.each(["code", "architect"] as const)("routes delegation to the requested chat in %s", async (mode) => {
+		const base = options({ mode, crossTaskRole: "root", apiConfiguration: { apiProvider: "vscode-lm" } })
+		for (const [userRequestText, createThread, spawnHere] of [
+			["I want to create a new chat and then I want to use sub agents.", true, false],
+			["Create a new thread. And then use sub-agents there.", true, false],
+			["Spawn two new chat threads for the review.", true, false],
+			["Create a new thread and use sub-agents here for verification.", true, true],
+			["Use sub-agents for the review. Also create a new chat for the docs.", true, true],
+			["Launch a sub-agent to review this chat.", false, true],
+		] as const) {
+			const { surface } = await buildNativeToolsArrayWithRestrictions({ ...base, userRequestText })
+			expect(surface?.isCallable("create_thread"), userRequestText).toBe(createThread)
+			expect(surface?.isCallable("spawn_agent"), userRequestText).toBe(spawnHere)
+		}
+	})
+
+	it("offers independent chats in Plan without offering a subagent or workspace edits for that request", async () => {
 		const base = options({
 			mode: "architect",
 			apiConfiguration: { apiProvider: "vscode-lm" },
@@ -538,15 +554,19 @@ describe("request-independent tool authority", () => {
 		})
 		const result = await buildNativeToolsArrayWithRestrictions({
 			...base,
-			userRequestText: "Open another chat or thread.",
+			userRequestText: "This chat is getting long. Can we continue this plan in a fresh thread?",
 		})
-		expect(result.surface?.isCallable("create_thread")).toBe(false)
+		expect(namesOf(result.tools)).toContain("create_thread")
+		expect(result.surface?.isCallable("create_thread")).toBe(true)
 		expect(result.surface?.isCallable("spawn_agent")).toBe(false)
+		expect(result.surface?.isCallable("fork_thread")).toBe(false)
+		expect(result.surface?.isCallable("apply_patch")).toBe(false)
 		const delegation = await buildNativeToolsArrayWithRestrictions({
 			...base,
 			userRequestText: "Spawn a subagent to review the plan.",
 		})
 		expect(delegation.surface?.isCallable("spawn_agent")).toBe(true)
+		expect(delegation.surface?.isCallable("create_thread")).toBe(false)
 	})
 
 	it("keeps a historical fork declaration for restricted-provider replay without allowing a new fork", async () => {
@@ -620,7 +640,7 @@ describe("request-independent tool authority", () => {
 		expect(result.surface?.resolve("create_task")).toBeUndefined()
 	})
 
-	it("keeps Plan and retired custom-mode cross-task access read-only", async () => {
+	it("limits Plan and retired modes to explicit chat creation and read-only thread controls", async () => {
 		const names = [
 			"list_threads",
 			"list_archived_threads",
@@ -651,9 +671,15 @@ describe("request-independent tool authority", () => {
 		)
 
 		for (const name of names) {
-			const readOnly = ["list_threads", "list_archived_threads", "read_thread", "wait_threads"].includes(name)
-			expect(plan.surface?.isCallable(name)).toBe(readOnly)
-			expect(custom.surface?.isCallable(name)).toBe(readOnly)
+			const allowed = [
+				"list_threads",
+				"list_archived_threads",
+				"read_thread",
+				"wait_threads",
+				"create_thread",
+			].includes(name)
+			expect(plan.surface?.isCallable(name)).toBe(allowed)
+			expect(custom.surface?.isCallable(name)).toBe(allowed)
 		}
 	})
 

@@ -281,6 +281,25 @@ describe("ChatView transcript derivation", () => {
 		expect(input()).toHaveValue("First")
 	})
 
+	it("keeps the transcript usable when a historical tool row contains JSON null", async () => {
+		await hydrate([
+			openingPrompt,
+			narrative(2, "Before the tool"),
+			tool(3, {}, { text: "null" }),
+			narrative(4, "After the tool"),
+		])
+		openActivities()
+
+		expect(renderedRows().map((row) => row.text)).toEqual(["Before the tool", "null", "After the tool"])
+	})
+
+	it("offers rejection for a malformed pending legacy tool row", async () => {
+		await hydrate([openingPrompt, tool(2, { tool: "readFile", batchFiles: [null] }, { isAnswered: false })])
+
+		expect(screen.getByRole("button", { name: "chat:reject.title" })).toBeEnabled()
+		expect(screen.queryByRole("button", { name: "chat:approve.title" })).not.toBeInTheDocument()
+	})
+
 	it("keeps exact mixed legacy batching fields, message order and narrative boundaries", async () => {
 		const firstRead = { tool: "readFile", path: "a.ts", reason: "1–2", content: "a", isOutsideWorkspace: true }
 		const firstList = { tool: "listFilesRecursive", path: "src" }

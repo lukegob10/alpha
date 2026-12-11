@@ -223,6 +223,32 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 				expect(change!.content.after).toBe("")
 			})
 
+			it("compares both real paths and snapshots of a renamed and edited file", async () => {
+				const shadowGit = simpleGit(service.checkpointsDir)
+				await shadowGit.addConfig("diff.renames", "true")
+				const unchanged = Array.from({ length: 8 }, (_, index) => `Unchanged line ${index}\n`).join("")
+				const before = `${unchanged}Original line\n`
+				const after = `${unchanged}Edited line\n`
+				await fs.writeFile(testFile, before)
+				const baseline = await service.saveCheckpoint("Before rename")
+				const relative = "renamed # café.txt"
+				const absolute = path.join(service.workspaceDir, relative)
+				await fs.rename(testFile, absolute)
+				await fs.writeFile(absolute, after)
+
+				const live = await service.getDiff({ from: baseline!.commit })
+				const checkpoint = await service.saveCheckpoint("After rename and edit")
+				const historical = await service.getDiff({ from: baseline!.commit, to: checkpoint!.commit })
+				const expected = [
+					{ paths: { relative: "test.txt", absolute: testFile }, content: { before, after: "" } },
+					{ paths: { relative, absolute }, content: { before: "", after } },
+				]
+				for (const diff of [live, historical]) {
+					expect(diff).toHaveLength(2)
+					expect(diff).toEqual(expect.arrayContaining(expected))
+				}
+			})
+
 			it("returns the link blob instead of reading through a workspace symlink", async ({ skip }) => {
 				const checkpointGit = (service as unknown as { git: SimpleGit }).git
 				const externalFile = path.join(tmpDir, `${path.basename(service.workspaceDir)}-outside.txt`)

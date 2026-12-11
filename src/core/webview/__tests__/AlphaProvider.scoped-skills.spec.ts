@@ -287,6 +287,53 @@ describe("AlphaProvider task-scoped skills", () => {
 		expect(managerMocks.instances[0].dispose).toHaveBeenCalledOnce()
 	})
 
+	it("updates every selected view before joining scoped skill discovery during close", async () => {
+		const discovery = barrier()
+		const entered = barrier()
+		managerMocks.initialize.mockImplementationOnce(() => {
+			entered.resolve()
+			return discovery.promise
+		})
+		const storagePath = workspace(crypto.randomUUID())
+		const { provider: owner, sessions } = makeProvider(storagePath)
+		const { provider: borrower, sessions: borrowerSessions } = makeProvider(storagePath)
+		const closed = makeTask("closed", workspace("closed"))
+		const fallback = makeTask("fallback", workspace("fallback"))
+		const newer = makeTask("newer", workspace("newer"))
+		sessions.register(fallback, { focus: false })
+		sessions.register(newer, { focus: false })
+		sessions.register(closed)
+		borrowerSessions.focus(closed.taskId)
+		for (const provider of [owner, borrower]) {
+			Object.assign(provider, { currentView: { type: "task", taskId: closed.taskId } })
+		}
+		Object.assign(borrower, {
+			taskNavigationGeneration: 0,
+			postTaskStateToWebview: vi.fn(async () => undefined),
+			postStateToWebviewWithoutAlphaMessages: vi.fn(async () => undefined),
+		})
+
+		const lookup = track(owner.getSkillsManager(closed))
+		await entered.promise
+		const removed = observeRemoval(sessions, closed.taskId)
+		const removal = track(owner.removeTaskFromStack({ taskId: closed.taskId }))
+		await removed
+
+		expect(owner.isTaskOnScreen(closed.taskId)).toBe(false)
+		for (const provider of [owner, borrower]) {
+			expect(provider.getCurrentTask()).toBe(fallback)
+			expect(Reflect.get(provider, "currentView")).toEqual({ type: "task", taskId: fallback.taskId })
+		}
+		await borrower.focusTask(newer.taskId, 0)
+		discovery.resolve()
+		await expect(lookup).rejects.toThrow("released during discovery")
+		await removal
+
+		expect(owner.getCurrentTask()).toBe(fallback)
+		expect(borrower.getCurrentTask()).toBe(newer)
+		expect(Reflect.get(borrower, "currentView")).toEqual({ type: "task", taskId: newer.taskId })
+	})
+
 	it("keeps shared discovery alive and rejects pending lookups by a removed task", async () => {
 		const discovery = barrier()
 		const entered = barrier()

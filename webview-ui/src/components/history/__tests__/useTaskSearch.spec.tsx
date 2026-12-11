@@ -265,6 +265,34 @@ describe("useTaskSearch", () => {
 		expect((result.current.tasks[0] as any).highlight).toBe("<mark>Create a React component</mark>")
 	})
 
+	it.each([
+		["Cafe\u0301 launch", "launch"],
+		["Fix 🍎 import", "🍎"],
+	])("highlights the matched text in the Unicode title %s", async (generatedTitle, query) => {
+		const formatter = await vi.importActual<typeof import("@/utils/highlight")>("@/utils/highlight")
+		vi.mocked(highlightFzfMatch).mockImplementationOnce(formatter.highlightFzfMatch)
+		mockUseExtensionState.mockReturnValue({ taskHistory: [{ ...mockTaskHistory[0], generatedTitle }] })
+		const { result } = renderHook(() => useTaskSearch())
+		act(() => result.current.setSearchQuery(query))
+
+		const title = document.createElement("div")
+		title.innerHTML = (result.current.tasks[0] as { highlight?: string }).highlight ?? ""
+		expect(Array.from(title.querySelectorAll(".history-item-highlight"), (span) => span.textContent)).toEqual([
+			query,
+		])
+		expect(title.textContent?.normalize()).toBe(generatedTitle.normalize())
+	})
+
+	it("keeps a match in the prompt outside a decomposed Unicode title", () => {
+		mockUseExtensionState.mockReturnValue({
+			taskHistory: [{ ...mockTaskHistory[0], generatedTitle: "e\u0301e\u0301e\u0301", task: "xyz" }],
+		})
+		const { result } = renderHook(() => useTaskSearch())
+		act(() => result.current.setSearchQuery("x"))
+		expect(result.current.tasks).toHaveLength(1)
+		expect(highlightFzfMatch).not.toHaveBeenCalled()
+	})
+
 	it("finds generated titles and original prompts without changing the displayed title", () => {
 		mockUseExtensionState.mockReturnValue({
 			taskHistory: [{ ...mockTaskHistory[0], generatedTitle: "Navigation cleanup" }],

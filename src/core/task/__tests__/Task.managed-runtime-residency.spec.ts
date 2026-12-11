@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { OutputInterceptor } from "../../../integrations/terminal/OutputInterceptor"
 import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import * as taskStorage from "../../../utils/storage"
+import { AsyncLifecycleHooks } from "../../agent/AsyncLifecycleHooks"
+import { HookCommandCleanupError } from "../../agent/CompletionHooks"
 import { commandSessionRegistry } from "../../tools/CommandSessionRegistry"
 import { Task } from "../Task"
 
@@ -188,6 +190,62 @@ describe("Task managed runtime residency eligibility", () => {
 })
 
 describe("Task managed runtime unload boundary", () => {
+	it("retains the runtime while a completion hook still owns a process", async () => {
+		vi.spyOn(TerminalRegistry, "getTerminals").mockReturnValue([])
+		const { child, fields } = createIdleChild()
+		const hooks = new AsyncLifecycleHooks()
+		child["asyncLifecycleHooks"] = hooks
+		const started = deferred()
+		const finished = deferred()
+		hooks.schedule(
+			"SubagentStop",
+			async () => {
+				started.resolve()
+				await finished.promise
+				return { warnings: [] }
+			},
+			new AbortController().signal,
+		)
+		await started.promise
+
+		try {
+			expect(child.canUnloadSubagentRuntime()).toBe(false)
+			await expect(child.unloadSubagentRuntime()).rejects.toThrow("not idle")
+			expect(fields.dispose).not.toHaveBeenCalled()
+		} finally {
+			finished.resolve()
+			await hooks.shutdown()
+		}
+		await child.unloadSubagentRuntime()
+		expect(fields.dispose).toHaveBeenCalledOnce()
+	})
+
+	it("retains an unobserved hook cleanup failure until its task recovers the process", async () => {
+		vi.spyOn(TerminalRegistry, "getTerminals").mockReturnValue([])
+		const { child, fields } = createIdleChild()
+		const hooks = new AsyncLifecycleHooks()
+		child["asyncLifecycleHooks"] = hooks
+		const retryCleanup = vi.fn(async () => undefined)
+		const failure = new HookCommandCleanupError("SubagentStop", retryCleanup, new Error("Unconfirmed cleanup"))
+		hooks.schedule(
+			"SubagentStop",
+			async () => {
+				throw failure
+			},
+			new AbortController().signal,
+		)
+		// Yield past promise callbacks so only the retained failure can pin eviction.
+		await new Promise<void>((resolve) => setImmediate(resolve))
+
+		expect(child.canUnloadSubagentRuntime()).toBe(false)
+		await expect(child.unloadSubagentRuntime()).rejects.toThrow("not idle")
+		expect(fields.dispose).not.toHaveBeenCalled()
+		await child["awaitLifecycleHookCleanup"]()
+		expect(retryCleanup).toHaveBeenCalledOnce()
+		await child.unloadSubagentRuntime()
+		expect(fields.dispose).toHaveBeenCalledOnce()
+	})
+
 	it("joins termination and serialized transcript writes before disposal, then joins goal cleanup", async () => {
 		vi.spyOn(TerminalRegistry, "getTerminals").mockReturnValue([])
 		const { child, fields } = createIdleChild()

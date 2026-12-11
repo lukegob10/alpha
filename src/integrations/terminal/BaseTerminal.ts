@@ -8,6 +8,7 @@ import type {
 	AlphaTerminalProcess,
 	AlphaTerminalProcessResultPromise,
 	ExitCodeDetails,
+	TerminalProcessOrigin,
 } from "./types"
 
 export abstract class BaseTerminal implements AlphaTerminal {
@@ -20,7 +21,9 @@ export abstract class BaseTerminal implements AlphaTerminal {
 	protected streamClosed: boolean
 
 	public taskId?: string
-	public process?: AlphaTerminalProcess
+	private activeProcess?: AlphaTerminalProcess
+	// A reused adapter still holds unread output from its previous commands.
+	private readonly processOrigins = new WeakMap<AlphaTerminalProcess, TerminalProcessOrigin>()
 	public completedProcesses: AlphaTerminalProcess[] = []
 
 	constructor(provider: AlphaTerminalProvider, id: number, cwd: string) {
@@ -34,6 +37,21 @@ export abstract class BaseTerminal implements AlphaTerminal {
 
 	public getCurrentWorkingDirectory(): string {
 		return this.initialCwd
+	}
+
+	public get process(): AlphaTerminalProcess | undefined {
+		return this.activeProcess
+	}
+
+	public set process(process: AlphaTerminalProcess | undefined) {
+		if (process && !this.processOrigins.has(process)) {
+			this.processOrigins.set(process, { taskId: this.taskId, cwd: this.getCurrentWorkingDirectory() })
+		}
+		this.activeProcess = process
+	}
+
+	public getProcessOrigin(process: AlphaTerminalProcess): TerminalProcessOrigin | undefined {
+		return this.processOrigins.get(process)
 	}
 
 	abstract isClosed(): boolean
@@ -78,7 +96,7 @@ export abstract class BaseTerminal implements AlphaTerminal {
 		if (!completed) return
 
 		// Add to the front of the queue (most recent first).
-		if (completed.hasUnretrievedOutput()) {
+		if (completed.isOutputFinalized === false || completed.hasUnretrievedOutput()) {
 			this.completedProcesses.unshift(completed)
 		}
 
@@ -99,15 +117,10 @@ export abstract class BaseTerminal implements AlphaTerminal {
 	 * Gets the last executed command
 	 * @returns The last command string or empty string if none
 	 */
-	public getLastCommand(): string {
-		// Return the command from the active process or the most recent process in the queue
-		if (this.process) {
-			return this.process.command || ""
-		} else if (this.completedProcesses.length > 0) {
-			return this.completedProcesses[0].command || ""
-		}
-
-		return ""
+	public getLastCommand(include?: (process: AlphaTerminalProcess) => boolean): string {
+		if (this.process && (!include || include(this.process))) return this.process.command || ""
+		const completed = include ? this.completedProcesses.find(include) : this.completedProcesses[0]
+		return completed?.command || ""
 	}
 
 	/**
@@ -116,18 +129,14 @@ export abstract class BaseTerminal implements AlphaTerminal {
 	 */
 	public cleanCompletedProcessQueue(): void {
 		let retained = 0
-		// Trim retrieved output from each process to free memory, then keep only those with remaining output
 		this.completedProcesses = this.completedProcesses.filter((process) => {
 			process.trimRetrievedOutput()
+			// A VS Code shell can exit before its reader delivers the first byte.
+			if (process.isOutputFinalized === false) return true
 			if (!process.hasUnretrievedOutput()) return false
 			// A shell end event can precede reader/persistence completion. Never
 			// prune a live reader or a reserved output transaction.
-			if (
-				!process.isSettled ||
-				(this.process === process && this.running) ||
-				process.isOutputFinalized === false ||
-				process.hasActiveOutputReceipt?.()
-			)
+			if (!process.isSettled || (this.process === process && this.running) || process.hasActiveOutputReceipt?.())
 				return true
 			return ++retained <= MAX_RETAINED_TERMINAL_PROCESSES
 		})
@@ -138,9 +147,8 @@ export abstract class BaseTerminal implements AlphaTerminal {
 	 * @returns Array of processes with unretrieved output
 	 */
 	public getProcessesWithOutput(): AlphaTerminalProcess[] {
-		// Clean the queue first to remove any processes without output
 		this.cleanCompletedProcessQueue()
-		return [...this.completedProcesses]
+		return this.completedProcesses.filter((process) => process.hasUnretrievedOutput())
 	}
 
 	/**

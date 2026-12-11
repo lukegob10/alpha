@@ -628,6 +628,54 @@ describe("ExecaTerminalProcess", () => {
 			}
 		})
 
+		it("reports unconfirmed cleanup when the launcher exits during taskkill with an inherited pipe", async () => {
+			const child = {
+				pid: mockPid,
+				exitCode: null as number | null,
+				all: { readableEnded: false, destroyed: false },
+			}
+			Reflect.set(terminalProcess, "subprocess", child)
+			const processKill = vitest.spyOn(process, "kill").mockImplementation(() => {
+				throw Object.assign(new Error("not found"), { code: "ESRCH" })
+			})
+			execFileMock.mockImplementation((_file, _args, _options, callback) => {
+				child.exitCode = 0
+				callback(Object.assign(new Error("not found"), { code: 128 }), "", "")
+			})
+			try {
+				await expect(terminalProcess.abort()).rejects.toThrow("Could not verify process-tree cleanup")
+				expect(terminalProcess.isSettled).toBe(false)
+				await expect(terminalProcess.abort()).rejects.toThrow("commandSession.unconfirmedStop")
+				expect(execFileMock).toHaveBeenCalledOnce()
+			} finally {
+				processKill.mockRestore()
+			}
+		})
+
+		it.each(["linux", "darwin", "win32"])(
+			"preserves inherited output and declines stale PIDs on %s",
+			async (platform) => {
+				Object.defineProperty(process, "platform", { value: platform })
+				const child = { pid: mockPid, signalCode: "SIGTERM", all: { readableEnded: false, destroyed: false } }
+				Reflect.set(terminalProcess, "subprocess", child)
+				Reflect.set(terminalProcess, "pid", mockPid + 1)
+				mockTerminal.running = true
+				mockTerminal.process = terminalProcess
+				const kill = vitest.spyOn(process, "kill").mockReturnValue(true)
+				try {
+					await expect(terminalProcess.interrupt()).rejects.toThrow("commandSession.unconfirmedStop")
+					await expect(terminalProcess.abort()).rejects.toThrow("commandSession.unconfirmedStop")
+					expect(terminalProcess.isSettled).toBe(false)
+					expect(terminalProcess.outputCancellationSignal.aborted).toBe(false)
+					expect(discoverMock).not.toHaveBeenCalled()
+					expect(execFileMock).not.toHaveBeenCalled()
+					expect(kill).not.toHaveBeenCalled()
+				} finally {
+					kill.mockRestore()
+				}
+			},
+		)
+
 		it("keeps a missing taskkill executable observable", async () => {
 			const warning = vitest.spyOn(console, "warn").mockImplementation(() => undefined)
 			const processKill = vitest.spyOn(process, "kill").mockImplementation(() => {

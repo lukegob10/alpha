@@ -368,6 +368,34 @@ describe("approved command batches", () => {
 		expect(test.onProgress.mock.calls).toEqual([["command-1"]])
 	})
 
+	it("retains a settled command denial when an earlier read is stopped", async () => {
+		vi.useFakeTimers()
+		const test = fixture("selective-parallel", 3)
+		const feedback = "Skip the second read."
+		const approve = vi.mocked(test.host.askApproval!)
+		approve
+			.mockResolvedValueOnce({ response: "yesButtonClicked" })
+			.mockResolvedValueOnce({ response: "noButtonClicked", text: feedback })
+
+		const running = test.scheduler.run(test.calls)
+		await vi.advanceTimersByTimeAsync(0)
+		expect(approve).toHaveBeenCalledTimes(2)
+		expect(test.active()).toBe(1)
+		test.controller.abort()
+		await vi.runAllTimersAsync()
+		const outcome = await running
+
+		expect(outcome.status).toBe("aborted")
+		expect(outcome.results.map(({ status }) => status)).toEqual(["cancelled", "denied", "cancelled"])
+		expect(outcome.results[1].failure).toMatchObject({ reason: "approval_denied", effectsStarted: "no" })
+		expect(test.host.userMessageContent).toMatchObject([
+			{ tool_use_id: "command-0", is_error: true },
+			{ tool_use_id: "command-1", is_error: true, content: expect.stringContaining(feedback) },
+			{ tool_use_id: "command-2", is_error: true },
+		])
+		expect(test.trace.filter((entry) => entry.startsWith("start:"))).toEqual(["start:command-0"])
+	})
+
 	it("reuses the exact approval for a serial compatibility fallback", async () => {
 		vi.useFakeTimers()
 		const test = fixture("selective-parallel", 2, "fallback")

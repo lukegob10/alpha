@@ -127,11 +127,13 @@ describe("CodeIndexOrchestrator - startup failure data preservation", () => {
 		}
 
 		cacheManager = {
+			matchesTarget: vi.fn().mockReturnValue(true),
 			clearCacheFile: vi.fn().mockResolvedValue(undefined),
 			flush: vi.fn().mockResolvedValue(undefined),
 		}
 
 		vectorStore = {
+			getCacheIdentity: vi.fn().mockResolvedValue("fixture-target"),
 			initialize: vi.fn(),
 			hasIndexedData: vi.fn(),
 			markIndexingIncomplete: vi.fn(),
@@ -210,6 +212,34 @@ describe("CodeIndexOrchestrator - startup failure data preservation", () => {
 		expect(lastCall[0]).toBe("Error")
 	})
 
+	it("invalidates hashes when collection creation settles after Stop", async () => {
+		const started = deferred<void>()
+		const created = deferred<boolean>()
+		vectorStore.initialize.mockImplementation(() => {
+			started.resolve(undefined)
+			return created.promise
+		})
+		const orchestrator = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+		const indexing = orchestrator.startIndexing()
+		await started.promise
+		orchestrator.stopIndexing()
+		created.resolve(true)
+		await indexing
+
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledExactlyOnceWith("fixture-target")
+		expect(scanner.scanDirectory).not.toHaveBeenCalled()
+		expect(vectorStore.markIndexingComplete).not.toHaveBeenCalled()
+		expect(stateManager.state).toBe("Standby")
+	})
+
 	it("preserves an existing index and reports incremental scan errors", async () => {
 		const incrementalError = new Error("incremental delete failed")
 		vectorStore.initialize.mockResolvedValue(false)
@@ -269,11 +299,13 @@ describe("CodeIndexOrchestrator - stopIndexing", () => {
 		}
 
 		cacheManager = {
+			matchesTarget: vi.fn().mockReturnValue(true),
 			clearCacheFile: vi.fn().mockResolvedValue(undefined),
 			flush: vi.fn().mockResolvedValue(undefined),
 		}
 
 		vectorStore = {
+			getCacheIdentity: vi.fn().mockResolvedValue("fixture-target"),
 			initialize: vi.fn().mockResolvedValue(false),
 			hasIndexedData: vi.fn().mockResolvedValue(false),
 			markIndexingIncomplete: vi.fn().mockResolvedValue(undefined),
@@ -417,6 +449,36 @@ describe("CodeIndexOrchestrator - stopIndexing", () => {
 		expect(vectorStore.clearCollection).not.toHaveBeenCalled()
 	})
 
+	it("keeps an index incomplete when stopped during its final cache flush", async () => {
+		const flushing = deferred<void>()
+		const releaseFlush = deferred<void>()
+		cacheManager.flush.mockImplementationOnce(async () => {
+			flushing.resolve(undefined)
+			await releaseFlush.promise
+		})
+		scanner.scanDirectory.mockResolvedValue({ stats: { processed: 0, skipped: 0 }, totalBlockCount: 0 })
+		const orchestrator = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+
+		const indexing = orchestrator.startIndexing()
+		await flushing.promise
+		orchestrator.stopIndexing()
+		releaseFlush.resolve(undefined)
+		await indexing
+
+		expect(vectorStore.markIndexingIncomplete).toHaveBeenCalledOnce()
+		expect(vectorStore.markIndexingComplete).not.toHaveBeenCalled()
+		expect(cacheManager.clearCacheFile).not.toHaveBeenCalled()
+		expect(stateManager.state).toBe("Standby")
+	})
+
 	it("aborts and settles an active scan before clearing its collection", async () => {
 		const scanStarted = deferred<AbortSignal>()
 		const releaseScan = deferred<void>()
@@ -449,7 +511,77 @@ describe("CodeIndexOrchestrator - stopIndexing", () => {
 		expect(signal.aborted).toBe(true)
 		expect(deletedBeforeScanSettled).toBe(0)
 		expect(vectorStore.deleteCollection).toHaveBeenCalledTimes(1)
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledTimes(1)
 		expect(vectorStore.markIndexingComplete).not.toHaveBeenCalled()
+	})
+
+	it("preserves cached hashes and reports a vector deletion failure", async () => {
+		const failure = new Error("Vector backend unavailable")
+		vectorStore.deleteCollection.mockRejectedValueOnce(failure)
+		const orchestrator = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+
+		await expect(orchestrator.clearIndexData()).rejects.toThrow(failure)
+		expect(cacheManager.clearCacheFile).not.toHaveBeenCalled()
+		expect(stateManager.state).toBe("Error")
+
+		await expect(orchestrator.clearIndexData()).resolves.toBeUndefined()
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledOnce()
+		expect(stateManager.state).toBe("Standby")
+	})
+
+	it("does not dispatch a deletion after the target changes while draining the watcher", async () => {
+		const watcherDraining = deferred<void>()
+		const drained = deferred<void>()
+		fileWatcher.whenIdle.mockImplementationOnce(() => {
+			watcherDraining.resolve(undefined)
+			return drained.promise
+		})
+		const orchestrator = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+		let ownsClear = true
+		const clearing = orchestrator.clearIndexData(() => ownsClear)
+		await watcherDraining.promise
+		ownsClear = false
+		drained.resolve(undefined)
+
+		await expect(clearing).rejects.toThrow("orchestrator.clearTargetChanged")
+		expect(vectorStore.deleteCollection).not.toHaveBeenCalled()
+		expect(cacheManager.clearCacheFile).not.toHaveBeenCalled()
+		expect(stateManager.setSystemState).not.toHaveBeenCalledWith("Error", expect.any(String))
+	})
+
+	it("reports a cache reset failure after confirmed vector deletion", async () => {
+		const failure = new Error("Hash cache unavailable")
+		cacheManager.clearCacheFile.mockRejectedValueOnce(failure)
+		const orchestrator = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+
+		await expect(orchestrator.clearIndexData()).rejects.toThrow(failure)
+		expect(vectorStore.deleteCollection).toHaveBeenCalledOnce()
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledOnce()
+		expect(stateManager.state).toBe("Error")
 	})
 
 	it("does not expose a second start when only the watcher is stopped during a scan", async () => {

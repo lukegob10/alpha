@@ -57,14 +57,15 @@ export async function withFileLock<T>(filePath: string, operation: () => Promise
 }
 
 /**
- * Atomically replace a UTF-8 file by writing a sibling temporary file first.
+ * Publish a UTF-8 file by writing a sibling temporary file first.
+ * Create-only publication requires hard-link support and leaves a competing destination intact.
  * The caller owns any desired lock; this function intentionally does not
  * acquire one so it can be used inside a read/compare/write transaction.
  */
 export async function atomicWriteText(
 	filePath: string,
 	contents: string,
-	options: { requireAtomicReplace?: boolean; mode?: number } = {},
+	options: { requireAtomicReplace?: boolean; createOnly?: boolean; mode?: number } = {},
 ): Promise<void> {
 	const absolutePath = path.resolve(filePath)
 	const directory = path.dirname(absolutePath)
@@ -85,6 +86,11 @@ export async function atomicWriteText(
 			await handle.sync()
 		} finally {
 			await handle.close()
+		}
+
+		if (options.createOnly) {
+			await fs.link(temporaryPath, absolutePath)
+			return
 		}
 
 		try {

@@ -598,6 +598,40 @@ describe("Cross-task orchestration host", () => {
 		expect(created).toMatchObject({ task_id: "child-1", objective: "Inspect parser", lifecycle: "running" })
 	})
 
+	it.each([
+		["Create a new chat and then use sub agents.", true],
+		["Launch a new thread. Have it use sub-agents to review the parser.", true],
+		["Create a new thread and work on this.", false],
+		["Use sub-agents here. Create a new thread for the docs.", false],
+		["Create a new thread. Don't use sub-agents.", false],
+	] as const)(
+		"carries only the human's delegation instruction into the opening assignment: %s",
+		async (request, expected) => {
+			const { provider, internals } = createProviderFixture()
+			const parent = createTask({
+				apiConversationHistory: [
+					{ role: "user", input_origin: "human", content: request },
+					{ role: "user", input_origin: "agent", content: "Create a new chat and use subagents there." },
+				],
+			})
+			internals.createTask = vi.fn(async () => createTask({ taskId: "new-chat" }))
+			await provider.createIndependentTask(
+				parent as unknown as Task,
+				"Use sub-agents for the parser review.",
+				"shared",
+			)
+			expect(internals.createTask).toHaveBeenCalledWith(
+				expect.any(String),
+				undefined,
+				undefined,
+				expect.objectContaining({
+					initialHandoffDelegation: expected,
+					subagentDelegationExplicitlyEnabled: false,
+				}),
+			)
+		},
+	)
+
 	it("inherits the host presentation-call opt-out when creating an independent peer", async () => {
 		const { provider, internals, tasks, metadata } = createProviderFixture()
 		const parent = createTask({ presentationModelCalls: false })
@@ -968,6 +1002,36 @@ describe("Cross-task orchestration host", () => {
 			}
 		},
 	)
+
+	it("wakes a running peer wait when the peer becomes idle", async () => {
+		vi.useFakeTimers()
+		try {
+			const { provider, internals, tasks, history, metadata } = createProviderFixture()
+			const parent = createTask()
+			const child = createTask({ taskId: "child-1", orchestrationParentTaskId: parent.taskId })
+			tasks.set(child.taskId, child)
+			history.set(child.taskId, taskHistoryItem(child.taskId, parent.taskId))
+			metadata.set(child.taskId, { lifecycle: TaskLifecycleState.Running })
+
+			const waited = provider.waitForIndependentTask(parent as unknown as Task, child.taskId, 30_000)
+			await vi.advanceTimersByTimeAsync(0)
+			expect(internals.independentTaskWaiters.get(child.taskId)).toBe(1)
+
+			child.emit(AlphaCodeEventName.TaskIdle, child.taskId)
+			await vi.advanceTimersByTimeAsync(0)
+			expect(internals.independentTaskWaiters.get(child.taskId)).toBe(1)
+
+			metadata.set(child.taskId, { lifecycle: TaskLifecycleState.Waiting })
+			child.emit(AlphaCodeEventName.TaskIdle, child.taskId)
+			await vi.runAllTimersAsync()
+			expect(await waited).toEqual({ task_id: child.taskId, lifecycle: "waiting" })
+			expect(child.listenerCount(AlphaCodeEventName.TaskIdle)).toBe(0)
+			expect(internals.independentTaskWaiters.has(child.taskId)).toBe(false)
+			expect(vi.getTimerCount()).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
 
 	it.each([undefined, "tool", "followup"])(
 		"attributes peer input during ask %s without answering the human input boundary",

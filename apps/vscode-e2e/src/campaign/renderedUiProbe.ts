@@ -14,6 +14,7 @@ import { exerciseRenderedTranscriptLifecycle } from "../ui/renderedTranscriptLif
 import { exerciseRenderedSettings } from "../ui/renderedSettings"
 import { CdpConnection } from "../ui/cdp"
 import { waitUntil } from "../evidence/sharedStorageProtocol"
+import { writeJsonAtomically } from "../suite/preflightEvidence"
 
 interface Target {
 	targetId: string
@@ -23,6 +24,14 @@ interface Target {
 interface Evaluation<T> {
 	result: { value?: T }
 	exceptionDetails?: unknown
+}
+
+interface InstalledRendererProfile {
+	profileDir: string
+	workspace: string
+	extensionPath: string
+	version: string
+	bundleSha256: string
 }
 
 /** Renderer observations only establish acceptance alongside the complete owned host execution. */
@@ -65,14 +74,23 @@ export async function runRenderedUiProbe(
 		| "settings"
 		| "transcript-lifecycle" = "probe",
 	signal?: AbortSignal,
+	installed?: InstalledRendererProfile,
 ) {
+	if (installed) {
+		assert.equal(mode, "probe", "Installed renderer coverage uses the onboarding probe")
+		assert.match(installed.bundleSha256, /^[a-f0-9]{64}$/, "Expected a bundle digest from the verified VSIX")
+		assert.ok(installed.version, "Expected an extension version from the verified VSIX")
+	}
 	await fs.mkdir(output, { recursive: true })
 	const nonce = randomUUID()
 	const profileRoot = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-rendered-probe-"))
 	let observed: { status: string; nonce: string; [key: string]: unknown } = { status: "not_started", nonce }
 	const runId = `ui-${nonce}`
 	const directory = path.join(profileRoot, "evidence", runId)
-	const userData = path.join(profileRoot, "profile", "1.141.0", "user-data")
+	const profileDir = installed?.profileDir ?? path.join(profileRoot, "profile")
+	const userData = path.join(profileDir, "1.141.0", "user-data")
+	const isolatedHome = installed ? path.join(profileRoot, "home") : undefined
+	if (isolatedHome) await fs.mkdir(isolatedHome)
 	const abort = new AbortController()
 	const combinedSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal
 	const timer = setTimeout(() => abort.abort(), mode !== "probe" ? 360000 : 120000)
@@ -101,15 +119,24 @@ export async function runRenderedUiProbe(
 		requireAllTests: true,
 		rendererDebuggingPort: 0,
 		runId,
-		profileDir: path.join(profileRoot, "profile"),
-		workspace: path.join(profileRoot, "workspace"),
+		profileDir,
+		workspace: installed?.workspace ?? path.join(profileRoot, "workspace"),
 		artifactsDir: path.join(profileRoot, "evidence"),
-		initializeProfile: true,
+		initializeProfile: !installed,
+		installedExtensionPath: installed?.extensionPath,
 		retainEvidenceForCampaign: true,
-		extensionTestsEnv:
-			mode !== "probe" && mode !== "composer"
+		extensionTestsEnv: {
+			...(mode !== "probe" && mode !== "composer"
 				? { ALPHA_UI_ACCEPTANCE_NONCE: nonce }
-				: { ALPHA_UI_PROBE_NONCE: nonce },
+				: { ALPHA_UI_PROBE_NONCE: nonce }),
+			...(installed && isolatedHome
+				? {
+						ALPHA_E2E_USER_HOME: isolatedHome,
+						ALPHA_E2E_INSTALLED_EXTENSION_VERSION: installed.version,
+						ALPHA_UI_INSTALLED_BUNDLE_SHA256: installed.bundleSha256,
+					}
+				: {}),
+		},
 		signal: combinedSignal,
 	}).finally(() => {
 		hostSettled = true
@@ -151,6 +178,10 @@ export async function runRenderedUiProbe(
 						)
 						assert.equal(ready.nonce, nonce)
 						assert.equal(ready.version, "1.141.0")
+						if (installed) {
+							assert.equal(ready.extensionVersion, installed.version)
+							assert.equal(ready.bundleSha256, installed.bundleSha256)
+						}
 						activePort = await fs.readFile(path.join(userData, "DevToolsActivePort"), "utf8")
 						return true
 					} catch (error) {
@@ -288,6 +319,22 @@ export async function runRenderedUiProbe(
 					workbenchSession,
 				)
 				await fs.writeFile(path.join(directory, "ui-rendered.png"), Buffer.from(screenshot.data, "base64"))
+				if (installed) {
+					await writeJsonAtomically(
+						path.join(directory, "ui-open-tickets.json"),
+						{ nonce },
+						{ rename: fs.link },
+					)
+					await waitUntil(
+						async () => {
+							combinedSignal.throwIfAborted()
+							assert.ok(!hostSettled, "Installed host closed before Tickets rendered")
+							return installedTicketsRendered(cdp!, selected.target.targetId)
+						},
+						Date.now() + 15_000,
+						"installed_tickets_render_timeout",
+					)
+				}
 				observed = {
 					status: "passed",
 					nonce,
@@ -298,6 +345,15 @@ export async function runRenderedUiProbe(
 					navigationVerified: "welcome-to-provider-setup",
 					screenshot: "ui-rendered.png",
 					modelRequests: 0,
+					...(installed
+						? {
+								installedExtension: {
+									version: installed.version,
+									bundleSha256: installed.bundleSha256,
+								},
+								ticketsRendered: true,
+							}
+						: {}),
 				}
 			}
 		} catch (error) {
@@ -324,9 +380,7 @@ export async function runRenderedUiProbe(
 			) {
 				await fs.writeFile(path.join(directory, "ui-last-rendered.txt"), lastRenderedText)
 				await fs.writeFile(path.join(directory, "ui-probe.json"), JSON.stringify(observed, null, 2))
-				await fs.writeFile(path.join(directory, "ui-finish.json"), JSON.stringify({ nonce }), {
-					flag: "wx",
-				})
+				await writeJsonAtomically(path.join(directory, "ui-finish.json"), { nonce }, { rename: fs.link })
 			}
 		}
 		result = await running
@@ -349,4 +403,30 @@ export async function runRenderedUiProbe(
 		JSON.stringify({ ...observed, host: result }, null, 2),
 	)
 	return { ...observed, host: result }
+}
+
+async function installedTicketsRendered(cdp: CdpConnection, sidebarTargetId: string): Promise<boolean> {
+	const { targetInfos } = await cdp.request<{ targetInfos: Target[] }>("Target.getTargets")
+	for (const target of targetInfos) {
+		if (target.targetId === sidebarTargetId || !target.url.includes("extensionId=AlphaInc.alpha")) continue
+		const { sessionId } = await cdp.request<{ sessionId: string }>("Target.attachToTarget", {
+			targetId: target.targetId,
+			flatten: true,
+		})
+		try {
+			const { result } = await cdp.request<Evaluation<boolean>>(
+				"Runtime.evaluate",
+				{
+					expression:
+						"(()=>{const d=document.getElementById('active-frame')?.contentDocument;const button=d?.querySelector('.tickets-new-button');return button?.textContent.trim()==='New ticket'&&button.getClientRects().length>0&&!button.disabled})()",
+					returnByValue: true,
+				},
+				sessionId,
+			)
+			if (result.value === true) return true
+		} finally {
+			await cdp.request("Target.detachFromTarget", { sessionId })
+		}
+	}
+	return false
 }

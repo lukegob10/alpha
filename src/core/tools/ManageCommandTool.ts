@@ -55,11 +55,14 @@ export async function waitForCommand(
 			clearTimeout(timer)
 			process.off("completed", finish)
 			process.off("error", finish)
+			process.off("leader_exited_with_open_output", finish)
 			if (returnOnOutput) process.off("output_available", onOutput)
 			signal?.removeEventListener("abort", cancel)
 		}
 		process.once("completed", finish)
 		process.once("error", finish)
+		// Wake the poll overlapping launcher exit. Later quiet polls still wait for output or their deadline.
+		process.once("leader_exited_with_open_output", finish)
 		if (returnOnOutput) process.on("output_available", onOutput)
 		signal?.addEventListener("abort", cancel, { once: true })
 		if (signal?.aborted) cancel()
@@ -98,8 +101,16 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 				await readCommandOutputTool.execute(params, task, callbacks)
 				return
 			}
-			const evidence = () =>
-				task.getCommandExecutionEvidence().find((item) => item.executionId === params.execution_id)
+			const evidence = () => {
+				const current = task
+					.getCommandExecutionEvidence()
+					.find((item) => item.executionId === params.execution_id)
+				if (current || sessionId === undefined) return current
+				const session = commandSessionRegistry.resolve(task, sessionId)
+				return session?.executionId === params.execution_id && session.process === sessionProcess
+					? session.evictedOutcome
+					: undefined
+			}
 			if (!evidence()) throw new Error("Command does not belong to this task instance or is no longer retained")
 			if (params.action === "input" && params.input == null)
 				throw new Error("This command does not support input, or input was not supplied")
@@ -164,15 +175,20 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 					if (params.action === "input") {
 						const provider = task.providerRef.deref()
 						if (!provider) throw new Error("Task mutation owner unavailable")
-						await provider.runWorkspaceMutation(task, "command input", async () => {
-							assertActive()
-							if (hasConfirmedExit()) return
-							assertSessionCurrent?.()
-							if (!isPhysicallyRunning() || (process.isSettled && !interrupt))
-								throw new Error("Command is no longer accepting input")
-							if (interrupt) await interrupt.call(process)
-							else await process.writeInput!(params.input!)
-						})
+						await provider.runWorkspaceMutation(
+							task,
+							"command input",
+							async () => {
+								assertActive()
+								if (hasConfirmedExit()) return
+								assertSessionCurrent?.()
+								if (!isPhysicallyRunning() || (process.isSettled && !interrupt))
+									throw new Error("Command is no longer accepting input")
+								if (interrupt) await interrupt.call(process)
+								else await process.writeInput!(params.input!)
+							},
+							{ admissionSignal: callbacks.signal },
+						)
 					} else await process.abort()
 				}
 			}
@@ -203,28 +219,41 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 			// A completed nonzero exit is a process failure, not a failed tool transaction.
 			const completedProcessFailure =
 				current.status === "failed" && typeof current.exitCode === "number" && current.signalName === undefined
-			const receiptOutputLimit =
-				callbacks.commandResultMaxOutputTokens !== undefined
-					? Math.max(0, getCommandToolResultLimit(callbacks) - 512)
-					: Math.max(0, Math.min(8_000, (callbacks.getRemainingOutputChars?.() ?? 9_000) - 1_000))
-			const receipt = process?.captureUnretrievedOutput(receiptOutputLimit)
+			const remainingHostChars = callbacks.getRemainingOutputChars?.() ?? Infinity
+			const nativeReceipt = callbacks.commandResultFormat === "codex"
+			// Codex 68015075 applies max_output_tokens to stdout. Only Alpha's host cap includes the headers.
+			const receiptOutputLimit = Math.max(
+				0,
+				callbacks.commandResultMaxOutputTokens === undefined
+					? Math.min(8_000, remainingHostChars - 1_000)
+					: Math.min(
+							callbacks.commandResultMaxOutputTokens * 4 - (nativeReceipt ? 0 : 512),
+							remainingHostChars - 512,
+						),
+			)
+			const receipt = process?.captureUnretrievedOutput(receiptOutputLimit, nativeReceipt)
 			try {
-				const output = `${receipt?.output ?? ""}${process?.outputArchiveInterrupted ? `\n${t("common:errors.command_output_archive_interrupted")}` : ""}`
+				const output = `${receipt?.output ?? ""}${process?.outputArchiveInterrupted && !nativeReceipt ? `\n${t("common:errors.command_output_archive_interrupted")}` : ""}`
 				const hasMoreOutput = receipt?.hasMoreOutput === true
+				const leaderExit = physicallyRunning ? process?.pendingOutputLeaderExit : undefined
 				let commandResult: CommandToolResult | undefined
 				if (callbacks.commandResultMaxOutputTokens !== undefined) {
 					commandResult = {
 						wall_time_seconds: Math.max(0, (performance.now() - startedAt) / 1000),
 						output,
+						...(leaderExit ? { leader_exit: leaderExit } : {}),
 						...(typeof current.exitCode === "number" ? { exit_code: current.exitCode } : {}),
 						...(process?.outputArtifactId ? { artifact_id: process.outputArtifactId } : {}),
+						...(nativeReceipt && process?.outputArchiveInterrupted
+							? { output_archive_interrupted: true }
+							: {}),
 						...((physicallyRunning || current.status === "running" || hasMoreOutput) &&
 						sessionId !== undefined
 							? { session_id: sessionId }
 							: {}),
 						...(hasMoreOutput ? { has_more_output: true } : {}),
 					}
-					// Native text receipts already reserve their framing within the raw cap.
+					// Native text receipts already fit the rendered output cap.
 					// JSON escaping must not discard output whose cursor is about to commit.
 					if (callbacks.commandResultFormat !== "codex") {
 						commandResult = boundCommandToolResult(commandResult, getCommandToolResultLimit(callbacks))
@@ -240,7 +269,7 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 									getCommandToolResultLimit(callbacks),
 									callbacks.toolCallId ?? current.executionId,
 								)
-							: `${JSON.stringify({ execution_id: current.executionId, status: current.status, exit_code: current.exitCode ?? null, process_available: Boolean(process), stop_requested: params.action === "stop" })}\nOutput:\n${output}`,
+							: `${JSON.stringify({ execution_id: current.executionId, status: current.status, exit_code: current.exitCode ?? null, ...(leaderExit ? { leader_exit: leaderExit } : {}), process_available: Boolean(process), stop_requested: params.action === "stop" })}\nOutput:\n${output}`,
 					)
 				callbacks.setResultMetadata?.({
 					...(hasMoreOutput || process?.outputArchiveInterrupted ? { truncated: true } : {}),

@@ -56,6 +56,9 @@ import { forkChatCommandName, parseForkChatCommand } from "./forkChatCommand"
 
 type ComposerSearchTarget = { value: string; caret: number }
 
+type DraftImageReads = { pending: number; remaining: number; cancelReaders: Set<() => void> }
+type ImageReadRequest = { draft: DraftImageReads; run: () => Promise<void> }
+
 interface ChatTextAreaProps {
 	appearance?: "default" | "newTask"
 	isVisible?: boolean
@@ -135,10 +138,12 @@ export const ChatTextArea = memo(
 			const {
 				filePaths,
 				openedTabs,
+				workspaceCwd,
 				currentApiConfigName,
 				listApiConfigMeta,
 				customModes,
-				cwd,
+				cwd: windowCwd,
+				composerCwd,
 				pinnedApiConfigs,
 				togglePinnedApiConfig,
 				taskHistory,
@@ -148,6 +153,7 @@ export const ChatTextArea = memo(
 				taskReasoning,
 				currentTaskId,
 			} = useShellState()
+			const cwd = composerCwd ?? windowCwd
 			const taskId = conversationAlphaMessages !== undefined ? conversationTaskId : currentTaskId
 			const [reasoningProfileLoading, setReasoningProfileLoading] = useState(false)
 			useEffect(() => setReasoningProfileLoading(false), [taskReasoning, currentTaskId, currentApiConfigName])
@@ -357,7 +363,8 @@ export const ChatTextArea = memo(
 					? commitSearchResult.items
 					: undefined
 
-			const imageReadBatches = useRef(new Map<string | undefined, { pending: number }>())
+			const imageReadBatches = useRef(new Map<string | undefined, DraftImageReads>())
+			const imageReadQueue = useRef({ active: false, pending: [] as ImageReadRequest[] })
 			const [imageReadOwners, setImageReadOwners] = useState<ReadonlySet<string | undefined>>(new Set())
 			const imagesLoading = imageReadOwners.has(conversationTaskId)
 			const publishImageReads = useCallback(
@@ -373,7 +380,15 @@ export const ChatTextArea = memo(
 				onSend()
 			}, [conversationTaskId, resetHistoryNavigation, onSend])
 			const handleCancelEdit = useCallback(() => {
-				if (imageReadBatches.current.delete(conversationTaskId)) publishImageReads(conversationTaskId, false)
+				const batches = imageReadBatches.current
+				const draft = batches.get(conversationTaskId)
+				if (draft) {
+					batches.delete(conversationTaskId)
+					const queue = imageReadQueue.current
+					queue.pending = queue.pending.filter((request) => request.draft !== draft)
+					for (const cancel of draft.cancelReaders) cancel()
+					publishImageReads(conversationTaskId, false)
+				}
 				onCancel?.()
 			}, [conversationTaskId, onCancel, publishImageReads])
 			const handleStop = useCallback(() => {
@@ -422,10 +437,14 @@ export const ChatTextArea = memo(
 					)
 
 			const queryItems = useMemo(() => {
-				return [
+				const menuItems = [
 					{ type: ContextMenuOptionType.Problems, value: "problems" },
 					{ type: ContextMenuOptionType.Terminal, value: "terminal" },
 					...(gitCommits ?? []),
+				]
+				if (!cwd || workspaceCwd !== cwd) return menuItems
+				return [
+					...menuItems,
 					...openedTabs
 						.filter((tab) => tab.path)
 						.map((tab) => ({
@@ -440,7 +459,7 @@ export const ChatTextArea = memo(
 							value: path,
 						})),
 				]
-			}, [filePaths, gitCommits, openedTabs])
+			}, [cwd, workspaceCwd, filePaths, gitCommits, openedTabs])
 
 			const builtInCommands = useMemo<ContextMenuQueryItem[]>(
 				() =>
@@ -890,14 +909,21 @@ export const ChatTextArea = memo(
 				}
 			}, [cancelPendingFileSearch, showContextMenu, selectedType])
 
-			const handleBlur = useCallback(() => {
-				// Only hide the context menu if the user didn't click on it.
-				if (!isMouseDownOnMenuRef.current) {
+			const handleBlur = useCallback((event: React.FocusEvent<HTMLTextAreaElement>) => {
+				if (!isMouseDownOnMenuRef.current && !contextMenuContainerRef.current?.contains(event.relatedTarget)) {
 					setShowContextMenu(false)
 				}
 
 				setIsFocused(false)
 			}, [])
+			const dismissContextMenu = useCallback(() => {
+				textAreaRef.current?.focus({ preventScroll: true })
+				setShowContextMenu(false)
+			}, [])
+			const handleManageSkills = useCallback(() => {
+				dismissContextMenu()
+				vscode.postMessage({ type: "switchTab", tab: "settings", values: { section: "skills" } })
+			}, [dismissContextMenu])
 
 			const insertTextAtSelection = useCallback(
 				(textarea: HTMLTextAreaElement, text: string, options: { addTrailingSpace?: boolean } = {}) => {
@@ -944,80 +970,120 @@ export const ChatTextArea = memo(
 					.filter(Boolean)
 			}, [])
 
-			const pendingImageReadsRef = useRef(new Map<FileReader, () => void>())
-			const imageReadsDisposedRef = useRef(false)
 			useLayoutEffect(() => {
-				const pendingImageReads = pendingImageReadsRef.current
 				const batches = imageReadBatches.current
-				imageReadsDisposedRef.current = false
+				const queue = imageReadQueue.current
 				return () => {
-					imageReadsDisposedRef.current = true
-					for (const [reader, cancel] of pendingImageReads) {
-						reader.onloadend = null
-						if (reader.readyState === 1) reader.abort()
-						cancel()
+					queue.pending.length = 0
+					for (const [owner, draft] of batches) {
+						for (const cancel of draft.cancelReaders) cancel()
+						onImageReadsPendingChange?.(owner, false)
 					}
-					pendingImageReads.clear()
-					for (const owner of batches.keys()) onImageReadsPendingChange?.(owner, false)
 					batches.clear()
 				}
 			}, [onImageReadsPendingChange])
 			const readImageFile = useCallback(
-				(blob: Blob) =>
+				(blob: Blob, draft: DraftImageReads) =>
 					new Promise<string | null>((resolve) => {
 						const reader = new FileReader()
-						pendingImageReadsRef.current.set(reader, () => resolve(null))
-						reader.onloadend = () => {
-							pendingImageReadsRef.current.delete(reader)
+						const finish = (image: string | null) => {
+							draft.cancelReaders.delete(cancel)
 							reader.onloadend = null
+							resolve(image)
+						}
+						const cancel = () => {
+							finish(null)
+							if (reader.readyState === 1) reader.abort()
+						}
+						draft.cancelReaders.add(cancel)
+						reader.onloadend = () => {
 							if (reader.error) {
 								console.error(t("chat:errorReadingFile"), reader.error)
-								resolve(null)
-							} else {
-								resolve(typeof reader.result === "string" ? reader.result : null)
 							}
+							finish(!reader.error && typeof reader.result === "string" ? reader.result : null)
 						}
 						try {
 							reader.readAsDataURL(blob)
 						} catch (error) {
-							pendingImageReadsRef.current.delete(reader)
-							reader.onloadend = null
 							console.error(t("chat:errorReadingFile"), error)
-							resolve(null)
+							finish(null)
 						}
 					}),
 				[t],
 			)
 
 			const appendImages = useCallback(
-				async (files: File[]) => {
+				(files: File[]) => {
 					const owner = conversationTaskId
 					const batches = imageReadBatches.current
+					const queue = imageReadQueue.current
 					const existing = batches.get(owner)
-					const batch = existing ?? { pending: 0 }
-					batch.pending++
+					const draft = existing ?? {
+						pending: 0,
+						remaining: MAX_IMAGES_PER_MESSAGE - selectedImages.length,
+						cancelReaders: new Set<() => void>(),
+					}
+					if (
+						!files.length ||
+						draft.remaining <= 0 ||
+						queue.pending.length + Number(queue.active) >= MAX_IMAGES_PER_MESSAGE
+					) {
+						return
+					}
+					draft.pending++
 					if (!existing) {
-						batches.set(owner, batch)
+						batches.set(owner, draft)
 						publishImageReads(owner, true)
 					}
-					try {
-						const images = await Promise.all(files.map(readImageFile))
-						if (imageReadsDisposedRef.current || batches.get(owner) !== batch) return
-						const dataUrls = images.filter((image): image is string => image !== null)
-						if (!dataUrls.length) {
-							console.warn(t("chat:noValidImages"))
-							return
-						}
-						setSelectedImages((previous) => [...previous, ...dataUrls].slice(0, MAX_IMAGES_PER_MESSAGE))
-					} finally {
-						batch.pending--
-						if (batch.pending === 0 && batches.get(owner) === batch) {
-							batches.delete(owner)
-							publishImageReads(owner, false)
+					queue.pending.push({
+						draft,
+						run: async () => {
+							try {
+								if (!draft.remaining || batches.get(owner) !== draft) return
+								const dataUrls: string[] = []
+								let offset = 0
+								// Reserve a slot for each reader. Failed reads leave room for later files in this batch.
+								while (offset < files.length && dataUrls.length < draft.remaining) {
+									const wave = files.slice(offset, offset + draft.remaining - dataUrls.length)
+									const images = await Promise.all(wave.map((file) => readImageFile(file, draft)))
+									if (batches.get(owner) !== draft) return
+									offset += wave.length
+									dataUrls.push(...images.filter((image): image is string => image !== null))
+								}
+								if (!dataUrls.length) {
+									console.warn(t("chat:noValidImages"))
+									return
+								}
+								draft.remaining -= dataUrls.length
+								setSelectedImages((previous) =>
+									[...previous, ...dataUrls].slice(0, MAX_IMAGES_PER_MESSAGE),
+								)
+							} finally {
+								draft.pending--
+								if (draft.pending === 0 && batches.get(owner) === draft) {
+									batches.delete(owner)
+									publishImageReads(owner, false)
+								}
+							}
+						},
+					})
+					if (queue.active) return
+					queue.active = true
+					const logReadError = (error: unknown) => console.error(t("chat:errorReadingFile"), error)
+					const drain = async () => {
+						try {
+							let request = queue.pending.shift()
+							while (request) {
+								await request.run().catch(logReadError)
+								request = queue.pending.shift()
+							}
+						} finally {
+							queue.active = false
 						}
 					}
+					drain().catch(logReadError)
 				},
-				[conversationTaskId, publishImageReads, readImageFile, setSelectedImages, t],
+				[conversationTaskId, publishImageReads, readImageFile, selectedImages.length, setSelectedImages, t],
 			)
 
 			const handlePaste = useCallback(
@@ -1067,7 +1133,7 @@ export const ChatTextArea = memo(
 						e.preventDefault()
 
 						const files = imageItems.map((item) => item.getAsFile()).filter((file) => file !== null)
-						void appendImages(files).catch((error) => console.error(t("chat:errorReadingFile"), error))
+						appendImages(files)
 					}
 				},
 				[
@@ -1077,7 +1143,6 @@ export const ChatTextArea = memo(
 					insertTextAtSelection,
 					shouldDisableImages,
 					appendImages,
-					t,
 				],
 			)
 
@@ -1219,22 +1284,11 @@ export const ChatTextArea = memo(
 						})
 
 						if (!shouldDisableImages && imageFiles.length > 0) {
-							void appendImages(imageFiles).catch((error) =>
-								console.error(t("chat:errorReadingFile"), error),
-							)
+							appendImages(imageFiles)
 						}
 					}
 				},
-				[
-					cursorPosition,
-					cwd,
-					inputValue,
-					setInputValue,
-					setCursorPosition,
-					shouldDisableImages,
-					appendImages,
-					t,
-				],
+				[cursorPosition, cwd, inputValue, setInputValue, setCursorPosition, shouldDisableImages, appendImages],
 			)
 
 			// Helper function to handle API config change
@@ -1293,6 +1347,20 @@ export const ChatTextArea = memo(
 								{showContextMenu && (
 									<div
 										ref={contextMenuContainerRef}
+										onBlur={(event) => {
+											if (
+												event.relatedTarget !== textAreaRef.current &&
+												!event.currentTarget.contains(event.relatedTarget)
+											) {
+												setShowContextMenu(false)
+											}
+										}}
+										onKeyDown={(event) => {
+											if (event.key !== "Escape" || event.defaultPrevented) return
+											event.preventDefault()
+											event.stopPropagation()
+											dismissContextMenu()
+										}}
 										className={cn(
 											"absolute",
 											"bottom-full",
@@ -1306,6 +1374,7 @@ export const ChatTextArea = memo(
 										<ContextMenu
 											id={contextMenuId}
 											onSelect={handleMentionSelect}
+											onManageSkills={handleManageSkills}
 											searchQuery={searchQuery}
 											onMouseDown={handleMenuMouseDown}
 											onMouseUp={handleMenuMouseUp}
@@ -1360,7 +1429,9 @@ export const ChatTextArea = memo(
 										ref={setTextAreaRef}
 										value={inputValue}
 										aria-label={placeholderText}
-										aria-keyshortcuts={modeSwitchDisabled ? undefined : "Shift+Tab"}
+										aria-keyshortcuts={
+											modeSwitchDisabled || showContextMenu ? undefined : "Shift+Tab"
+										}
 										aria-autocomplete="list"
 										aria-controls={showContextMenu ? contextMenuId : undefined}
 										aria-expanded={showContextMenu}

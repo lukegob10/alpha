@@ -1,6 +1,7 @@
 import type { AlphaAsk, AlphaAskResponse, CommandToolResult, ToolName, ToolProgressStatus } from "@alpha-code/types"
 
 import { Task } from "../task/Task"
+import { t } from "../../i18n"
 import type {
 	ToolUse,
 	ToolResponse,
@@ -89,12 +90,16 @@ export interface ToolResultMetadata {
 	waitOutcome?: "active" | "idle"
 	/** Host digest of an opaque external request/result. Novelty permits continuation, never proves progress. */
 	opaqueResultFingerprint?: string
+	/** Structured result whose bytes must remain independent of recovery guidance. */
+	outputFormat?: "json"
 	/** Trusted bounded cause and recovery information; never extracted from model/tool text. */
 	failure?: ToolFailureMetadata
 }
 
 export interface ToolCallbacks {
 	askApproval: AskApproval
+	/** Collaboration mode captured by the scheduler for this tool call. */
+	readonly stepMode?: string
 	/** Image input capability captured with this step's executable tool catalog. */
 	readonly supportsImages?: boolean
 	/** Same approval policy as askApproval, with an optional host-owned command row receipt. */
@@ -121,6 +126,8 @@ export interface ToolCallbacks {
 	beforeMcpDispatch?: (serverName: string, toolName: string, source?: "global" | "project") => void
 	/** Host-captured server scope for a dynamic descriptor; never read from model arguments. */
 	mcpSource?: "global" | "project"
+	/** Read-only classification from the dynamic MCP tool catalog, absent for direct adapter callers. */
+	mcpReadOnly?: boolean
 	resolveCommandTimeoutMs?: (requestedTimeoutMs: number | null | undefined, command: string) => number
 	/** Present only for exec_command and write_stdin model calls. */
 	commandResultMaxOutputTokens?: number
@@ -190,18 +197,30 @@ export function boundCommandToolResult(result: CommandToolResult, maxCharacters:
 	return JSON.parse(serializeCommandToolResult(result, maxCharacters)) as CommandToolResult
 }
 
+export function formatPendingCommandOutput(
+	leader: NonNullable<CommandToolResult["leader_exit"]>,
+	sessionId: number,
+): string {
+	return "exit_code" in leader
+		? t("tools:commandSession.launcherExited", { code: leader.exit_code, sessionId })
+		: t("tools:commandSession.launcherSignalled", { signal: leader.signal, sessionId })
+}
+
 /** Format native command aliases like Codex; the cap applies to command output, not the headers. */
 export function formatCommandToolResult(result: CommandToolResult, maxCharacters: number, chunkId?: string): string {
 	const lines = [
 		...(chunkId ? [`Chunk ID: ${chunkId}`] : []),
 		`Wall time: ${result.wall_time_seconds.toFixed(4)} seconds`,
 		...(typeof result.exit_code === "number" ? [`Process exited with code ${result.exit_code}`] : []),
-		...(result.session_id && !result.has_more_output
-			? [`Process running with session ID ${result.session_id}`]
-			: []),
+		...(result.session_id && result.leader_exit
+			? [formatPendingCommandOutput(result.leader_exit, result.session_id)]
+			: result.session_id && !result.has_more_output
+				? [`Process running with session ID ${result.session_id}`]
+				: []),
 		...(typeof result.original_token_count === "number"
 			? [`Original token count: ${result.original_token_count}`]
 			: []),
+		...(result.output_archive_interrupted ? [t("common:errors.command_output_archive_interrupted")] : []),
 		"Output:",
 	]
 	const prefix = `${lines.join("\n")}\n`

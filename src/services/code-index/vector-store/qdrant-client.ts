@@ -3,7 +3,7 @@ import { createHash } from "crypto"
 import * as path from "path"
 import { v5 as uuidv5 } from "uuid"
 import { IVectorStore } from "../interfaces/vector-store"
-import { Payload, VectorStoreSearchResult, PointStruct } from "../interfaces"
+import { VectorStoreSearchResult, PointStruct } from "../interfaces"
 import {
 	DEFAULT_MAX_SEARCH_RESULTS,
 	DEFAULT_SEARCH_MIN_SCORE,
@@ -99,6 +99,14 @@ export class QdrantVectorStore implements IVectorStore {
 		this.collectionName = `ws-${hash.substring(0, 16)}`
 	}
 
+	async getCacheIdentity(): Promise<string> {
+		const url = new URL(this.qdrantUrl)
+		const endpoint = url.origin + url.pathname.replace(/\/+$/, "")
+		return createHash("sha256")
+			.update(JSON.stringify(["qdrant", endpoint, this.collectionName, this.indexIdentity, this.vectorSize]))
+			.digest("hex")
+	}
+
 	/**
 	 * Parses and normalizes Qdrant server URLs to handle various input formats
 	 * @param url Raw URL input from user
@@ -145,16 +153,11 @@ export class QdrantVectorStore implements IVectorStore {
 
 	private async getCollectionInfo(): Promise<Schemas["CollectionInfo"] | null> {
 		try {
-			const collectionInfo = await this.client.getCollection(this.collectionName)
-			return collectionInfo
-		} catch (error: unknown) {
-			if (error instanceof Error) {
-				console.warn(
-					`[QdrantVectorStore] Warning during getCollectionInfo for "${this.collectionName}". Collection may not exist or another error occurred:`,
-					error.message,
-				)
-			}
-			return null
+			return await this.client.getCollection(this.collectionName)
+		} catch (error) {
+			// The pinned Qdrant REST client's ApiError exposes the HTTP status directly.
+			if (error && typeof error === "object" && "status" in error && error.status === 404) return null
+			throw error
 		}
 	}
 
@@ -168,7 +171,6 @@ export class QdrantVectorStore implements IVectorStore {
 			const collectionInfo = await this.getCollectionInfo()
 
 			if (collectionInfo === null) {
-				// Collection info not retrieved (assume not found or inaccessible), create it
 				await this.client.createCollection(this.collectionName, {
 					sparse_vectors: { lexical: { modifier: "idf" } },
 					vectors: {
@@ -255,26 +257,18 @@ export class QdrantVectorStore implements IVectorStore {
 			`[QdrantVectorStore] Collection ${this.collectionName} exists with vector size ${existingVectorSize}, but expected ${this.vectorSize}. Recreating collection.`,
 		)
 
-		let deletionSucceeded = false
+		let deleteResult: boolean | undefined
 		let recreationAttempted = false
 
 		try {
-			// Step 1: Attempt to delete the existing collection
 			console.log(`[QdrantVectorStore] Deleting existing collection ${this.collectionName}...`)
-			await this.client.deleteCollection(this.collectionName)
-			deletionSucceeded = true
-			console.log(`[QdrantVectorStore] Successfully deleted collection ${this.collectionName}`)
-
-			// Step 2: Wait a brief moment to ensure deletion is processed
-			await new Promise((resolve) => setTimeout(resolve, 100))
-
-			// Step 3: Verify the collection is actually deleted
-			const verificationInfo = await this.getCollectionInfo()
-			if (verificationInfo !== null) {
+			// Qdrant resolves the metadata operation after commit and can return false
+			// if it already found the collection absent. Confirm absence before creating.
+			deleteResult = await this.client.deleteCollection(this.collectionName)
+			if ((await this.getCollectionInfo()) !== null) {
 				throw new Error("Collection still exists after deletion attempt")
 			}
 
-			// Step 4: Create the new collection with correct dimensions
 			console.log(
 				`[QdrantVectorStore] Creating new collection ${this.collectionName} with vector size ${this.vectorSize}...`,
 			)
@@ -299,12 +293,12 @@ export class QdrantVectorStore implements IVectorStore {
 
 			// Provide detailed error context based on what stage failed
 			let contextualErrorMessage: string
-			if (!deletionSucceeded) {
+			if (deleteResult === undefined) {
 				contextualErrorMessage = `Failed to delete existing collection with vector size ${existingVectorSize}. ${errorMessage}`
 			} else if (!recreationAttempted) {
-				contextualErrorMessage = `Deleted existing collection but failed verification step. ${errorMessage}`
+				contextualErrorMessage = `Collection deletion completed but failed verification step. ${errorMessage}`
 			} else {
-				contextualErrorMessage = `Deleted existing collection but failed to create new collection with vector size ${this.vectorSize}. ${errorMessage}`
+				contextualErrorMessage = `Collection absence was confirmed but failed to create new collection with vector size ${this.vectorSize}. ${errorMessage}`
 			}
 
 			console.error(
@@ -438,25 +432,38 @@ export class QdrantVectorStore implements IVectorStore {
 			limit: maxResults,
 			with_payload: true,
 		})
-		return result.points.flatMap((point) =>
-			this.isPayloadValid(point.payload) ? [{ id: point.id, score: point.score, payload: point.payload }] : [],
-		)
+		return result.points.flatMap((point) => this.decodeSearchPoint(point))
 	}
 
-	private isPayloadValid(payload: Record<string, unknown> | null | undefined): payload is Payload {
-		if (!payload) {
-			return false
+	private decodeSearchPoint({ id, score, payload }: Schemas["ScoredPoint"]): VectorStoreSearchResult[] {
+		if (!payload) return []
+		const { filePath, codeChunk, startLine, endLine, context, ...metadata } = payload
+		if (
+			typeof filePath !== "string" ||
+			typeof codeChunk !== "string" ||
+			typeof startLine !== "number" ||
+			!Number.isInteger(startLine) ||
+			startLine < 1 ||
+			typeof endLine !== "number" ||
+			!Number.isInteger(endLine) ||
+			endLine < startLine
+		) {
+			return []
 		}
-		return (
-			typeof payload.filePath === "string" &&
-			typeof payload.codeChunk === "string" &&
-			typeof payload.startLine === "number" &&
-			Number.isInteger(payload.startLine) &&
-			payload.startLine >= 1 &&
-			typeof payload.endLine === "number" &&
-			Number.isInteger(payload.endLine) &&
-			payload.endLine >= payload.startLine
-		)
+		return [
+			{
+				id,
+				score,
+				payload: {
+					...metadata,
+					filePath,
+					codeChunk,
+					startLine,
+					endLine,
+					...(typeof context === "string" ? { context } : {}),
+				},
+			},
+		]
 	}
 
 	/**
@@ -505,9 +512,7 @@ export class QdrantVectorStore implements IVectorStore {
 			}
 
 			const operationResult = await this.client.query(this.collectionName, searchRequest)
-			const filteredPoints = operationResult.points.filter((p) => this.isPayloadValid(p.payload))
-
-			return filteredPoints as VectorStoreSearchResult[]
+			return operationResult.points.flatMap((point) => this.decodeSearchPoint(point))
 		} catch (error) {
 			console.error("Failed to search points:", error)
 			throw error
@@ -615,10 +620,9 @@ export class QdrantVectorStore implements IVectorStore {
 	 */
 	async deleteCollection(): Promise<void> {
 		try {
-			// Check if collection exists before attempting deletion to avoid errors
-			if (await this.collectionExists()) {
-				await this.client.deleteCollection(this.collectionName)
-			}
+			// Qdrant returns false when the collection is already absent. An existence
+			// lookup here would also interpret connection failures as absence.
+			await this.client.deleteCollection(this.collectionName)
 		} catch (error) {
 			console.error(`[QdrantVectorStore] Failed to delete collection ${this.collectionName}:`, error)
 			throw error // Re-throw to allow calling code to handle it
@@ -647,8 +651,17 @@ export class QdrantVectorStore implements IVectorStore {
 	 * @returns Promise resolving to boolean indicating if the collection exists
 	 */
 	async collectionExists(): Promise<boolean> {
-		const collectionInfo = await this.getCollectionInfo()
-		return collectionInfo !== null
+		try {
+			return (await this.getCollectionInfo()) !== null
+		} catch (error) {
+			if (error instanceof Error) {
+				console.warn(
+					`[QdrantVectorStore] Warning during getCollectionInfo for "${this.collectionName}":`,
+					error.message,
+				)
+			}
+			return false
+		}
 	}
 
 	/**

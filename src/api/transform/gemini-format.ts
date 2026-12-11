@@ -159,12 +159,13 @@ export function convertAnthropicContentToGemini(
 					)
 				}
 
+				const responseField = block.is_error === true ? "error" : "content"
 				if (typeof block.content === "string" || block.content === undefined || block.content === null) {
 					return {
 						functionResponse: {
 							...(providerToolId !== undefined ? { id: providerToolId } : {}),
 							name: toolName,
-							response: { name: toolName, content: block.content ?? "" },
+							response: { name: toolName, [responseField]: block.content ?? "" },
 						},
 					}
 				}
@@ -198,7 +199,7 @@ export function convertAnthropicContentToGemini(
 						functionResponse: {
 							...(providerToolId !== undefined ? { id: providerToolId } : {}),
 							name: toolName,
-							response: { name: toolName, content: textParts.join("\n\n") },
+							response: { name: toolName, [responseField]: textParts.join("\n\n") },
 						},
 					},
 					...imageParts,

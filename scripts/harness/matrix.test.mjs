@@ -253,6 +253,41 @@ test("a later comparable failure remains visible and blocks an earlier passing l
 	assert.equal(entry.executions.length, 2)
 })
 
+test("an interrupted lane blocks older evidence and yields to a completed retry", async () => {
+	const pass = report("static", "completed")
+	const interrupted = {
+		schemaVersion: 2,
+		id: "interrupted",
+		lane: "static",
+		status: "running",
+		startedAt: "2026-10-02T10:02:00.000Z",
+	}
+	const reports = [pass, interrupted]
+	const currentGate = async () =>
+		(await buildEvidenceMatrix({ root, ...context, reports, requiredLanes: ["static"] })).gate
+
+	assert.deepEqual((await currentGate()).requiredLanes, [
+		{
+			lane: "static",
+			state: "unavailable",
+			reason: "incomplete_or_invalid_execution_time",
+			reportId: "interrupted",
+		},
+	])
+
+	const retry = report("static", "retry")
+	retry.startedAt = "2026-10-02T10:03:00.000Z"
+	retry.finishedAt = "2026-10-02T10:04:00.000Z"
+	for (const step of retry.steps) {
+		step.startedAt = retry.startedAt
+		step.finishedAt = retry.finishedAt
+	}
+	reports.push(retry)
+	assert.deepEqual((await currentGate()).requiredLanes, [
+		{ lane: "static", state: "executed-pass", reason: null, reportId: "retry" },
+	])
+})
+
 test("overlapping runs select the latest completed observation and preserve conflicting history", async () => {
 	const pass = report("focused", "quick-pass")
 	pass.filters = ["core/agent/__tests__/AgentTurnEngine.spec.ts"]

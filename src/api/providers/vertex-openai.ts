@@ -1,7 +1,6 @@
 import type { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI from "openai"
-import { GoogleAuth, type JWTInput } from "google-auth-library"
-import { safeJsonParse } from "@alpha-code/core"
+import { GoogleAuth } from "google-auth-library"
 import { resolveVertexOpenAiModelInfo } from "@alpha-code/types"
 import type { ApiHandlerOptions } from "../../shared/api"
 import type { ApiHandlerCreateMessageMetadata, ApiHandlerSingleCompletionMetadata } from "../index"
@@ -9,7 +8,7 @@ import { createLinkedAbortController, type ApiStream } from "../transform/stream
 import { awaitSingleCompletion, throwIfSingleCompletionAborted } from "../transform/single-completion"
 import { OpenAiHandler } from "./openai"
 import { DEFAULT_HEADERS } from "./constants"
-import { assertNativeVertexSettings } from "./utils/native-vertex-settings"
+import { assertNativeVertexSettings, getNativeVertexGoogleAuthOptions } from "./utils/native-vertex-settings"
 import { applyModelToolPreferences } from "./utils/router-tool-preferences"
 import { getApiRequestTimeout } from "./utils/timeout-config"
 
@@ -32,6 +31,7 @@ export class VertexOpenAiHandler extends OpenAiHandler {
 		if (!/^[a-z0-9-]+$/.test(location)) throw new Error("Invalid Vertex location.")
 		const host = location === "global" ? "aiplatform.googleapis.com" : `${location}-aiplatform.googleapis.com`
 		const baseUrl = `https://${host}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/endpoints/openapi`
+		const googleAuthOptions = getNativeVertexGoogleAuthOptions(options)
 		super({
 			...options,
 			openAiBaseUrl: baseUrl,
@@ -47,11 +47,7 @@ export class VertexOpenAiHandler extends OpenAiHandler {
 		this.baseUrl = baseUrl
 		this.auth = new GoogleAuth({
 			scopes: ["https://www.googleapis.com/auth/cloud-platform"],
-			...(options.vertexJsonCredentials
-				? { credentials: safeJsonParse<JWTInput>(options.vertexJsonCredentials, undefined) }
-				: options.vertexKeyFile
-					? { keyFile: options.vertexKeyFile }
-					: {}),
+			...googleAuthOptions,
 		})
 	}
 

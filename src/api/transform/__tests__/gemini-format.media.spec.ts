@@ -82,6 +82,38 @@ describe("Gemini tool media projection", () => {
 		])
 	})
 
+	it("reports an image-bearing tool failure and keeps its diagnostic image", () => {
+		const result = convertAnthropicMessageToGemini(
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: callId,
+						is_error: true,
+						content: [{ type: "text", text: "Inspection failed" }, image("Zmlyc3Q=")],
+					},
+				],
+			},
+			options,
+		)
+
+		expect(result[0].parts).toEqual([
+			{
+				functionResponse: {
+					id: callId,
+					name: toolName,
+					response: {
+						name: toolName,
+						error: "Inspection failed\n\n[Image 1 is attached in the following content parts.]",
+					},
+				},
+			},
+			{ text: "Image 1 from the preceding tool result:" },
+			{ inlineData: { data: "Zmlyc3Q=", mimeType: "image/png" } },
+		])
+	})
+
 	it("describes unsupported sources in position without copying opaque image payloads", () => {
 		const opaque = "opaque-image-payload-".repeat(500)
 		const unsupported: Anthropic.ImageBlockParam = {

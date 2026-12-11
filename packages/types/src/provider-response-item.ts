@@ -36,29 +36,40 @@ function isBoundedJson(value: unknown): boolean {
 }
 
 /** Source metadata only: tool names, arguments and approval authority remain canonical host fields. */
+const openAiResponseItemSchema = z.object({
+	protocol: z.literal("openai-responses"),
+	providerId: z.string().min(1).max(128),
+	modelId: z.string().min(1).max(1_024),
+	itemType: z.enum(["message", "function_call", "custom_tool_call"]),
+	id: z.string().min(1).max(1_024).optional(),
+	status: z.enum(["in_progress", "completed", "incomplete"]).optional(),
+	namespace: z.string().min(1).max(128).optional(),
+	content: z
+		.array(
+			z.object({
+				type: z.enum(["output_text", "refusal"]),
+				/** Length identifies the original part without duplicating sampled text in metadata. */
+				length: z.number().int().nonnegative().safe(),
+				annotations: z.array(z.unknown()).max(256).optional(),
+				logprobs: z.array(z.unknown()).max(256).optional(),
+			}),
+		)
+		.max(128)
+		.optional(),
+})
+
+export const vscodeLmToolCallSourceSchema = z.object({
+	protocol: z.literal("vscode-lm"),
+	providerId: z.string().max(MAX_METADATA_CHARACTERS),
+	modelId: z.string().max(MAX_METADATA_CHARACTERS),
+	modelVersion: z.string().max(MAX_METADATA_CHARACTERS),
+	callId: z.string().min(1).max(MAX_METADATA_CHARACTERS),
+})
+export type VscodeLmToolCallSource = z.infer<typeof vscodeLmToolCallSourceSchema>
+
 export const providerResponseItemSchema = z.preprocess(
 	(value) => (isBoundedJson(value) ? value : undefined),
-	z.object({
-		protocol: z.literal("openai-responses"),
-		providerId: z.string().min(1).max(128),
-		modelId: z.string().min(1).max(1_024),
-		itemType: z.enum(["message", "function_call", "custom_tool_call"]),
-		id: z.string().min(1).max(1_024).optional(),
-		status: z.enum(["in_progress", "completed", "incomplete"]).optional(),
-		namespace: z.string().min(1).max(128).optional(),
-		content: z
-			.array(
-				z.object({
-					type: z.enum(["output_text", "refusal"]),
-					/** Length identifies the original part without duplicating sampled text in metadata. */
-					length: z.number().int().nonnegative().safe(),
-					annotations: z.array(z.unknown()).max(256).optional(),
-					logprobs: z.array(z.unknown()).max(256).optional(),
-				}),
-			)
-			.max(128)
-			.optional(),
-	}),
+	z.discriminatedUnion("protocol", [openAiResponseItemSchema, vscodeLmToolCallSourceSchema]),
 )
 export type ProviderResponseItem = z.infer<typeof providerResponseItemSchema>
 

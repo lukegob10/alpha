@@ -54,10 +54,6 @@ class OutputProcess extends BaseTerminalProcess {
 		return this.appendOutput(chunk)
 	}
 
-	hasUnretrievedOutput(): boolean {
-		return this.lastRetrievedIndex < this.fullOutput.length
-	}
-
 	protected getUnretrievedOutputRange(maxCharacters: number) {
 		const endIndex = this.safeOutputRangeEnd(
 			Math.min(this.fullOutput.length, this.lastRetrievedIndex + maxCharacters),

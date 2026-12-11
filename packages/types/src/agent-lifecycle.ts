@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { assistantMessageMetadataSchema, assistantMessagePhaseSchema } from "./agent-response.js"
+import { vscodeLmToolCallSourceSchema } from "./provider-response-item.js"
 
 /**
  * The lifecycle contract intentionally uses opaque, non-empty identifiers.
@@ -153,6 +154,8 @@ export const agentLifecycleToolCallItemSchema = z
 		name: z.string().min(1),
 		// Historical tool calls may omit arguments; Zod 4 requires explicit key optionality.
 		arguments: z.unknown().optional(),
+		/** Correlates the recovered receipt when a VS Code host call was accepted before response EOF. */
+		providerItem: vscodeLmToolCallSourceSchema.optional(),
 		status: agentToolCallStatusSchema.default("accepted"),
 		/** Compatibility marker for producers that model acceptance as a boolean. */
 		accepted: z.boolean().optional(),

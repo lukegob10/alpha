@@ -231,6 +231,7 @@ describe("scheduled task reasoning selector integration", () => {
 			expect(vscode.postMessage).toHaveBeenCalledWith({
 				type: "updateScheduledTask",
 				scheduledTaskId: savedTask.id,
+				scheduledTaskEditRequest: { requestId: expect.any(String), setupRevision: 0 },
 				scheduledTaskUpdate: expect.objectContaining({
 					reasoningPreference: { kind: "effort", effort: "high" },
 				}),

@@ -11,6 +11,7 @@ import i18next from "i18next"
 import { initReactI18next } from "react-i18next"
 
 import { act, fireEvent, render, screen, within } from "@/utils/test-utils"
+import { installNativeTestFocus } from "@/utils/test-native-focus"
 import chat from "@/i18n/locales/en/chat.json"
 
 import { SubagentDock } from "../SubagentDock"
@@ -117,6 +118,24 @@ describe("SubagentDock", () => {
 	beforeEach(() => {
 		postMessage.mockReset()
 		groupCardRenders.count = 0
+	})
+
+	it("tabs into the expanded dock and restores toggle focus on Escape", async () => {
+		const restoreFocus = installNativeTestFocus()
+		try {
+			const user = userEvent.setup()
+			render(<SubagentDock groups={[group()]} parentTaskId="parent-1" onShowTask={vi.fn()} />)
+			const toggle = screen.getByRole("button", { name: "Show sub-agents" })
+			await user.click(toggle)
+			await user.tab()
+			expect(screen.getByRole("button", { name: /Open Maple/ })).toHaveFocus()
+
+			await user.keyboard("{Escape}")
+			expect(toggle).toHaveAttribute("aria-expanded", "false")
+			expect(toggle).toHaveFocus()
+		} finally {
+			restoreFocus()
+		}
 	})
 
 	it("defers collapsed review capability requests and keeps artifact subscriptions through projection refreshes", async () => {
@@ -350,7 +369,7 @@ describe("SubagentDock", () => {
 		},
 	)
 
-	it("expands rows above the fixed toggle with the requested caret direction", async () => {
+	it("toggles the controlled rows and shows the matching caret direction", async () => {
 		const user = userEvent.setup()
 		render(<SubagentDock groups={[group()]} parentTaskId="parent-1" />)
 		const toggle = screen.getByRole("button", { name: "Show sub-agents" })
@@ -358,7 +377,6 @@ describe("SubagentDock", () => {
 		expect(toggle).toHaveAttribute("aria-expanded", "false")
 		expect(toggle.querySelector(".lucide-chevron-up")).toBeInTheDocument()
 		expect(rows).not.toBeVisible()
-		expect(rows.nextElementSibling).toBe(toggle)
 		await user.click(toggle)
 		expect(rows).toBeVisible()
 		expect(toggle).toHaveAttribute("aria-expanded", "true")

@@ -2,6 +2,19 @@
 
 import { GLOBAL_STATE_KEYS, SECRET_STATE_KEYS, isSecretStateKey } from "../index.js"
 import { AlphaCodeEventName, taskEventSchema, type TaskEvent } from "../events.js"
+import { IpcMessageType, IpcOrigin, ipcMessageSchema } from "../ipc.js"
+
+describe("public event IPC compatibility", () => {
+	it.each([
+		{ eventName: AlphaCodeEventName.TaskUserMessage, payload: ["alpha-task"] },
+		{ eventName: AlphaCodeEventName.ModeChanged, payload: ["architect"] },
+		{ eventName: AlphaCodeEventName.ProviderProfileChanged, payload: [{ name: "example", provider: "vertex" }] },
+	])("preserves $eventName across the IPC JSON boundary", (data) => {
+		const event = { type: IpcMessageType.TaskEvent, origin: IpcOrigin.Server, data }
+		expect(ipcMessageSchema.parse(JSON.parse(JSON.stringify(event)))).toEqual(event)
+		expect(ipcMessageSchema.safeParse({ ...event, data: { ...data, payload: [] } }).success).toBe(false)
+	})
+})
 
 describe("evaluation event compatibility", () => {
 	it.each([AlphaCodeEventName.EvalPass, AlphaCodeEventName.EvalFail] as const)(

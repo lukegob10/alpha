@@ -1,4 +1,4 @@
-import { EventEmitter } from "events"
+import { EventEmitter, once } from "events"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { tmpdir } from "os"
@@ -15,6 +15,8 @@ import { commandSessionRegistry } from "../../tools/CommandSessionRegistry"
 import { readFileTool } from "../../tools/ReadFileTool"
 import { ToolReadDeniedError } from "../../tools/BaseTool"
 import { ToolRegistry, type ToolDescriptor } from "../../tools/ToolRegistry"
+import { createTaskToolSurface } from "../../tools/TaskToolSurface"
+import { getNativeTools } from "../../prompts/tools/native-tools"
 import { collectAgentResponse } from "../AgentResponseAccumulator"
 import { AgentTurnEventLog, readAgentTurnEvents } from "../AgentTurnEventLog"
 import type { AgentTurnEvent } from "../AgentTurnEvents"
@@ -115,6 +117,91 @@ function resultIds(task: Task): string[] {
 }
 
 describe("ToolScheduler", () => {
+	describe("diagnostic evidence", () => {
+		const name = "read_diagnostic_evidence"
+		const sourceId = "source-task"
+
+		async function run({
+			mode = "code",
+			capturedSource = sourceId,
+			taskSource = sourceId,
+			diagnosticTask = true,
+			diagnosticSurface = true,
+			attachSurface = true,
+			taskKind = "primary",
+			capturedDisabled = false,
+			disabled = false,
+			args = {},
+		}: {
+			mode?: string
+			capturedSource?: string
+			taskSource?: string
+			diagnosticTask?: boolean
+			diagnosticSurface?: boolean
+			attachSurface?: boolean
+			taskKind?: "primary" | "subagent"
+			capturedDisabled?: boolean
+			disabled?: boolean
+			args?: Record<string, unknown>
+		} = {}) {
+			const task = makeTask()
+			const read = vi.fn(async () => ({
+				evidence: { status: "captured", sources: {}, joins: { missing: [] } },
+			}))
+			Object.assign(task, {
+				taskKind,
+				diagnosticSession: diagnosticTask,
+				diagnosticIncidentId: "incident",
+				diagnosticSourceTaskId: taskSource,
+				readDiagnosticEvidence: read,
+			})
+			const schemas = getNativeTools({ diagnosticSession: true })
+			const surface = createTaskToolSurface({
+				registry: new ToolRegistry({ nativeTools: schemas }),
+				schemas,
+				mode,
+				diagnosticSession: diagnosticSurface,
+				diagnosticSourceTaskId: capturedSource,
+				disabledTools: capturedDisabled ? [name] : [],
+			})
+			const { results } = await new ToolScheduler({
+				task,
+				registry: surface.registry,
+				policy: surface.policy,
+				diagnosticSurface: attachSurface ? surface : undefined,
+				disabledTools: disabled ? [name] : [],
+				mode,
+			}).run(response({ id: "diagnostic-read", name, arguments: args }))
+			return { results, read }
+		}
+
+		it.each(["code", "architect"])("reads the captured source in %s mode", async (mode) => {
+			const { results, read } = await run({ mode })
+			expect(results).toMatchObject([{ status: "success", content: expect.stringContaining('"captured"') }])
+			expect(read).toHaveBeenCalledOnce()
+		})
+
+		it.each([
+			{ diagnosticTask: false },
+			{ diagnosticSurface: false },
+			{ attachSurface: false },
+			{ taskKind: "subagent" },
+			{ capturedSource: "other-source" },
+			{ capturedDisabled: true },
+			{ disabled: true },
+		] as const)("denies missing or withdrawn host authority %j", async (options) => {
+			const { results, read } = await run(options)
+			expect(results).toMatchObject([{ status: "denied" }])
+			expect(read).not.toHaveBeenCalled()
+		})
+
+		it("rejects a supplied source before reading evidence", async () => {
+			const { results, read } = await run({ args: { taskId: "other" } })
+			expect(results).toMatchObject([{ status: "error", failure: { reason: "invalid_arguments" } }])
+			expect(read).not.toHaveBeenCalled()
+		})
+	})
+
 	describe("packaged skill reference reads", () => {
 		let fixture: string
 		let extension: string
@@ -3776,13 +3863,19 @@ describe("ToolScheduler", () => {
 		}
 	})
 
-	it("keeps an interrupted sibling's started effect in the terminal receipts when another fence fails", async () => {
+	it.each(["reason", "node"])("records an interrupted sibling's started effect on %s cancellation", async (kind) => {
 		const task = makeTask()
 		const dispatched = deferred()
 		const interrupted = mcpDescriptor(
 			"mcp_read",
 			async ({ callbacks, signal }) => {
 				if (!(await callbacks.askApproval("use_mcp_server", "read"))) return
+				if (kind === "node") {
+					const pending = once(new EventEmitter(), "done", { signal })
+					dispatched.resolve()
+					await pending
+					return
+				}
 				await new Promise<never>((_resolve, reject) => {
 					signal!.addEventListener("abort", () => reject(signal!.reason), { once: true })
 					dispatched.resolve()

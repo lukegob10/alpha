@@ -9,6 +9,8 @@
 		"missing_create_fields": "Missing required fields: skillName, source, or skillDescription",
 		"missing_move_fields": "Missing required fields: skillName or source",
 		"missing_update_modes_fields": "Missing required fields: skillName or source",
+		"invalid_mode_slugs": "Skill modes must be a list of non-empty mode names.",
+		"catalog_unavailable": "Skills could not be read. Refresh Skills settings after the files are accessible.",
 		"manager_unavailable": "Skills manager not available",
 		"missing_delete_fields": "Missing required fields: skillName or source",
 		"skill_not_found": "Skill \"{{name}}\" not found",

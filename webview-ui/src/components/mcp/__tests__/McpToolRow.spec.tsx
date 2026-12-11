@@ -198,7 +198,14 @@ describe("McpToolRow", () => {
 	})
 
 	it("disables a tool whose enabled state uses the default", () => {
-		render(<McpToolRow tool={{ name: "default-enabled" }} serverName="test-server" serverSource="project" />)
+		render(
+			<McpToolRow
+				tool={{ name: "default-enabled" }}
+				serverName="test-server"
+				serverSource="project"
+				projectPath="/workspace/first"
+			/>,
+		)
 		const toggleSwitch = screen.getByRole("switch", { name: "Enable tool" })
 		expect(toggleSwitch).toHaveAttribute("aria-checked", "true")
 
@@ -208,6 +215,7 @@ describe("McpToolRow", () => {
 			type: "toggleToolEnabledForPrompt",
 			serverName: "test-server",
 			source: "project",
+			projectPath: "/workspace/first",
 			toolName: "default-enabled",
 			isEnabled: false,
 		})

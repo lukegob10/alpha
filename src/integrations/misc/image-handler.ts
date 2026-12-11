@@ -2,10 +2,9 @@ import * as path from "path"
 import * as os from "os"
 import { randomUUID } from "node:crypto"
 import * as vscode from "vscode"
-import { getWorkspacePath } from "../../utils/path"
 import { t } from "../../i18n"
 
-export async function openImage(dataUriOrPath: string, options?: { values?: { action?: string } }) {
+export async function openImage(dataUriOrPath: string, options?: { values?: { action?: string }; cwd?: string }) {
 	// Check if it's a file path (absolute or relative)
 	const isFilePath =
 		!dataUriOrPath.startsWith("data:") &&
@@ -17,13 +16,13 @@ export async function openImage(dataUriOrPath: string, options?: { values?: { ac
 	if (isFilePath) {
 		// Handle file path - open directly in VSCode
 		try {
-			// Resolve the path relative to workspace if needed
 			let filePath = dataUriOrPath
 			if (!path.isAbsolute(filePath)) {
-				const workspacePath = getWorkspacePath()
-				if (workspacePath) {
-					filePath = path.join(workspacePath, filePath)
+				if (!options?.cwd) {
+					void vscode.window.showErrorMessage(t("common:errors.no_workspace"))
+					return
 				}
+				filePath = path.join(options.cwd, filePath)
 			}
 
 			const fileUri = vscode.Uri.file(filePath)

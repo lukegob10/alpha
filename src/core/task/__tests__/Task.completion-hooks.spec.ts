@@ -178,7 +178,7 @@ describe("configured completion hook continuations", () => {
 			alphaMessages: [],
 			apiConversationHistory: [],
 			taskCancellationController: controller,
-			subagentRuntimeUnloadStarted: false,
+		runtimeUnloadStarted: false,
 			userMessageContent: [],
 			canonicalLifecycleQueue: Promise.resolve(),
 			flushApiConversationHistoryPersistence: vi.fn(async () => undefined),

@@ -187,9 +187,9 @@ test("metadata fixture emits known opaque bytes and usage after the paired tool 
 	fixture.control.reset("metadata-tool-followup")
 	const request = fixture.request([message("Read the fixture")], { tools: [{ name: "exec_command" }] })
 	await request.done
-	assert.equal(request.parts.length, 3)
+	assert.equal(request.parts.length, 4)
 	assert.ok(request.parts[0] instanceof ToolCallPart)
-	assert.equal(request.parts[0].callId, "alpha-e2e-command-read-1")
+	assert.equal(request.parts[0].callId, "alpha/e2e:read-1")
 	assert.ok(request.parts[1] instanceof DataPart)
 	assert.equal(request.parts[1].mimeType, "stateful_marker")
 	assert.deepEqual(Array.from(request.parts[1].data), [0, 255, 1, 128, 65])
@@ -199,6 +199,7 @@ test("metadata fixture emits known opaque bytes and usage after the paired tool 
 		prompt_tokens: 321,
 		completion_tokens: 45,
 	})
+	assert.deepEqual(request.parts[3], new TextPart(""))
 	assert.equal(request.token.listenerCount, 0)
 })
 

@@ -9,6 +9,8 @@ const testState = vi.hoisted(() => ({
 		isFeatureEnabled: false,
 		isFeatureConfigured: false,
 		isInitialized: false,
+		isWorkspaceEnabled: true,
+		isSearchReady: true,
 	},
 }))
 
@@ -18,7 +20,9 @@ vi.mock("../../../services/browser/VSCodeBrowserTools", () => ({
 
 vi.mock("../../../services/code-index/manager", () => ({
 	CodeIndexManager: {
-		getInstance: () => testState.codeIndex,
+		getInstance: () => ({
+			isSearchAvailable: Object.values(testState.codeIndex).every(Boolean),
+		}),
 	},
 }))
 
@@ -141,6 +145,8 @@ beforeEach(() => {
 		isFeatureEnabled: false,
 		isFeatureConfigured: false,
 		isInitialized: false,
+		isWorkspaceEnabled: true,
+		isSearchReady: true,
 	}
 })
 
@@ -306,6 +312,8 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 			isFeatureEnabled: true,
 			isFeatureConfigured: true,
 			isInitialized: true,
+			isWorkspaceEnabled: true,
+			isSearchReady: true,
 		}
 		const available = await capture(options)
 		expect(available).not.toBe(first)
@@ -365,7 +373,7 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 		"exposes configured hybrid search on Code and Plan for %s without hiding command inspection",
 		async (apiProvider) => {
 			const { options } = createFixture()
-			testState.codeIndex = { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true }
+			Object.assign(testState.codeIndex, { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true })
 			for (const mode of ["code", "architect"]) {
 				const surface = await capture({
 					...options,
@@ -389,11 +397,11 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 		},
 	)
 
-	it.each(["isFeatureEnabled", "isFeatureConfigured", "isInitialized"] as const)(
+	it.each(["isFeatureEnabled", "isFeatureConfigured", "isInitialized", "isWorkspaceEnabled", "isSearchReady"] as const)(
 		"removes hybrid search when %s changes without mutating the captured step",
 		async (flag) => {
 			const { options } = createFixture()
-			testState.codeIndex = { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true }
+			Object.assign(testState.codeIndex, { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true })
 			const ready = await capture(options)
 			expect(ready.isCallable("codebase_search")).toBe(true)
 			testState.codeIndex[flag] = false
@@ -409,7 +417,7 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 		"retains hybrid-search policy restrictions in a provider superset (%s)",
 		async (restriction) => {
 			const { options } = createFixture()
-			testState.codeIndex = { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true }
+			Object.assign(testState.codeIndex, { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true })
 			const surface = await capture({
 				...options,
 				includeAllToolsWithRestrictions: true,

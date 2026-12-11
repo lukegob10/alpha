@@ -6,21 +6,6 @@ import { BatchDeleteTaskDialog } from "../BatchDeleteTaskDialog"
 
 vi.mock("@/utils/vscode")
 
-vi.mock("@/i18n/TranslationContext", () => ({
-	useAppTranslation: () => ({
-		t: (key: string, options?: Record<string, any>) => {
-			const translations: Record<string, string> = {
-				"history:deleteTasks": "Delete Tasks",
-				"history:confirmDeleteTasks": `Are you sure you want to delete ${options?.count || 0} tasks?`,
-				"history:deleteTasksWarning": "This action cannot be undone.",
-				"history:cancel": "Cancel",
-				"history:deleteItems": `Delete ${options?.count || 0} items`,
-			}
-			return translations[key] || key
-		},
-	}),
-}))
-
 describe("BatchDeleteTaskDialog", () => {
 	const mockTaskIds = ["task-1", "task-2", "task-3"]
 	const mockOnOpenChange = vi.fn()
@@ -33,16 +18,18 @@ describe("BatchDeleteTaskDialog", () => {
 		render(<BatchDeleteTaskDialog taskIds={mockTaskIds} open={true} onOpenChange={mockOnOpenChange} />)
 
 		expect(screen.getByText("Delete Tasks")).toBeInTheDocument()
-		expect(screen.getByText("Are you sure you want to delete 3 tasks?")).toBeInTheDocument()
-		expect(screen.getByText("This action cannot be undone.")).toBeInTheDocument()
+		expect(screen.getByText("Permanently delete the 3 selected tasks?")).toBeInTheDocument()
+		expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
+			/permanently removes it and all its subtasks/,
+		)
 		expect(screen.getByText("Cancel")).toBeInTheDocument()
-		expect(screen.getByText("Delete 3 items")).toBeInTheDocument()
+		expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument()
 	})
 
 	it("calls vscode.postMessage when delete is confirmed", () => {
 		render(<BatchDeleteTaskDialog taskIds={mockTaskIds} open={true} onOpenChange={mockOnOpenChange} />)
 
-		const deleteButton = screen.getByText("Delete 3 items")
+		const deleteButton = screen.getByRole("button", { name: "Delete" })
 		fireEvent.click(deleteButton)
 
 		expect(vscode.postMessage).toHaveBeenCalledWith({
@@ -65,7 +52,7 @@ describe("BatchDeleteTaskDialog", () => {
 	it("does not call vscode.postMessage when taskIds is empty", () => {
 		render(<BatchDeleteTaskDialog taskIds={[]} open={true} onOpenChange={mockOnOpenChange} />)
 
-		const deleteButton = screen.getByText("Delete 0 items")
+		const deleteButton = screen.getByRole("button", { name: "Delete" })
 		fireEvent.click(deleteButton)
 
 		expect(vscode.postMessage).not.toHaveBeenCalled()
@@ -76,14 +63,14 @@ describe("BatchDeleteTaskDialog", () => {
 		const singleTaskId = ["task-1"]
 		render(<BatchDeleteTaskDialog taskIds={singleTaskId} open={true} onOpenChange={mockOnOpenChange} />)
 
-		expect(screen.getByText("Are you sure you want to delete 1 tasks?")).toBeInTheDocument()
-		expect(screen.getByText("Delete 1 items")).toBeInTheDocument()
+		expect(screen.getByText("Permanently delete the selected task?")).toBeInTheDocument()
+		expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument()
 	})
 
 	it("renders trash icon in delete button", () => {
 		render(<BatchDeleteTaskDialog taskIds={mockTaskIds} open={true} onOpenChange={mockOnOpenChange} />)
 
-		const deleteButton = screen.getByText("Delete 3 items")
+		const deleteButton = screen.getByRole("button", { name: "Delete" })
 		const trashIcon = deleteButton.querySelector(".codicon-trash")
 		expect(trashIcon).toBeInTheDocument()
 	})

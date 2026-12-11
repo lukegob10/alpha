@@ -29,6 +29,7 @@ vi.mock("vscode", () => ({
 		onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
 	},
 	workspace: {
+		onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		getConfiguration: vi.fn().mockReturnValue({
 			get: vi.fn().mockReturnValue([]),
 			update: vi.fn(),
@@ -1767,7 +1768,7 @@ describe("AlphaProvider - Sticky Mode", () => {
 	})
 
 	describe("Task initialization timing edge cases", () => {
-		it("should handle mode restoration during slow task initialization", async () => {
+		it("keeps the draft's mode change separate from the restoring task", async () => {
 			await provider.resolveWebviewView(mockWebviewView)
 
 			// Create a history item with saved mode
@@ -1784,7 +1785,7 @@ describe("AlphaProvider - Sticky Mode", () => {
 				mode: "architect",
 			}
 
-			// Pause at the actual restore profile lookup after its saved mode is published.
+			// Pause at the restore profile lookup before a runtime owns the view.
 			let profileLookupEntered!: () => void
 			let releaseProfileLookup!: () => void
 			const profileLookupStarted = new Promise<void>((resolve) => {
@@ -1806,20 +1807,18 @@ describe("AlphaProvider - Sticky Mode", () => {
 			const initPromise = provider.createTaskWithHistoryItem(historyItem)
 			await profileLookupStarted
 
-			// Try to switch mode while restoration is paused at the controlled boundary.
+			// At this boundary the mode control still belongs to the draft.
 			await provider.handleModeSwitch("code")
+			expect(provider.getNewTaskDraftMode()).toBe("code")
 
 			// Wait for initialization to complete.
 			releaseProfileLookup()
 			await initPromise
 
-			// Check all mode update calls
+			// The task projects its saved mode without changing the draft.
 			const modeCalls = vi.mocked(mockContext.globalState.update).mock.calls.filter((call) => call[0] === "mode")
-
-			// Based on the actual behavior, the mode switch to "code" happens and persists
-			// The history mode restoration doesn't override it
-			const lastModeCall = modeCalls[modeCalls.length - 1]
-			expect(lastModeCall).toEqual(["mode", "code"])
+			expect(modeCalls.at(-1)).toEqual(["mode", "architect"])
+			expect(provider.getNewTaskDraftMode()).toBe("code")
 		})
 
 		it("should handle rapid task switches during mode changes", async () => {

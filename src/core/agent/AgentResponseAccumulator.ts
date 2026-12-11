@@ -115,6 +115,23 @@ export class AgentResponseAccumulator {
 	private finishPromise: Promise<AgentResponse> | undefined
 	private responseOutcome: AgentResponseOutcome | undefined
 
+	/** Before a fragment is added, only an open, identified call can own its index-only argument delta. */
+	getStreamingToolCallId(chunk: ApiStreamChunk): string | undefined {
+		if ("id" in chunk && typeof chunk.id === "string" && chunk.id) return chunk.id
+		if (
+			chunk.type !== "tool_call_partial" ||
+			chunk.name ||
+			typeof chunk.arguments !== "string" ||
+			!Number.isSafeInteger(chunk.index) ||
+			chunk.index < 0
+		) {
+			return undefined
+		}
+		const id = this.pendingToolIndexes.get(chunk.index)
+		const pending = id === undefined ? undefined : this.pendingTools.get(id)
+		return pending && !pending.syntheticId && !pending.ended && !pending.hasCompletePayload ? pending.id : undefined
+	}
+
 	async add(
 		chunk: ApiStreamChunk,
 		onItem?: (item: AgentResponseItem) => Promise<void> | void,

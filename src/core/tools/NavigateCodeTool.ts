@@ -2,12 +2,13 @@ import { realpath } from "node:fs/promises"
 import path from "node:path"
 import * as vscode from "vscode"
 
-import type { AlphaSayTool, NavigateCodeParams } from "@alpha-code/types"
+import { navigateCodeParamsSchema, type AlphaSayTool, type NavigateCodeParams } from "@alpha-code/types"
 import { t } from "../../i18n"
 import { awaitEnvironmentRead } from "../environment/EnvironmentContext"
 import { formatResponse } from "../prompts/responses"
 import type { Task } from "../task/Task"
 import { BaseTool, type ToolCallbacks } from "./BaseTool"
+import { createToolFailure } from "./ToolFailure"
 import { getPathRelativeToRoot } from "./pathSafety"
 import { getTaskDisplayPath, getTaskReadablePath } from "./taskPathPresentation"
 
@@ -29,13 +30,26 @@ async function allowedFile(task: Task, realRoot: string, file: string): Promise<
 export class NavigateCodeTool extends BaseTool<"navigate_code"> {
 	readonly name = "navigate_code" as const
 
-	async execute(
-		{ operation, path: requestedPath, line, column }: NavigateCodeParams,
-		task: Task,
-		callbacks: ToolCallbacks,
-	) {
+	async execute(params: NavigateCodeParams, task: Task, callbacks: ToolCallbacks) {
 		const { signal, pushToolResult } = callbacks
 		signal?.throwIfAborted()
+		const parsed = navigateCodeParamsSchema.safeParse(params)
+		if (!parsed.success) {
+			callbacks.setResultMetadata?.({
+				status: "error",
+				failure: createToolFailure({
+					reason: "invalid_arguments",
+					scopeKind: "operation",
+					scopeIdentity: [this.name, params],
+					effectsStarted: "no",
+					outcome: "known",
+					recovery: { kind: "repair" },
+				}),
+			})
+			pushToolResult(formatResponse.toolError(t("tools:navigateCode.invalidArguments")))
+			return
+		}
+		const { operation, path: requestedPath, line, column } = parsed.data
 		const file = path.resolve(task.cwd, requestedPath)
 		const root = await realpath(task.cwd)
 		const source = await allowedFile(task, root, file)

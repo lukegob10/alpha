@@ -270,13 +270,36 @@ describe("inline Chats history", () => {
 		expect(vscode.postMessage).not.toHaveBeenCalledWith(
 			expect.objectContaining({ type: "deleteMultipleTasksWithIds" }),
 		)
-		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:deleteItems" }))
+		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:delete" }))
 		expect(vscode.postMessage).toHaveBeenCalledWith({
 			type: "deleteMultipleTasksWithIds",
 			ids: ["task-2", "task-4"],
 		})
 		expect(screen.queryByRole("button", { name: "history:deleteSelectedCount" })).not.toBeInTheDocument()
 		expect(screen.getByRole("button", { name: "history:exitSelection" })).toBeInTheDocument()
+	})
+
+	it("warns about hidden subtasks before sending a filtered parent for batch deletion", () => {
+		const [parent, child] = tasks
+		setHistory([
+			{ ...parent, childIds: [child.id] },
+			{ ...child, childIds: ["archived-grandchild"] },
+		])
+		render(<HistoryPreview expanded />)
+		search("authentication")
+		select()
+		fireEvent.click(screen.getByRole("checkbox", { name: "history:selectChat" }))
+		expect(screen.queryByTestId(`task-item-${child.id}`)).not.toBeInTheDocument()
+		fireEvent.click(screen.getByRole("button", { name: "history:deleteSelectedCount" }))
+
+		const dialog = screen.getByRole("alertdialog")
+		expect(dialog).toHaveAccessibleDescription(/history:deleteSubtasksWarning/)
+		expect(vscode.postMessage).not.toHaveBeenCalled()
+		fireEvent.click(within(dialog).getByRole("button", { name: "history:delete" }))
+		expect(vscode.postMessage).toHaveBeenCalledExactlyOnceWith({
+			type: "deleteMultipleTasksWithIds",
+			ids: [parent.id],
+		})
 	})
 
 	it("keeps the search controls available when no conversations exist", () => {
@@ -342,7 +365,7 @@ describe("inline Chats history", () => {
 		expect(screen.queryByRole("button", { name: "history:deleteSelectedCount" })).not.toBeInTheDocument()
 		fireEvent.click(screen.getByRole("button", { name: "history:selectAll" }))
 		fireEvent.click(screen.getByRole("button", { name: "history:deleteSelectedCount" }))
-		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:deleteItems" }))
+		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:delete" }))
 		expect(vscode.postMessage).toHaveBeenCalledWith({
 			type: "deleteMultipleTasksWithIds",
 			ids: tasks.slice(1).map((task) => task.id),
@@ -377,7 +400,7 @@ describe("inline Chats history", () => {
 		expect(screen.getByTestId("virtuoso-container")).toBe(list)
 		fireEvent.click(screen.getByRole("button", { name: "history:selectAll" }))
 		fireEvent.click(screen.getByRole("button", { name: "history:deleteSelectedCount" }))
-		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:deleteItems" }))
+		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:delete" }))
 		expect(vscode.postMessage).toHaveBeenCalledWith({
 			type: "deleteMultipleTasksWithIds",
 			ids: largeHistory.map((task) => task.id),
@@ -396,7 +419,7 @@ describe("inline Chats history", () => {
 		expect(within(screen.getByTestId("task-item-task-1")).getByRole("checkbox")).not.toBeChecked()
 		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "showTaskWithId" }))
 		fireEvent.click(screen.getByRole("button", { name: "history:deleteSelectedCount" }))
-		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:deleteItems" }))
+		fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "history:delete" }))
 		expect(vscode.postMessage).toHaveBeenCalledWith({
 			type: "deleteMultipleTasksWithIds",
 			ids: ["task-2", "task-3"],

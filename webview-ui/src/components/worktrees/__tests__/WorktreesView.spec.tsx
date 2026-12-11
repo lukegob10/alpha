@@ -48,6 +48,25 @@ const receiveList = (overrides: Partial<WorktreeListResponse> = {}) => {
 describe("WorktreesView", () => {
 	beforeEach(() => mockPostMessage.mockClear())
 
+	it("creates an include file from an empty .gitignore", () => {
+		render(<WorktreesView />)
+		receiveList()
+		act(() =>
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: {
+						type: "worktreeIncludeStatus",
+						worktreeIncludeStatus: { exists: false, hasGitignore: true, gitignoreContent: "" },
+					},
+				}),
+			),
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "worktrees:createFromGitignore" }))
+
+		expect(mockPostMessage).toHaveBeenCalledWith({ type: "createWorktreeInclude", worktreeIncludeContent: "" })
+	})
+
 	it("opens as a resource manager without a home-screen preference", () => {
 		render(<WorktreesView />)
 		receiveList()

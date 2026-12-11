@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events"
 import { Task, type CommandExecutionEvidence } from "../Task"
 import type { ParentCompletionDecision } from "../../agent/ParentVerification"
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
+import { restoreWorkContext } from "../../agent/TaskWorkContext"
 import { AlphaProvider } from "../../webview/AlphaProvider"
 import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import type { AlphaTerminal, AlphaTerminalProcessEvents } from "../../../integrations/terminal/types"
@@ -104,6 +105,36 @@ async function attachMutationLedger(task: Task) {
 	return { store, persistence, executionId }
 }
 
+async function createAcceptanceFixture() {
+	const command = "node preview.cjs"
+	const fixture = createFixture("Start the application preview.", command)
+	const { task } = fixture
+	const plan = {
+		objective: "Start the application preview.",
+		constraints: [],
+		notes: [],
+		checks: [
+			{
+				id: "preview",
+				description: "Run the preview",
+				command,
+				cwd: null,
+				paths: ["package.json"],
+				reusable: false,
+			},
+		],
+	}
+	await task.updateWorkPlan(plan)
+	await task.admitCommandExecution("command-call", "physical-command", command, task.cwd)
+	task.markCommandExecutionBackgrounded("command-call", "physical-command")
+	return { ...fixture, plan, command }
+}
+
+function presentHumanSteer(task: Task, text: string) {
+	Object.assign(task, { say: Task.prototype.say, addToAlphaMessages: vi.fn() })
+	return task["presentSteeringInput"]({ text, images: [], inputOrigin: "human" })
+}
+
 describe("completion command observation", () => {
 	beforeEach(() => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
@@ -141,23 +172,79 @@ describe("completion command observation", () => {
 		})
 	})
 
-	it("keeps a declared acceptance check blocking after its process yields", async () => {
-		const fixture = createFixture("Implement and verify the application.", "node checks.cjs", {
-			acceptanceChecks: [
-				{
-					checkId: "check",
-					definitionDigest: "definition",
-					executionId: "physical-command",
-					status: "running",
-					observedAt: Date.now(),
-				},
-			],
-		})
-		trackLiveBackgroundProcess(fixture.task)
-		expect(await fixture.task.getCompletionGateDecision()).toMatchObject({
-			allowed: false,
-			reasonCode: "command_running",
-		})
+	it("keeps the original running acceptance check attached when a user steers the turn", async () => {
+		const { task } = await createAcceptanceFixture()
+		trackLiveBackgroundProcess(task)
+		await presentHumanSteer(task, "Also check the logs.")
+
+		expect(await task.getCompletionGateDecision()).toMatchObject({ allowed: false, reasonCode: "command_running" })
+		task.completeCommandExecution("command-call", { exitCode: 0 }, "physical-command")
+		await task.getWorkContext()
+		expect(task.workContext?.receipts[0]).toMatchObject({ status: "passed" })
+		expect(await task.getCompletionGateDecision()).toMatchObject({ allowed: true })
+
+		await presentHumanSteer(task, "Check the environment again.")
+		expect(task.workContext?.receipts[0]).toMatchObject({ status: "stale" })
+	})
+
+	it.each(["passed", "failed"] as const)(
+		"publishes a %s check when command settlement races steering",
+		async (status) => {
+			const { task } = await createAcceptanceFixture()
+			const release = deferred()
+			const held = task["enqueueCommandEvidence"](() => release.promise)
+			const steer = presentHumanSteer(task, "Also check the logs.")
+			if (status === "passed") task.completeCommandExecution("command-call", { exitCode: 0 }, "physical-command")
+			else task.failCommandExecution("command-call", "cancelled", "physical-command")
+			release.resolve()
+			await Promise.all([held, steer, task.getWorkContext()])
+			expect(task.workContext?.receipts[0]).toMatchObject({ status })
+		},
+	)
+
+	it.each(["removed", "stale", "superseded"] as const)(
+		"waits for a live acceptance check only while its receipt is current: %s",
+		async (revision) => {
+			const { task, plan, command } = await createAcceptanceFixture()
+			const { process } = trackLiveBackgroundProcess(task)
+			const { store, executionId } = await attachMutationLedger(task)
+			expect(await task.getCompletionGateDecision()).toMatchObject({
+				allowed: false,
+				reasonCode: "command_running",
+			})
+
+			if (revision === "removed") await task.updateWorkPlan({ ...plan, checks: [] })
+			else if (revision === "stale") task.workContext = restoreWorkContext(task.workContext!)
+			else {
+				await task.admitCommandExecution("new-call", "new-execution", command, task.cwd)
+				task.completeCommandExecution("new-call", { exitCode: 0 }, "new-execution")
+				expect(await task.getCompletionGateDecision()).toMatchObject({ reasonCode: "evidence_pending" })
+				await task.getWorkContext()
+			}
+
+			expect(await task.getCompletionGateDecision()).toMatchObject({ allowed: true, reasonCode: "ready" })
+			expect(process.isSettled).toBe(false)
+			expect(task.getCommandExecutionEvidence()[0]).toMatchObject({ executionId, status: "running" })
+			expect(store.getVerificationObligations()[0]?.mutationReservations).toEqual([executionId])
+		},
+	)
+
+	it("wakes a waiting completion when a plan revision revokes the live check", async () => {
+		const { task, plan, cancellation } = await createAcceptanceFixture()
+		const { process } = trackLiveBackgroundProcess(task)
+		let result: Awaited<ReturnType<Task["waitForCompletionGateDecision"]>> | undefined
+		const waiting = task.waitForCompletionGateDecision().then((decision) => (result = decision))
+		try {
+			await vi.advanceTimersByTimeAsync(0)
+			expect(process.listenerCount("completed")).toBe(1)
+			await task.updateWorkPlan({ ...plan, checks: [] })
+			await vi.advanceTimersByTimeAsync(250)
+			expect(result).toMatchObject({ allowed: true, classification: "ready" })
+			expect(process.isSettled).toBe(false)
+		} finally {
+			cancellation.abort()
+			await waiting
+		}
 	})
 
 	it.each(["other-task", "reused-terminal", "settled", "stopped", "foreground", "subagent"])(
@@ -437,6 +524,26 @@ describe("completion command observation", () => {
 		}
 	})
 
+	it("allows time for output settlement when a previously unowned command reports its exit", async () => {
+		const { task, cancellation } = createFixture("Verify the extension.", "pnpm --dir src check-types", {
+			verificationChangeSetIds: ["extension"],
+		})
+		const waiting = task.waitForCompletionGateDecision()
+		try {
+			await vi.advanceTimersByTimeAsync(20_000)
+			const exitObservedAt = Date.now()
+			task.markCommandExecutionExitObserved("command-call", "physical-command")
+			await vi.advanceTimersByTimeAsync(20_000)
+			task.markCommandExecutionExitObserved("command-call", "physical-command")
+			expect(task.getCommandExecutionEvidence()[0]).toMatchObject({ status: "running", exitObservedAt })
+			task.completeCommandExecution("command-call", { exitCode: 0 }, "physical-command")
+			await expect(waiting).resolves.toMatchObject({ allowed: true, reasonCode: "ready" })
+		} finally {
+			cancellation.abort()
+			await waiting
+		}
+	})
+
 	it("fails closed if command evidence cannot be saved after an owned command ends", async () => {
 		const fixture = createFixture("Implement and verify the application.", "node checks.cjs", {
 			verificationChangeSetIds: ["changed-files"],
@@ -532,26 +639,6 @@ describe("completion command observation", () => {
 			expect(process.eventNames()).toEqual([])
 		} finally {
 			fixture.cancellation.abort(new Error("Probe cleanup"))
-			await waiting
-		}
-	})
-
-	it("allows time for output settlement when a previously unowned command reports its exit", async () => {
-		const { task, cancellation } = createFixture("Verify the extension.", "pnpm --dir src check-types", {
-			verificationChangeSetIds: ["extension"],
-		})
-		const waiting = task.waitForCompletionGateDecision()
-		try {
-			await vi.advanceTimersByTimeAsync(20_000)
-			const exitObservedAt = Date.now()
-			task.markCommandExecutionExitObserved("command-call", "physical-command")
-			await vi.advanceTimersByTimeAsync(20_000)
-			task.markCommandExecutionExitObserved("command-call", "physical-command")
-			expect(task.getCommandExecutionEvidence()[0]).toMatchObject({ status: "running", exitObservedAt })
-			task.completeCommandExecution("command-call", { exitCode: 0 }, "physical-command")
-			await expect(waiting).resolves.toMatchObject({ allowed: true, reasonCode: "ready" })
-		} finally {
-			cancellation.abort()
 			await waiting
 		}
 	})

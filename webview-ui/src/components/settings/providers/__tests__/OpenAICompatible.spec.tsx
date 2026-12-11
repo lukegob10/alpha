@@ -139,6 +139,22 @@ describe("OpenAICompatible Component - includeMaxTokens checkbox", () => {
 		)
 	}
 
+	it("keeps the Azure API version field open while replacing its saved value", () => {
+		render(<ControlledHeaderSettings />)
+		fireEvent.click(screen.getByRole("button", { name: "Update Azure version" }))
+		const checkbox = screen.getByRole("checkbox", { name: "settings:modelInfo.azureApiVersion" })
+		const field = screen.getByDisplayValue("test")
+		fireEvent.change(field, { target: { value: "" } })
+
+		expect(checkbox).toBeChecked()
+		expect(field).toBeInTheDocument()
+		fireEvent.change(field, { target: { value: "2025-01-01-preview" } })
+		expect(mockSetApiConfigurationField).toHaveBeenLastCalledWith("azureApiVersion", "2025-01-01-preview")
+		fireEvent.click(checkbox)
+		expect(checkbox).not.toBeChecked()
+		expect(field).not.toBeInTheDocument()
+	})
+
 	it("keeps the custom model effort editor as the profile default and capability declaration", () => {
 		render(
 			<OpenAICompatible
@@ -350,6 +366,23 @@ describe("OpenAICompatible Component - includeMaxTokens checkbox", () => {
 			expect(screen.getByTestId("max-output-tokens")).toHaveAttribute("aria-invalid", "false")
 			expect(screen.queryByRole("alert")).not.toBeInTheDocument()
 			expect(mockSetApiConfigurationField).not.toHaveBeenCalled()
+		})
+
+		it("clears an invalid draft when Reset to Defaults keeps the same output cap", () => {
+			const { rerender } = render(editor(-1))
+			const limit = screen.getByTestId("max-output-tokens")
+			fireEvent.change(limit, { target: { value: "1.5" } })
+			expect(onOutputTokenLimitError).toHaveBeenLastCalledWith("settings:validation.outputTokenLimit")
+
+			fireEvent.click(screen.getByRole("button", { name: "settings:providers.customModel.resetDefaults" }))
+			expect(mockSetApiConfigurationField).toHaveBeenLastCalledWith(
+				"openAiCustomModelInfo",
+				openAiModelInfoSaneDefaults,
+			)
+			rerender(editor(-1))
+			expect(limit).toHaveValue("-1")
+			expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+			expect(onOutputTokenLimitError).toHaveBeenLastCalledWith(undefined)
 		})
 
 		it.each(["1.5", "-1x", "0", "-2", "Infinity"])(

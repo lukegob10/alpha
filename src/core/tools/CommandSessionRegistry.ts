@@ -1,12 +1,15 @@
 import type { AlphaTerminalProcess } from "../../integrations/terminal/types"
 import { MAX_RETAINED_TERMINAL_PROCESSES } from "../../integrations/terminal/types"
 import { TerminalRegistry } from "../../integrations/terminal/TerminalRegistry"
-import type { Task } from "../task/Task"
+import type { CommandExecutionEvidence, Task } from "../task/Task"
 import type { PostToolUseInvocation } from "./BaseTool"
 
 export interface CommandSession {
 	readonly executionId: string
 	readonly process: AlphaTerminalProcess
+	readonly evictedOutcome?: Readonly<
+		Pick<CommandExecutionEvidence, "executionId" | "status" | "exitCode" | "signalName">
+	>
 }
 
 export interface TaskCommandOutputFinalization extends CommandSession {
@@ -39,6 +42,7 @@ type TrackedTaskCommandOutput = {
 }
 
 type RetainedCommandSession = CommandSession & {
+	evictedOutcome?: CommandSession["evictedOutcome"]
 	key: CommandSessionKey
 	lastUsed: number
 	removeObservers: () => void
@@ -322,9 +326,9 @@ export class CommandSessionRegistry {
 				receipts = new Map()
 				this.expired.set(task, receipts)
 			}
-			const evidence = task
-				.getCommandExecutionEvidence?.()
-				?.find((item) => item.executionId === session.executionId)
+			const evidence =
+				session.evictedOutcome ??
+				task.getCommandExecutionEvidence?.()?.find((item) => item.executionId === session.executionId)
 			receipts.set(
 				sessionId,
 				Object.freeze({
@@ -343,6 +347,25 @@ export class CommandSessionRegistry {
 	getExpiredReceipt(task: Task, sessionId: number): ExpiredCommandSessionReceipt | undefined {
 		if (!Number.isSafeInteger(sessionId) || sessionId < 1) return undefined
 		return this.expired.get(task)?.get(sessionId)
+	}
+
+	/** A published session may still owe its final poll after the task's command history rolls over. */
+	retainEvictedOutcome(task: Task, evidence: CommandExecutionEvidence | undefined): void {
+		if (!evidence || evidence.status === "running") return
+		const records = this.sessions.get(task)?.records
+		if (!records) return
+		for (const session of records.values()) {
+			if (
+				session.pollPublished &&
+				!session.pollReleased &&
+				session.executionId === evidence.executionId &&
+				session.process.executionId === evidence.executionId
+			) {
+				const { executionId, status, exitCode, signalName } = evidence
+				session.evictedOutcome = Object.freeze({ executionId, status, exitCode, signalName })
+				return
+			}
+		}
 	}
 
 	beginWait(task: Task, sessionId: number, useDefaultWait: boolean) {

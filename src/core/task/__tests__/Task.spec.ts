@@ -29,6 +29,11 @@ import { AskIgnoredError } from "../AskIgnoredError"
 import { AlphaProvider } from "../../webview/AlphaProvider"
 import { ApiStreamChunk } from "../../../api/transform/stream"
 import { maybeRemoveImageBlocks } from "../../../api/transform/image-cleaning"
+import { convertToOpenAiMessages } from "../../../api/transform/openai-format"
+import { convertToR1Format } from "../../../api/transform/r1-format"
+import { mergeConsecutiveApiMessages } from "../mergeConsecutiveApiMessages"
+import { invalidateOpaqueProviderStateReplay } from "../../task-persistence/providerStateScope"
+import { invalidPersistedApiMessages } from "../../task-persistence/validatePersistedApiMessages"
 import { ContextProxy } from "../../config/ContextProxy"
 import { processUserContentMentions } from "../../mentions/processUserContentMentions"
 import { MultiSearchReplaceDiffStrategy } from "../../diff/strategies/multi-search-replace"
@@ -287,6 +292,7 @@ vi.mock("vscode", () => {
 				stat: vi.fn().mockResolvedValue({ type: 1 }), // FileType.File = 1
 			},
 			onDidSaveTextDocument: vi.fn(() => mockDisposable),
+			onDidChangeWorkspaceFolders: vi.fn(() => mockDisposable),
 			getConfiguration: vi.fn(() => ({ get: (key: string, defaultValue: any) => defaultValue })),
 		},
 		env: {
@@ -1170,6 +1176,113 @@ describe("Alpha", () => {
 
 	describe("getEnvironmentDetails", () => {
 		describe("API conversation handling", () => {
+			it("preserves verified hook authority between a completed tool and human input after reload", () => {
+				const task = new Task({ provider: mockProvider, apiConfiguration: mockApiConfig, startTask: false })
+				const hook = {
+					role: "user",
+					input_origin: "agent",
+					hook_prompt: { event: "PostToolUse", fragments: [{ hook_run_id: "run-1", text: "Review output" }] },
+					content: "Review output",
+				} satisfies ApiMessage
+				const history: ApiMessage[] = [
+					{ role: "assistant", content: [{ type: "tool_use", id: "read", name: "read_file", input: {} }] },
+					{ role: "user", content: [{ type: "tool_result", tool_use_id: "read", content: "Done" }] },
+					hook,
+					{ ...hook, input_origin: "human" },
+					{ ...hook, hook_prompt: { ...hook.hook_prompt, event: "Stop" } },
+				]
+				const reloaded: ApiMessage[] = JSON.parse(JSON.stringify(history))
+				expect(invalidPersistedApiMessages(reloaded)).toBeUndefined()
+				const cleaned = task["buildCleanConversationHistory"](mergeConsecutiveApiMessages(reloaded))
+				const messages = cleaned.filter((message) => "role" in message)
+				expect(convertToOpenAiMessages(messages)).toEqual([
+					expect.objectContaining({ role: "assistant" }),
+					{ role: "tool", tool_call_id: "read", content: "Done" },
+					{ role: "developer", content: "Review output" },
+					{ role: "user", content: "Review output" },
+					{ role: "user", content: "Review output" },
+				])
+				expect(convertToR1Format(messages).at(-1)).toEqual({
+					role: "user",
+					content: [
+						'<developer_context source="lifecycle_hook" event="PostToolUse">',
+						"Review output",
+						"</developer_context>",
+						"Review output",
+						"Review output",
+					].join("\n"),
+				})
+				expect(reloaded).toEqual(history)
+				const image: ApiMessage = {
+					...hook,
+					content: [{ type: "image", source: { type: "base64", data: "YQ==", media_type: "image/png" } }],
+					hook_prompt: {
+						event: "PostToolUse",
+						fragments: [{ hook_run_id: "run-2", text: "[Referenced image in conversation]" }],
+					},
+				}
+				const textOnly = maybeRemoveImageBlocks([image], {
+					getModel: () => ({ id: "text-only", info: { ...task.api.getModel().info, supportsImages: false } }),
+					createMessage: vi.fn(),
+					countTokens: vi.fn(),
+				})
+				const projectedImage = task["buildCleanConversationHistory"](textOnly)
+				expect(convertToOpenAiMessages(projectedImage.filter((entry) => "role" in entry))[0].role).toBe("user")
+			})
+
+			it("replays saved R1 reasoning only for its verified assistant route after reload", () => {
+				const task = new Task({ provider: mockProvider, apiConfiguration: mockApiConfig, startTask: false })
+				const modelId = "deepseek-reasoner"
+				const source: ApiMessage = {
+					role: "assistant",
+					content: [{ type: "tool_use", id: "read", name: "read_file", input: {} }],
+					reasoning_content: "Saved reasoning",
+					provider_state_scope: { provider: "openai", modelId },
+				}
+				const receipt: ApiMessage = {
+					role: "user",
+					content: [{ type: "tool_result", tool_use_id: "read", content: "Done" }],
+				}
+				const project = (
+					message: ApiMessage,
+					id = modelId,
+					apiProvider: ProviderSettings["apiProvider"] = "openai",
+					openAiR1FormatEnabled?: boolean,
+				) => {
+					const history: ApiMessage[] = JSON.parse(JSON.stringify([message, receipt]))
+					expect(invalidPersistedApiMessages(history)).toBeUndefined()
+					const cleaned = task["buildCleanConversationHistory"](history, {
+						apiHandler: {
+							getModel: () => ({ id, info: task.api.getModel().info }),
+							createMessage: vi.fn(),
+							countTokens: vi.fn(),
+						},
+						apiConfiguration: { apiProvider, openAiR1FormatEnabled },
+					})
+					return convertToR1Format(cleaned.filter((entry) => "role" in entry))
+				}
+				expect(project(source)).toEqual([
+					expect.objectContaining({ role: "assistant", reasoning_content: source.reasoning_content }),
+					{ role: "tool", tool_call_id: "read", content: "Done" },
+				])
+				expect(project({ ...source, provider_state_scope: undefined })[0]).not.toHaveProperty(
+					"reasoning_content",
+				)
+				expect(project(source, "different-deepseek-reasoner")[0]).not.toHaveProperty("reasoning_content")
+				expect(project(source, modelId, "openrouter")[0]).not.toHaveProperty("reasoning_content")
+				const [revoked] = invalidateOpaqueProviderStateReplay([source])
+				expect(project(revoked)[0]).not.toHaveProperty("reasoning_content")
+				const ordinaryId = "ordinary-chat"
+				const ordinary = { ...source, provider_state_scope: { provider: "openai", modelId: ordinaryId } }
+				expect(project(ordinary, ordinaryId)[0]).not.toHaveProperty("reasoning_content")
+				expect(project(ordinary, ordinaryId, "openai", true)[0]).toHaveProperty(
+					"reasoning_content",
+					source.reasoning_content,
+				)
+				const o3 = { ...source, provider_state_scope: { provider: "openai", modelId: "o3" } }
+				expect(project(o3, "o3", "openai", true)[0]).not.toHaveProperty("reasoning_content")
+			})
+
 			it("should clean conversation history before sending to API", () => {
 				const alphaTask = new Task({
 					provider: mockProvider,
@@ -2159,10 +2272,10 @@ describe("Alpha", () => {
 				expect(mockProvider.acknowledgeWaitAgentResults).toHaveBeenCalledOnce()
 				expect(mockProvider.acknowledgeWaitAgentResults).toHaveBeenCalledWith(task, "claim-ordered")
 				expect(task.hasRetainedWaitAgentResultClaim("claim-ordered")).toBe(false)
-				expect(task.apiConversationHistory.at(-1)?.content).toMatchObject([
-					{ type: "tool_result", tool_use_id: "call-ordered" },
-					{ type: "text" },
-					{ type: "text" },
+				expect(task.apiConversationHistory.slice(1)).toMatchObject([
+					{ content: [{ type: "tool_result", tool_use_id: "call-ordered" }] },
+					{ input_origin: "agent", agent_message_id: "first", content: [{ type: "text" }] },
+					{ input_origin: "agent", agent_message_id: "second", content: [{ type: "text" }] },
 				])
 			})
 
@@ -6368,12 +6481,14 @@ describe("Alpha", () => {
 		const loopStorageParent = path.resolve(os.tmpdir())
 		const loopStoragePrefix = "alpha-task-loop-"
 		let loopStoragePath: string | undefined
-		const startedTaskLoops = new Set<{ task: Task; run: Promise<void> }>()
+		const runsByTask = new Map<Task, Promise<void>[]>()
 		const trackTaskLoop = (task: Task) => {
+			const runs: Promise<void>[] = []
+			runsByTask.set(task, runs)
 			const initiateTaskLoop = task["initiateTaskLoop"].bind(task)
 			task["initiateTaskLoop"] = (...args) => {
 				const run = initiateTaskLoop(...args)
-				startedTaskLoops.add({ task, run })
+				runs.push(run)
 				void run.catch(() => undefined)
 				return run
 			}
@@ -6416,15 +6531,10 @@ describe("Alpha", () => {
 		})
 
 		afterEach(async () => {
-			// Settled loops retain Task resources for follow-ups; every started fixture must be stopped and joined.
-			const runsByTask = new Map<Task, Promise<void>[]>()
-			for (const { task, run } of startedTaskLoops) {
-				const runs = runsByTask.get(task) ?? []
-				runs.push(run)
-				runsByTask.set(task, runs)
-			}
 			const settled = await Promise.allSettled(
 				[...runsByTask].map(async ([task, runs]) => {
+					// Direct request tests have no loop to cancel and may deliberately leave a failed receipt save.
+					if (runs.length === 0) return
 					const stopped = task.abortTask(true)
 					try {
 						await stopped
@@ -6437,8 +6547,14 @@ describe("Alpha", () => {
 					}
 				}),
 			)
-			const failures = settled.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
-			startedTaskLoops.clear()
+			// Direct requests can return while the terminal diagnostic is still writing.
+			const logs = await Promise.allSettled(
+				[...runsByTask.keys()].map((task) => task["agentTurnEventLog"].close()),
+			)
+			const failures = [...settled, ...logs].flatMap((result) =>
+				result.status === "rejected" ? [result.reason] : [],
+			)
+			runsByTask.clear()
 			try {
 				if (loopStoragePath) {
 					const target = path.resolve(loopStoragePath)
@@ -6860,7 +6976,7 @@ describe("Alpha", () => {
 
 			// The user can change permission decisions immediately without rewriting
 			// the admitted request or broadening another task's authority.
-			expect(task.setTaskApprovalMode("auto")).toBe(true)
+			await expect(task.setTaskApprovalMode("auto", { waitForPersistence: true })).resolves.toBe(true)
 			expect(task.getStepApprovalMode()).toBe("ask")
 			expect(task["getApprovalModeForAsk"]()).toBe("auto")
 			expect(await decide(task["getApprovalModeForAsk"](), "tool", editAsk.tool)).toEqual({ decision: "approve" })
@@ -7164,7 +7280,7 @@ describe("Alpha", () => {
 						requiresApproval: true,
 						parallelCommandRead: true,
 					},
-					prepareParallelCommand: async ({ call }) => {
+					prepareParallelCommand: async ({ call, callbacks: preparedCallbacks }) => {
 						if (scenario.unavailableReadPreparation) return undefined
 						if (scenario.laterCall === "serial-command" && call.id === "later-early-read") return undefined
 						return {
@@ -7190,6 +7306,8 @@ describe("Alpha", () => {
 								eventOrder.push("read_result_ready")
 								readResultReady.resolve()
 								return async () => {
+									// Real command output remains owned by the prepared execution through publication.
+									preparedCallbacks.signal?.throwIfAborted()
 									readFinalizerStarted.resolve()
 									if (scenario.holdReadFinalizer) await releaseReadFinalizer.promise
 									if (scenario.failReadFinalizer) {
@@ -8215,7 +8333,9 @@ describe("Alpha", () => {
 				expect(fixture.readEffectCount()).toBe(4)
 				const expectedIds = Array.from({ length: 8 }, (_, index) => `early-read-${index + 1}`)
 				const receipts = await expectOrderedReadReceipts(fixture, expectedIds)
-				expect(receipts.every((receipt) => receipt.is_error)).toBe(true)
+				expect(receipts.map((receipt) => Boolean(receipt.is_error))).toEqual(
+					expectedIds.map((_, index) => interruption === "cancellation" || index >= 4),
+				)
 			} finally {
 				await stopEarlyReadStream(fixture)
 			}
@@ -12154,25 +12274,25 @@ describe("Alpha", () => {
 
 		it.each(["primary", "subagent"] as const)("keeps the %s queue behind pending steering", async (kind) => {
 			const task = createTask(kind)
-			task.messageQueueService.addMessage("queued after steering")
+			const queued = task.messageQueueService.addMessage("queued after steering")
+			const guidance = "higher-priority steering"
 			const requestStep = vi
 				.spyOn(task, "runAgentRequests")
 				.mockImplementationOnce(async () => {
 					task.assistantMessageContent = [
 						{ type: "text", content: "I received the original request.", partial: false },
 					]
-					;(task as any).pendingSteerMessage = { text: "higher-priority steering", images: [] }
+					await task.steerUserMessage(guidance)
 					return false
 				})
 				.mockResolvedValueOnce(true)
 
-			await (task as any).initiateTaskLoop([{ type: "text", text: "start" }])
+			await task["initiateTaskLoop"]([{ type: "text", text: "start" }])
 
-			expect(requestStep.mock.calls[1]?.slice(0, 2)).toEqual([
-				[{ type: "text", text: formatResponse.noToolsUsed() }],
-				false,
-			])
-			expect(task.messageQueueService.messages).toHaveLength(1)
+			expect(requestStep).toHaveBeenCalledTimes(2)
+			expect(requestStep.mock.calls[1]?.slice(0, 2)).toEqual([[], false])
+			expect(task["pendingSteerMessage"]?.text).toBe(guidance)
+			expect(task.messageQueueService.messages).toEqual([queued])
 		})
 
 		it.each(["failed", "incomplete", "aborted", "exhausted"] as const)(
@@ -13240,7 +13360,7 @@ describe("Queued message processing after condense", () => {
 			undefined,
 			undefined,
 			undefined,
-			{ queuedMessageIds: [guidance.id] },
+			{ feedbackSource: "steer", queuedMessageIds: [guidance.id] },
 		)
 		expect(task.messageQueueService.isEmpty()).toBe(true)
 		expect(userContent).toContainEqual({

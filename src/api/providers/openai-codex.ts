@@ -12,6 +12,7 @@ import {
 	type ApiStreamOutcomeChunk,
 } from "../transform/stream"
 import { ChatGptAuthService } from "../../services/chatgpt/ChatGptAuthService"
+import { checkContextWindowExceededError } from "../../core/context/context-management/context-error-handling"
 import { OpenAiNativeHandler } from "./openai-native"
 
 const TOOL_NAMESPACE = "alpha"
@@ -33,13 +34,16 @@ function canRecoverUnauthorized(error: unknown): boolean {
 
 function requestError(error: unknown): unknown {
 	if (!(error instanceof Error)) return error
-	const source = error as Error & { code?: string; status?: number }
-	const permanent =
-		source.status === 400 ||
-		source.status === 401 ||
-		source.status === 403 ||
-		PERMANENT_ADMISSION_CODES.has(source.code ?? "")
-	return permanent ? Object.assign(error, { retryable: false }) : error
+	const source = error as Error & { code?: string; status?: number; retryCategory?: string; retryable?: boolean }
+	if (source.status === 401 || source.status === 403 || PERMANENT_ADMISSION_CODES.has(source.code ?? "")) {
+		return Object.assign(error, { retryable: false })
+	}
+	if (source.status !== 400 || source.retryable === false) return error
+	const contextExceeded =
+		source.retryCategory === "context" ||
+		source.code === "context_length_exceeded" ||
+		checkContextWindowExceededError(error)
+	return Object.assign(error, contextExceeded ? { retryCategory: "context" } : { retryable: false })
 }
 
 /** The persisted provider ID is retained; all inference uses the official public SIWC route. */

@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest"
 import { createToolPolicySnapshot, isCommandDeniedByPolicy, isPathAllowed } from "../../agent/ToolPolicy"
 import { createTaskToolSurface } from "../TaskToolSurface"
 import { ToolRegistry, type ToolDescriptor } from "../ToolRegistry"
-import { supportsFunctionCallingRestrictions } from "../../../shared/api"
 
 function schema(name: string) {
 	return {
@@ -47,12 +46,12 @@ function registry() {
 }
 
 describe("TaskToolSurface", () => {
-	it.each(["vertex", "gemini"] as const)("keeps %s historical schemas without granting Plan writes", (provider) => {
+	it("keeps historical schemas without granting Plan writes when a wire allow-list is available", () => {
 		const surface = createTaskToolSurface({
 			registry: registry(),
 			schemas: [schema("read_file"), schema("write_to_file")],
 			mode: "architect",
-			includeAllToolsWithRestrictions: supportsFunctionCallingRestrictions(provider),
+			includeAllToolsWithRestrictions: true,
 		})
 		expect(surface.schemas.map((tool) => tool.type === "function" && tool.function.name)).toEqual([
 			"read_file",

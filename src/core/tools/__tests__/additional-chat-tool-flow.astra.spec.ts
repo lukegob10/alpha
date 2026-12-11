@@ -99,16 +99,29 @@ describe("additional Astra audit: completed command output discoverability", () 
 		expect.soft(/write_stdin|artifact|session ID|session_id/.test(String(first.content))).toBe(true)
 	})
 
-	it("does not silently return no output when a small positive budget leaves the whole buffer unread", async () => {
+	it("preserves unread output on a zero-token poll and releases it when a small positive budget fits", async () => {
 		const fixture = await completedCommand("final diagnostic\n")
-		const first = (await fixture.poll("small-budget", 100)).results[0]!
-
-		expect(first.status).toBe("success")
-		expect(first.commandResult?.exit_code).toBe(0)
-		expect(first.commandResult?.output).toBe("")
+		const empty = (await fixture.poll("zero-budget", 0)).results[0]!
+		expect(empty).toMatchObject({
+			status: "success",
+			truncated: true,
+			commandResult: { output: "", exit_code: 0, has_more_output: true, session_id: fixture.sessionId },
+		})
+		expect(empty.content).toContain("Read remaining output with write_stdin")
 		expect(fixture.command.hasUnretrievedOutput()).toBe(true)
-		expect.soft(first.truncated).toBe(true)
-		expect.soft(/truncat|more output|remaining output|unread output/i.test(String(first.content))).toBe(true)
+		expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)?.process).toBe(fixture.command)
+
+		const complete = (await fixture.poll("small-budget", 100)).results[0]!
+		expect(complete).toMatchObject({
+			status: "success",
+			truncated: false,
+			commandResult: { output: "final diagnostic\n", exit_code: 0 },
+		})
+		expect(complete.content).toContain("Process exited with code 0\nOutput:\nfinal diagnostic\n")
+		expect(complete.commandResult).not.toHaveProperty("session_id")
+		expect(complete.commandResult).not.toHaveProperty("has_more_output")
+		expect(fixture.command.hasUnretrievedOutput()).toBe(false)
+		expect(commandSessionRegistry.resolve(fixture.task, fixture.sessionId)).toBeUndefined()
 	})
 
 	it("returns and retires a complete small receipt normally", async () => {

@@ -8,16 +8,22 @@ const prompt: AlphaMessage = { ts: 1, type: "say", say: "user_feedback", text: "
 
 describe("extension transcript wire compatibility", () => {
 	test("keeps canonical publications and message identities unchanged", () => {
-		const created: ExtensionMessage = { type: "messageCreated", alphaMessage: prompt, alphaMessagesSeq: 1 }
-		const state: ExtensionMessage = { type: "state", state: { alphaMessages: [prompt], alphaMessagesSeq: 1 } }
+		const created: ExtensionMessage = {
+			type: "messageCreated",
+			alphaMessage: prompt,
+			alphaMessagesSeq: 1,
+			previousTranscriptRevision: 2,
+		}
+		const state: ExtensionMessage = {
+			type: "state",
+			state: { alphaMessages: [prompt], alphaMessagesSeq: 1, alphaMessagesRevision: 3 },
+		}
 		expect(normalizeExtensionMessageTranscript(created)).toBe(created)
 		expect(normalizeExtensionMessageTranscript(state)).toBe(state)
 	})
 
 	test("rejects a transcript revision when the publication carries no rows", () => {
-		expect(
-			normalizeExtensionMessageTranscript({ type: "state", state: { alphaMessagesRevision: 3 } }),
-		).toBeUndefined()
+		expect(normalizeExtensionMessageTranscript({ type: "state", state: { alphaMessagesRevision: 3 } })).toBeUndefined()
 	})
 
 	test("requires a scoped, sequenced, read-only preview without an authoritative revision", () => {
@@ -71,6 +77,83 @@ describe("extension transcript wire compatibility", () => {
 		expect(normalized?.state?.alphaMessages).toBe(messages)
 		expect(legacy.state).toEqual({ clineMessages: messages, clineMessagesSeq: 7 })
 	})
+
+	test("preserves legacy groups without an execution mode and their unknown metadata by identity", () => {
+		const agent = {
+			taskId: "child",
+			nickname: "Ada",
+			role: "explore" as const,
+			objective: "Review the transcript",
+			status: "running" as const,
+			usage: { durationMs: 5 },
+			futureField: "preserve",
+		}
+		const group = {
+			groupId: "group",
+			parentTaskId: "parent",
+			status: "running" as const,
+			createdAt: 1,
+			agents: [agent],
+			futureField: true,
+		}
+		const row: AlphaMessage = { ts: 2, type: "say", say: "subagent_group", subagentGroup: group }
+		const rows = [prompt, row]
+		const wire: ExtensionMessage = { type: "state", state: { alphaMessages: rows } }
+		expect(normalizeExtensionMessageTranscript(wire)).toBe(wire)
+		const legacy = normalizeExtensionMessageTranscript({ type: "state", state: { clineMessages: rows } })
+		expect(legacy?.state?.alphaMessages).toBe(rows)
+		const updated = normalizeExtensionMessageTranscript({ type: "messageUpdated", alphaMessage: row })
+		expect(updated?.alphaMessage).toBe(row)
+	})
+
+	test.each(["alphaMessages", "clineMessages"] as const)("drops malformed group metadata from %s", (field) => {
+		const row = { ts: 2, type: "say", say: "subagent_group", text: "Progress", futureField: true }
+		const damaged = { ...row, subagentGroup: {} }
+		const result = normalizeExtensionMessageTranscript({ type: "state", state: { [field]: [prompt, damaged] } })
+		expect(result?.state?.alphaMessages).toEqual([prompt, row])
+		expect(result?.state?.alphaMessages?.[0]).toBe(prompt)
+		expect(damaged.subagentGroup).toEqual({})
+	})
+
+	test.each([
+		["messageCreated", "alphaMessage"],
+		["messageUpdated", "clineMessage"],
+	] as const)("normalizes malformed agents and attachments in %s", (type, field) => {
+		const row = { ts: 2, type: "say", say: "subagent_group", text: "Progress" }
+		const damaged = { ...row, subagentGroup: { agents: [null] }, images: ["valid", null] }
+		const result = normalizeExtensionMessageTranscript({ type, [field]: damaged })
+		expect(result?.alphaMessage).toEqual({ ...row, images: ["valid"] })
+		expect(damaged.subagentGroup.agents).toEqual([null])
+	})
+
+	test.each(["alphaMessages", "clineMessages"] as const)(
+		"preserves chat text and legacy metadata when %s contains an invalid attachment",
+		(field) => {
+			const badAttachment = { ...prompt, ts: 2, images: "invalid", futureMetadata: { version: 42 } }
+			const messages = [prompt, badAttachment]
+			const wire = { type: "state", state: { [field]: messages } } as ExtensionMessage
+			const normalized = normalizeExtensionMessageTranscript(wire)
+			expect(normalized?.state?.alphaMessages).toEqual([
+				prompt,
+				{ ...prompt, ts: 2, futureMetadata: { version: 42 } },
+			])
+			expect(normalized?.state?.alphaMessages?.[0]).toBe(prompt)
+			expect(badAttachment.images).toBe("invalid")
+		},
+	)
+
+	test.each(["messageCreated", "messageUpdated"] as const)(
+		"retains valid attachments from a malformed %s payload",
+		(type) => {
+			const images = [null, "image-one", { value: "not a URI" }, "image-two"]
+			const wire = { type, alphaMessage: { ...prompt, images } } as ExtensionMessage
+			expect(normalizeExtensionMessageTranscript(wire)?.alphaMessage).toEqual({
+				...prompt,
+				images: ["image-one", "image-two"],
+			})
+			expect(images).toHaveLength(4)
+		},
+	)
 
 	test.each(["messageCreated", "messageUpdated"] as const)("normalizes a legacy %s publication", (type) => {
 		const normalized = normalizeExtensionMessageTranscript({ type, clineMessage: prompt, clineMessagesSeq: 3 })

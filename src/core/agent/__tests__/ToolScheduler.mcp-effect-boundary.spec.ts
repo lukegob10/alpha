@@ -269,6 +269,43 @@ describe("MCP approval preflight effect ownership", () => {
 		}
 	})
 
+	it("retains a settled MCP denial when an earlier read fails its effect-start fence", async () => {
+		const controller = new AbortController()
+		const feedback = "Skip the second read."
+		const approve = vi
+			.fn<NonNullable<ToolExecutionHost["askApproval"]>>()
+			.mockResolvedValueOnce({ response: "yesButtonClicked" })
+			.mockResolvedValueOnce({ response: "noButtonClicked", text: feedback })
+		const fixture = await createMcpReadFixture(
+			["mcp--fixture--first", "mcp--fixture--denied", "mcp--fixture--pending"],
+			controller.signal,
+			approve,
+		)
+		fixture.onEffectStart.mockRejectedValueOnce(new Error("effect-start persistence failed"))
+		try {
+			const outcome = await fixture.scheduler.run(fixture.calls)
+			const replayed = await fixture.lifecycle.journal.replay()
+
+			expect(outcome.status).toBe("failed")
+			expect(outcome.results.map(({ status }) => status)).toEqual(["error", "denied", "error"])
+			expect(approve).toHaveBeenCalledTimes(2)
+			expect(fixture.actualDispatch).not.toHaveBeenCalled()
+			expect(fixture.host.userMessageContent).toMatchObject([
+				{ tool_use_id: "read-0", is_error: true },
+				{ tool_use_id: "read-1", is_error: true, content: expect.stringContaining(feedback) },
+				{ tool_use_id: "read-2", is_error: true },
+			])
+			expect(replayed?.items.filter((item) => item.type === "tool_result").map((item) => item.status)).toEqual([
+				"error",
+				"denied",
+				"error",
+			])
+		} finally {
+			controller.abort()
+			await fixture.lifecycle.close()
+		}
+	})
+
 	it("keeps an approval preflight failure known when no MCP effect dispatched", async () => {
 		const controller = new AbortController()
 		const fixture = await createMcpReadFixture(["mcp--fixture--approval-error"], controller.signal, async () => {

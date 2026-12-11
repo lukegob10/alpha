@@ -547,6 +547,53 @@ describe("DiffViewProvider", () => {
 			expect(fs.writeFile).not.toHaveBeenCalled()
 		})
 
+		it("honors captured tool cancellation independently of the task request during write preparation", async () => {
+			const controller = new AbortController()
+			const cancellation = new Error("tool invocation cancelled")
+			const taskSignal = new AbortController().signal
+			mockTask.getTaskCancellationSignal.mockReturnValue(taskSignal)
+			vi.mocked(fs.readFile).mockImplementationOnce(async () => {
+				controller.abort(cancellation)
+				return "file content"
+			})
+
+			await expect(
+				diffViewProvider.saveDirectly(
+					"test.ts",
+					"replacement",
+					false,
+					false,
+					0,
+					{ exists: true, content: "file content" },
+					undefined,
+					controller.signal,
+				),
+			).rejects.toBe(cancellation)
+			expect(taskSignal.aborted).toBe(false)
+			expect(fs.writeFile).not.toHaveBeenCalled()
+		})
+
+		it("reports committed bytes when cancellation arrives during an already-dispatched write", async () => {
+			const controller = new AbortController()
+			vi.mocked(fs.writeFile).mockImplementationOnce(async () => {
+				controller.abort()
+			})
+
+			await expect(
+				diffViewProvider.saveDirectly(
+					"test.ts",
+					"replacement",
+					false,
+					false,
+					0,
+					{ exists: true, content: "file content" },
+					undefined,
+					controller.signal,
+				),
+			).resolves.toMatchObject({ finalContent: "replacement" })
+			expect(fs.writeFile).toHaveBeenCalledOnce()
+		})
+
 		it("reports committed bytes when the background document refresh fails", async () => {
 			vi.mocked(vscode.workspace.openTextDocument).mockRejectedValueOnce(new Error("refresh failed"))
 			const result = await diffViewProvider.saveDirectly("test.ts", "new content", false, true, 0, {

@@ -10,6 +10,7 @@ import { ExecaTerminalProcess } from "../ExecaTerminalProcess"
 import { OutputInterceptor } from "../OutputInterceptor"
 import { ShellIntegrationManager } from "../ShellIntegrationManager"
 import { Terminal } from "../Terminal"
+import { terminalOutputSuffix } from "../TerminalOutputBuffer"
 import { TerminalProcess } from "../TerminalProcess"
 import { TerminalRegistry } from "../TerminalRegistry"
 import type { AlphaTerminalCallbacks, AlphaTerminalProcess } from "../types"
@@ -279,6 +280,46 @@ describe("closed terminal output ownership", () => {
 })
 
 describe("bounded live command output", () => {
+	it("rolls small chunks into a full unread tail without copying the retained output", async () => {
+		const process = createExecaProcess()
+		const headBudget = (OUTPUT_BUFFER_BYTES - 96) / 2
+		const head = "H".repeat(headBudget)
+		const originalTail = "x".repeat(headBudget + 1024)
+		await process.append(head + originalTail)
+		const reserved = process.captureUnretrievedOutput(17)
+		const newChunks = Array.from(
+			{ length: 24 },
+			(_, index) => `${index.toString().padStart(4, "0")}🚀${"é".repeat(508)}`,
+		)
+		const copies = vi.spyOn(Buffer, "from")
+		let largeCopies = 0
+		try {
+			for (const chunk of newChunks) await process.append(chunk)
+			largeCopies = copies.mock.calls.filter(
+				([value]) => typeof value === "string" && value.length >= 65_536,
+			).length
+		} finally {
+			copies.mockRestore()
+		}
+
+		expect(largeCopies).toBe(0)
+		expect(reserved.output).toBe(head.slice(0, 17))
+		reserved.commit()
+		expect(process.retainedBytes).toBeLessThanOrEqual(OUTPUT_BUFFER_BYTES)
+		const tailInput = originalTail + newChunks.join("")
+		const tail = terminalOutputSuffix(tailInput, headBudget)
+		const omitted = Buffer.byteLength(tailInput) - Buffer.byteLength(tail)
+		expect(drain(process)).toBe(`${head.slice(17)}\n[...${omitted} bytes omitted...]\n${tail}`)
+	})
+
+	it("counts a Unicode pair split across appends without prematurely omitting output", async () => {
+		const process = createVscodeProcess()
+		const prefix = "x".repeat(OUTPUT_BUFFER_BYTES - 5)
+		await process.append(prefix + "\ud83d")
+		await process.append("\ude80x")
+		expect(drain(process)).toBe(prefix + "🚀x")
+	})
+
 	it("reclaims delivered output during a long-lived stream without losing later receipts", async () => {
 		const produced = deferred<void>()
 		const closeOutput = deferred<void>()

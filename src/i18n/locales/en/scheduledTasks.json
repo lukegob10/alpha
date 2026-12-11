@@ -1,4 +1,8 @@
 {
+	"duplicateTaskRecords": "Resolve duplicate saved task records before continuing.",
+	"duplicateRunRecords": "Resolve duplicate saved run records before continuing.",
+	"duplicateOrInvalidTaskRecords": "{{count}} invalid or duplicate scheduled task records retained for recovery",
+	"duplicateOrInvalidRunRecords": "{{count}} invalid or duplicate scheduled run records retained for recovery",
 	"profileRequired": "Select a saved profile before running this scheduled task.",
 	"profileUnavailable": "Profile “{{name}}” is missing, renamed, or could not be loaded. Select a saved profile again.",
 	"skillUnavailable": "Skill “{{name}}” is missing, unreadable, or unavailable in the scheduled workspace and mode. Select the skill again.",

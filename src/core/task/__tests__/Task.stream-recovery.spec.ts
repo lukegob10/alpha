@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { buildApiHandler, type ApiHandler } from "../../../api"
 import { getApiRequestTimeout } from "../../../api/providers/utils/timeout-config"
 import { OpenAiNativeHandler } from "../../../api/providers/openai-native"
+import { OpenAiCodexHandler } from "../../../api/providers/openai-codex"
+import { GeminiHandler } from "../../../api/providers/gemini-native"
 import { OpenAiHandler } from "../../../api/providers/openai"
 import { AnthropicHandler } from "../../../api/providers/anthropic"
 import { VsCodeLmHandler } from "../../../api/providers/vscode-lm"
@@ -28,6 +30,7 @@ import type { AgentStepSnapshot } from "../../agent/AgentStepContextBuilder"
 import { readAgentTurnEvents } from "../../agent/AgentTurnEventLog"
 import type { AgentTurnEvent } from "../../agent/AgentTurnEvents"
 import { AgentLifecycleJournal, type AgentLifecycleEventInput } from "../../agent/lifecycle/AgentLifecycleJournal"
+import { processUserContentMentions } from "../../mentions/processUserContentMentions"
 import { readApiMessages, saveApiMessages, type ApiMessage } from "../../task-persistence/apiMessages"
 import { ProviderTranscriptStoreError } from "../../task-persistence/ProviderTranscriptStore"
 import { readTaskMessages } from "../../task-persistence/taskMessages"
@@ -63,6 +66,13 @@ vi.mock("vscode", async (original) => {
 vi.mock("../../../api", async (original) => ({
 	...(await original<typeof import("../../../api")>()),
 	buildApiHandler: vi.fn(),
+}))
+vi.mock("../../../services/chatgpt/ChatGptAuthService", () => ({
+	ChatGptAuthService: {
+		getInstance: () => ({
+			authorizeRequest: async () => ({ accessToken: "fixture-token", signal: new AbortController().signal }),
+		}),
+	},
 }))
 vi.mock("../../../api/providers/utils/timeout-config", async (original) => {
 	const actual = await original<typeof import("../../../api/providers/utils/timeout-config")>()
@@ -611,6 +621,57 @@ describe("Task recovery through provider adapters", () => {
 			(await fixture.history()).filter((message) => message.agentResponseOutcome?.status === "incomplete"),
 		).toHaveLength(hasText ? 1 : 0)
 		expect(fixture.task.ask).not.toHaveBeenCalled()
+		expect(scope.isDone()).toBe(true)
+	})
+
+	it("continues from Gemini text committed before a missing finish reason", async () => {
+		const frame = (text: string, finishReason?: string) => {
+			const candidate = { content: { role: "model", parts: [{ text }] }, finishReason }
+			return `data: ${JSON.stringify({ candidates: [candidate] })}\n\n`
+		}
+		const scope = nock("https://generativelanguage.googleapis.com")
+			.post(/:streamGenerateContent/)
+			.reply(200, frame(partialText), { "Content-Type": "text/event-stream" })
+			.post(/:streamGenerateContent/)
+			.reply(200, frame("Recovered after Gemini EOF.", "STOP"), { "Content-Type": "text/event-stream" })
+		const fixture = await harness(
+			async function* () {},
+			{},
+			{ handler: new GeminiHandler({ geminiApiKey: "fixture-key" }), apiProvider: "gemini" },
+		)
+
+		await fixture.run()
+
+		expect(fixture.task.isCompleted()).toBe(true)
+		expect(fixture.createMessage).toHaveBeenCalledTimes(2)
+		expect(JSON.stringify(fixture.createMessage.mock.calls[1][1])).toContain(partialText)
+		expect(
+			(await fixture.history()).filter((message) => message.agentResponseOutcome?.status === "incomplete"),
+		).toHaveLength(1)
+		expect(scope.isDone()).toBe(true)
+	})
+
+	it.each([
+		{ message: "Request is too large.", code: "context_length_exceeded", recoverable: true },
+		{ message: "Maximum context length exceeded.", code: undefined, recoverable: true },
+		{ message: "Unsupported parameter.", code: "invalid_request_error", recoverable: false },
+	])("classifies a ChatGPT HTTP 400 for context recovery ($message)", async ({ message, code, recoverable }) => {
+		const scope = nock("https://api.openai.com")
+			.post("/v1/responses")
+			.reply(400, { error: { message, code } })
+		if (recoverable) scope.post("/v1/responses").reply(200, nativeAnswer, { "Content-Type": "text/event-stream" })
+		const fixture = await harness(
+			async function* () {},
+			{},
+			{ handler: new OpenAiCodexHandler({ apiModelId: "gpt-6.1-sol" }), apiProvider: "openai-codex" },
+		)
+		const compact = vi.spyOn(fixture.hooks, "handleContextWindowExceededError").mockResolvedValue(undefined)
+
+		await fixture.run()
+
+		expect(compact).toHaveBeenCalledTimes(recoverable ? 1 : 0)
+		expect(fixture.createMessage).toHaveBeenCalledTimes(recoverable ? 2 : 1)
+		expect(fixture.task.isCompleted()).toBe(recoverable)
 		expect(scope.isDone()).toBe(true)
 	})
 
@@ -1240,11 +1301,12 @@ describe("Task canonical response admission", () => {
 		},
 	)
 
-	it.each(["no-output", "empty-final"] as const)(
+	it.each(["no-output", "empty-final", "whitespace"] as const)(
 		"commits an authoritative successful %s response without retry",
 		async (kind) => {
 			const fixture = await harness(async function* () {
 				if (kind === "empty-final") yield { type: "text", text: "", id: "empty-final", phase: "final_answer" }
+				if (kind === "whitespace") yield { type: "text", text: " \n\t" }
 				yield { type: "usage", inputTokens: 10, outputTokens: 0 }
 				yield createApiStreamOutcome({ status: "completed", requiresContinuation: false })
 			})
@@ -1285,6 +1347,56 @@ describe("Task canonical response admission", () => {
 			expect(fixture.events.filter((event) => event.type === "retry")).toHaveLength(0)
 		},
 	)
+
+	it.each(["host EOF", "provider stop without a continuation flag"] as const)(
+		"pauses after whitespace-only text at %s without sampling a synthetic instruction",
+		async (boundary) => {
+			const fixture = await harness(async function* (attempt) {
+				yield { type: "text", text: attempt === 1 ? " \n\t" : "Unexpected follow-up answer." }
+				if (boundary !== "host EOF") yield createApiStreamOutcome({ status: "completed" })
+			})
+			if (boundary === "host EOF")
+				Object.defineProperty(fixture.original, "streamCapabilities", { value: { cancellation: true } })
+			fixture.live.autoApprovalEnabled = true
+
+			await fixture.run()
+
+			expect(fixture.createMessage).toHaveBeenCalledOnce()
+			expect(fixture.task.ask).toHaveBeenCalledWith("resume_task")
+			expect(fixture.task.finalizeTaskCompletion).not.toHaveBeenCalled()
+			expect(fixture.events.filter((event) => event.type === "turn_incomplete")).toHaveLength(1)
+			expect(fixture.events.filter((event) => event.type === "retry")).toHaveLength(0)
+		},
+	)
+
+	it("sends the actual steer after visible text without adding a no-tool instruction", async () => {
+		const guidance = "Include the exact line number."
+		const fixture = await harness(async function* (attempt) {
+			yield { type: "text", text: attempt === 1 ? "I found the cause." : "The cause is on line 21." }
+			yield createApiStreamOutcome({ status: "completed", requiresContinuation: false })
+		})
+		const publish = fixture.provider.publishAgentLifecycleEvent
+		let steered = false
+		vi.spyOn(fixture.provider, "publishAgentLifecycleEvent").mockImplementation(async (event, options) => {
+			const published = await publish(event, options)
+			if (!steered && event.type === "step_status_changed") {
+				steered = true
+				await fixture.task.steerUserMessage(guidance)
+			}
+			return published
+		})
+
+		await fixture.run()
+
+		expect(fixture.createMessage).toHaveBeenCalledTimes(2)
+		const followUp = fixture.createMessage.mock.calls[1][1]
+		const userMessages = followUp.filter((message) => message.role === "user")
+		expect(userMessages).toHaveLength(2)
+		expect(userMessages[1].content).toEqual([
+			{ type: "text", text: `<user_message>\n${guidance}\n</user_message>` },
+		])
+		expect(fixture.task.finalizeTaskCompletion).toHaveBeenCalledOnce()
+	})
 
 	it("keeps a genuinely empty completed response on the existing bounded retry path", async () => {
 		const fixture = await harness(async function* (attempt) {
@@ -1686,7 +1798,10 @@ describe("Task committed partial stream recovery", () => {
 
 	it.each(
 		(["throw", "EOF"] as const).flatMap((boundary) =>
-			(["none", "identified", "anonymous"] as const).map((trailing) => ({ boundary, trailing })),
+			(["none", "identified", "anonymous", "unmatched index", "closed index"] as const).map((trailing) => ({
+				boundary,
+				trailing,
+			})),
 		),
 	)(
 		"settles a completed read once after $boundary with $trailing trailing intent",
@@ -1700,14 +1815,17 @@ describe("Task committed partial stream recovery", () => {
 				}
 				yield { type: "text", text: partialText }
 				yield {
-					type: "tool_call",
+					type: "tool_call_partial",
+					index: 0,
 					id: "early-read",
 					name: "exec_command",
-					arguments: '{"cmd":"git status --short"}',
 				}
+				yield { type: "tool_call_partial", index: 0, arguments: '{"cmd":"git status --short"}' }
 				yield { type: "tool_call_end", id: "early-read" }
 				await fixture.effectSettled
-				if (trailing !== "none") {
+				if (trailing === "unmatched index" || trailing === "closed index") {
+					yield { type: "tool_call_partial", index: trailing === "closed index" ? 0 : 1, arguments: "{}" }
+				} else if (trailing !== "none") {
 					yield {
 						type: "tool_call_start",
 						id: trailing === "identified" ? "unfinished-after-read" : "",
@@ -1724,7 +1842,11 @@ describe("Task committed partial stream recovery", () => {
 				Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_result") : [],
 			)
 			expect(results).toEqual([
-				expect.objectContaining({ tool_use_id: "early-read", is_error: false, content: "read completed" }),
+				expect.objectContaining({
+					tool_use_id: "early-read",
+					is_error: trailing === "closed index",
+					content: trailing === "closed index" ? expect.stringContaining("withheld") : "read completed",
+				}),
 			])
 			if (trailing === "none") {
 				const continuation = fixture.createMessage.mock.calls[1]![1]
@@ -2614,6 +2736,42 @@ describe("Task omitted-read repair ownership", () => {
 })
 
 describe("Task real captured request ownership", () => {
+	describe.each([
+		{ input: "architect", sampled: "code", live: "code", status: "success" },
+		{ input: "code", sampled: "architect", live: "code", status: "denied" },
+		{ input: "code", sampled: "code", live: "architect", status: "denied" },
+	])("mode captured after input preparation ($input → $sampled, live $live)", ({ input, sampled, live, status }) => {
+		it.each([
+			{ name: "exec_command", args: { cmd: "git status --short" } },
+			{ name: "apply_patch", args: { patch: "*** Begin Patch\n*** Add File: note.txt\n+done\n*** End Patch" } },
+		])("dispatches $name under the sampled mode", async ({ name, args }) => {
+			const fixture = await harness(async function* (attempt, task) {
+				if (attempt === 1) {
+					task.setTaskMode(live)
+					yield { type: "tool_call", id: "captured-mode", name, arguments: JSON.stringify(args) }
+					yield { type: "tool_call_end", id: "captured-mode" }
+				} else {
+					yield { type: "text", text: "The requested work is complete." }
+				}
+				yield createApiStreamOutcome({ status: "completed", semanticOutputObserved: true })
+			})
+			vi.mocked(fixture.task.getTaskMode).mockRestore()
+			fixture.task.setTaskMode(input)
+			vi.mocked(processUserContentMentions).mockImplementationOnce(async ({ currentMode, userContent }) => {
+				expect(currentMode).toBe(input)
+				fixture.task.setTaskMode(sampled)
+				return { content: userContent }
+			})
+
+			await fixture.run()
+			expect(fixture.snapshots[0].context.mode.slug).toBe(sampled)
+			expect(fixture.events).toContainEqual(
+				expect.objectContaining({ type: "tool_result", callId: "captured-mode", status }),
+			)
+			expect(fixture.effect).toHaveBeenCalledTimes(status === "success" ? 1 : 0)
+		})
+	})
+
 	it("completes ordinary text with the installed captured surface and one durable assistant boundary", async () => {
 		const fixture = await harness(async function* (_attempt, task) {
 			expect(task["currentTaskToolSurface"]).toBe(task["currentAgentStep"]?.surface)
@@ -2637,6 +2795,57 @@ describe("Task real captured request ownership", () => {
 		expect((await fixture.journal.replay())?.status).toBe("completed")
 		expect(fixture.capturedRequests[0].hasRetainedRequest?.()).toBe(false)
 	})
+
+	it.each(["Stop", "steering"] as const)(
+		"interrupts held mention preparation for %s before provider dispatch",
+		async (action) => {
+			const fixture = await harness(async function* () {
+				yield { type: "text", text: "Completed with the updated input." }
+				yield createApiStreamOutcome({ status: "completed", semanticOutputObserved: true })
+			})
+			const entered = deferred()
+			const release = deferred()
+			let preparationSignal: AbortSignal | undefined
+			vi.mocked(processUserContentMentions).mockImplementationOnce(async ({ signal, userContent }) => {
+				preparationSignal = signal
+				entered.resolve()
+				await release.promise
+				signal?.throwIfAborted()
+				return { content: userContent }
+			})
+			const running = fixture.run()
+			let stopped: ReturnType<Task["beginTaskCancellation"]> | undefined
+			try {
+				expect(await Promise.race([entered.promise.then(() => true), running.then(() => false)])).toBe(true)
+				expect(fixture.task.currentRequestAbortController).toBeUndefined()
+				expect(preparationSignal?.aborted).toBe(false)
+				if (action === "Stop") stopped = fixture.task.beginTaskCancellation(true)
+				else await fixture.task.steerUserMessage("Use the updated direction.")
+
+				expect(preparationSignal?.aborted).toBe(true)
+				expect(fixture.createMessage).not.toHaveBeenCalled()
+				release.resolve()
+				await running
+				await stopped?.termination
+
+				if (action === "Stop") {
+					expect(fixture.createMessage).not.toHaveBeenCalled()
+					return
+				}
+
+				expect(fixture.createMessage).toHaveBeenCalledOnce()
+				const userMessages = (await fixture.history()).filter((message) => message.role === "user")
+				expect(userMessages.map(({ content }) => JSON.stringify(content))).toEqual([
+					expect.stringContaining("Finish the answer safely."),
+					expect.stringContaining("Use the updated direction."),
+				])
+				expect(fixture.task.isCompleted()).toBe(true)
+			} finally {
+				release.resolve()
+				await running.catch(() => undefined)
+			}
+		},
+	)
 
 	it.each(["deadline exhaustion", "replacement"] as const)(
 		"settles a real held lifecycle preflight after %s without inventing a new owner",

@@ -1,5 +1,6 @@
 import { t } from "../../../i18n"
 import { serializeError } from "serialize-error"
+import { getEmbeddingStatus } from "./embedding-retry"
 
 /**
  * HTTP error interface for embedder errors
@@ -41,30 +42,20 @@ export function getErrorMessageForStatus(status: number | undefined, _embedderTy
 	}
 }
 
-/**
- * Extracts status code from various error formats
- */
+function getDiagnosticStatus(error: any): number | undefined {
+	// Diagnostics historically prefer an explicit HTTP response status over an SDK error code.
+	const explicitStatus = error?.status || error?.response?.status
+	return explicitStatus
+		? (getEmbeddingStatus({ status: explicitStatus }) ?? explicitStatus)
+		: getEmbeddingStatus(error)
+}
+
 export function extractStatusCode(error: any): number | undefined {
-	// Direct status property
-	if (error?.status) return error.status
+	const status = getDiagnosticStatus(error)
+	if (status !== undefined) return status
 
-	// Response status property
-	if (error?.response?.status) return error.response.status
-
-	// Extract from error message (e.g., "HTTP 404: Not Found")
-	if (error?.message) {
-		const match = error.message.match(/HTTP (\d+):/)
-		if (match) {
-			return parseInt(match[1], 10)
-		}
-	}
-
-	// Use serialize-error as fallback for complex objects
-	const serialized = serializeError(error)
-	if (serialized?.status) return serialized.status
-	if (serialized?.response?.status) return serialized.response.status
-
-	return undefined
+	const match = typeof error?.message === "string" && error.message.match(/HTTP (\d+):/)
+	return match ? Number(match[1]) : getDiagnosticStatus(serializeError(error))
 }
 
 /**

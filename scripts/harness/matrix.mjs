@@ -24,6 +24,12 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000
 const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)
 const unavailableLayers = new Set([9, 10, 11, 12, 13, 14])
 
+function reportObservationTime(report) {
+	// An interrupted run only recorded its start. A completed retry can supersede it.
+	const time = Date.parse(report.finishedAt ?? report.startedAt)
+	return Number.isFinite(time) ? time : Infinity
+}
+
 export function admitHarnessReport(
 	report,
 	{ source, node, pnpm, now = Date.now(), strict = false, expectedInventories, outcomeBuild },
@@ -388,7 +394,7 @@ export async function buildEvidenceMatrix({
 			}))
 			.sort(
 				(a, b) =>
-					(Date.parse(b.report.finishedAt) || Infinity) - (Date.parse(a.report.finishedAt) || Infinity) ||
+					reportObservationTime(b.report) - reportObservationTime(a.report) ||
 					Number(a.admission.state === "executed-pass") - Number(b.admission.state === "executed-pass") ||
 					String(a.report.id ?? "").localeCompare(String(b.report.id ?? "")),
 			)

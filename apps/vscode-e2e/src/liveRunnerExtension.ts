@@ -5,6 +5,7 @@ import { assertRunnerAncestry } from "./hostOwnership"
 import { assertOwnedTestRoot } from "./testProfile"
 import { requireEvidenceRun } from "./evidence/paths"
 import {
+	supportsDevelopmentSidecarProvider,
 	validateLiveHostExpected,
 	writeLiveHostReceipt,
 	type LiveHostExpected,
@@ -72,7 +73,10 @@ export function activate(context: ExtensionContext): void {
 					if (
 						env.ALPHA_E2E_LAUNCH_KIND !== "development-sidecar" ||
 						context.extensionMode !== vscode.ExtensionMode.Development ||
-						!["live-copilot", "scripted"].includes(env.ALPHA_E2E_PROVIDER_MODE ?? "") ||
+						!supportsDevelopmentSidecarProvider(
+							env.ALPHA_E2E_PROVIDER_MODE,
+							env.ALPHA_E2E_INSTALLED_EXTENSION_DIR,
+						) ||
 						![artifactsDir, profileDir, workspace].every((value) => path.isAbsolute(value)) ||
 						path.resolve(env.ALPHA_E2E_SHARED_DATA_DIR ?? "") !==
 							path.join(profileDir, expected.actualVSCodeVersion, "shared-data")

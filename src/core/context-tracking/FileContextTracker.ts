@@ -3,10 +3,15 @@ import * as path from "path"
 import * as vscode from "vscode"
 import { getTaskDirectoryPath } from "../../utils/storage"
 import { GlobalFileNames } from "../../shared/globalFileNames"
-import { fileExistsAtPath } from "../../utils/fs"
+import { arePathsEqual } from "../../utils/path"
 import fs from "fs/promises"
 import { ContextProxy } from "../config/ContextProxy"
-import type { FileMetadataEntry, RecordSource, TaskMetadata } from "./FileContextTrackerTypes"
+import {
+	fileMetadataEntrySchema,
+	type FileMetadataEntry,
+	type RecordSource,
+	type TaskMetadata,
+} from "./FileContextTrackerTypes"
 import { AlphaProvider } from "../webview/AlphaProvider"
 
 export interface RecentlyModifiedFilesReceipt {
@@ -61,14 +66,18 @@ export class FileContextTracker {
 
 		// Create a file system watcher for this specific file
 		const fileUri = vscode.Uri.file(path.resolve(this.cwd, filePath))
+		const filename = path.basename(fileUri.fsPath)
+		// RelativePattern trims whitespace and treats glob metacharacters as syntax.
+		const pattern = filename.trim() !== filename || /[?*[\]{}]/.test(filename) ? "*" : filename
 		const watcher = vscode.workspace.createFileSystemWatcher(
-			new vscode.RelativePattern(path.dirname(fileUri.fsPath), path.basename(fileUri.fsPath)),
+			new vscode.RelativePattern(path.dirname(fileUri.fsPath), pattern),
 		)
 		this.fileWatchers.set(filePath, watcher)
 
 		// Deletion and recreation invalidate previously read content as well.
-		const onFileEvent = () => {
+		const onFileEvent = (uri: vscode.Uri) => {
 			if (this.disposed || this.fileWatchers.get(filePath) !== watcher) return
+			if (uri.scheme !== "file" || !arePathsEqual(uri.fsPath, fileUri.fsPath)) return
 
 			// A watcher event has no writer identity. Conservatively retain it rather than
 			// letting an unmatched Alpha-write marker acknowledge an external change.
@@ -113,18 +122,33 @@ export class FileContextTracker {
 	}
 
 	// Gets task metadata from storage
-	async getTaskMetadata(taskId: string): Promise<TaskMetadata> {
-		const globalStoragePath = this.getContextProxy()?.globalStorageUri.fsPath ?? ""
+	async getTaskMetadata(taskId: string): Promise<{ files_in_context: unknown[] }> {
+		const globalStoragePath = this.getContextProxy()?.globalStorageUri.fsPath
+		if (!globalStoragePath) throw new Error("Task metadata storage is unavailable")
 		const taskDir = await getTaskDirectoryPath(globalStoragePath, taskId)
 		const filePath = path.join(taskDir, GlobalFileNames.taskMetadata)
+		let contents: string
 		try {
-			if (await fileExistsAtPath(filePath)) {
-				return JSON.parse(await fs.readFile(filePath, "utf8"))
-			}
+			contents = await fs.readFile(filePath, "utf8")
 		} catch (error) {
-			console.error("Failed to read task metadata:", error)
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { files_in_context: [] }
+			throw error
 		}
-		return { files_in_context: [] }
+		let value: unknown
+		try {
+			value = JSON.parse(contents)
+		} catch {
+			throw new Error("Task file-context metadata is invalid")
+		}
+		if (
+			!value ||
+			typeof value !== "object" ||
+			!("files_in_context" in value) ||
+			!Array.isArray(value.files_in_context)
+		) {
+			throw new Error("Task file-context metadata is invalid")
+		}
+		return { ...value, files_in_context: value.files_in_context }
 	}
 
 	// Saves task metadata to storage
@@ -178,6 +202,8 @@ export class FileContextTracker {
 			let latestEdit: number | null = null
 			let latestUserEdit: number | null = null
 			for (const entry of metadata.files_in_context) {
+				// A writer must be able to account for every record before replacing the file.
+				if (!isFileMetadataEntry(entry)) throw new Error("Task file-context record is invalid")
 				if (entry.path !== filePath) {
 					otherEntries.push(entry)
 					continue
@@ -189,6 +215,7 @@ export class FileContextTracker {
 				const key = metadataSourceKey(entry)
 				const previous = entriesBySource.get(key)
 				entriesBySource.set(key, {
+					...previous,
 					...entry,
 					record_state: "stale",
 					alpha_read_date: latestTimestamp(previous?.alpha_read_date, entry.alpha_read_date),
@@ -239,8 +266,10 @@ export class FileContextTracker {
 				alpha_edit_date: latestTimestamp(previous?.alpha_edit_date, newEntry.alpha_edit_date),
 				user_edit_date: latestTimestamp(previous?.user_edit_date, newEntry.user_edit_date),
 			})
-			metadata.files_in_context = [...otherEntries, ...entriesBySource.values()]
-			await this.saveTaskMetadata(taskId, metadata)
+			await this.saveTaskMetadata(taskId, {
+				...metadata,
+				files_in_context: [...otherEntries, ...entriesBySource.values()],
+			})
 		} catch (error) {
 			console.error("Failed to add file to metadata:", error)
 		}
@@ -255,7 +284,14 @@ export class FileContextTracker {
 		const { files_in_context: entries } = await this.getTaskMetadata(this.taskId)
 		if (this.disposed || !Array.isArray(entries)) return
 		for (const entry of entries) {
-			if (entry?.record_state === "active" && typeof entry.path === "string") {
+			if (
+				entry &&
+				typeof entry === "object" &&
+				"record_state" in entry &&
+				entry.record_state === "active" &&
+				"path" in entry &&
+				typeof entry.path === "string"
+			) {
 				this.markRecentlyModifiedFile(entry.path)
 			}
 		}
@@ -324,7 +360,8 @@ export class FileContextTracker {
 		try {
 			const metadata = await this.getTaskMetadata(this.taskId)
 
-			const readEntries = metadata.files_in_context.filter((entry) => {
+			const readEntries = metadata.files_in_context.filter((entry): entry is FileMetadataEntry => {
+				if (!isFileMetadataEntry(entry)) return false
 				// Only include files that were read by Alpha (not user edits)
 				const isReadByAlpha = entry.record_source === "read_tool" || entry.record_source === "file_mentioned"
 				if (!isReadByAlpha) {
@@ -385,6 +422,10 @@ export class FileContextTracker {
 			await this.metadataUpdateQueue
 		}
 	}
+}
+
+function isFileMetadataEntry(entry: unknown): entry is FileMetadataEntry {
+	return fileMetadataEntrySchema.safeParse(entry).success
 }
 
 function latestTimestamp(first: number | null | undefined, second: number | null | undefined): number | null {

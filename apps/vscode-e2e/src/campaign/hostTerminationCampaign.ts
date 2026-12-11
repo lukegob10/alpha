@@ -127,9 +127,9 @@ const readPhaseReceipt = async (artifactsDir: string, name: string): Promise<Rec
 }
 
 /**
- * Owns an external stream/process fixture while two ordinary runExtensionTests
- * launches reuse one persistent profile. The first host closes its own window
- * after recording ready evidence; the second host verifies durable interruption.
+ * VS Code 1.141.0 uses in-memory storage under extensionTestsPath. Both phases
+ * use the development sidecar so recovered tasks can reopen their saved provider
+ * profile. The sidecar closes each window after publishing the suite receipt.
  */
 export async function runHostTerminationCampaign(options: {
 	fixtureRoot: string
@@ -170,30 +170,40 @@ export async function runHostTerminationCampaign(options: {
 			const runId = `managed-agent-termination-${phase}`
 			const timeout = AbortSignal.timeout(150_000)
 			const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
-			const result = await runExtensionTests({
-				signal,
-				retainEvidenceForCampaign: true,
-				providerMode: "scripted",
-				vscodeVersion: options.host.version,
-				vscodeExecutablePath: options.host.executable,
-				initializeProfile: false,
-				profileDir,
-				workspace,
-				artifactsDir,
-				runId,
-				scenarioId: "managed-agent-orderly-termination",
-				testFile: "managed-agents.termination.test",
-				extensionTestsEnv: {
-					ALPHA_E2E_TERMINATION_PHASE: phase,
-					ALPHA_E2E_TERMINATION_STREAM_URL: streamFixture.url,
-					ALPHA_E2E_TERMINATION_PROCESS_COMMAND: processFixtureValue.command,
-					ALPHA_E2E_TERMINATION_PROCESS_STATE: processFixtureValue.statePath,
-					ALPHA_E2E_TERMINATION_READY_PATH: readyPath,
+			const result = await runExtensionTests(
+				{
+					signal,
+					retainEvidenceForCampaign: true,
+					providerMode: "scripted",
+					vscodeVersion: options.host.version,
+					vscodeExecutablePath: options.host.executable,
+					initializeProfile: false,
+					profileDir,
+					workspace,
+					artifactsDir,
+					runId,
+					scenarioId: "managed-agent-orderly-termination",
+					testFile: "managed-agents.termination.test",
+					requireAllTests: true,
+					extensionTestsEnv: {
+						ALPHA_E2E_TERMINATION_PHASE: phase,
+						ALPHA_E2E_TERMINATION_STREAM_URL: streamFixture.url,
+						ALPHA_E2E_TERMINATION_PROCESS_COMMAND: processFixtureValue.command,
+						ALPHA_E2E_TERMINATION_PROCESS_STATE: processFixtureValue.statePath,
+						ALPHA_E2E_TERMINATION_READY_PATH: readyPath,
+					},
 				},
-			})
+				{ launchKind: "development-sidecar" },
+			)
 			report.runs.push(result)
+			if (phase === "prepare") report.prepareHostStatus = result.status
+			else report.recoverHostStatus = result.status
 			assert.equal(signal.aborted, false, `${phase} host run exceeded its 150 second bound`)
 			assertHostRun(result, options.host.version)
+			assert.equal(result.launchKind, "development-sidecar")
+			assert.equal(result.completionStatus, "passed")
+			assert.equal(result.status, "passed")
+			assert.equal(result.exitCode, 0)
 			assert.equal(result.runId, runId)
 			assert.equal(result.captureComplete, true)
 			await requireHeldRetentionReceipt(result.artifactsDir, runId, result.retentionResultPath)
@@ -201,7 +211,6 @@ export async function runHostTerminationCampaign(options: {
 		}
 
 		const prepare = await runPhase("prepare")
-		report.prepareHostStatus = prepare.status
 		assert.equal(hostPidsGone(prepare), true)
 		const ready = await readJson(readyPath)
 		assert.ok(ready && typeof ready === "object" && !Array.isArray(ready))
@@ -237,9 +246,6 @@ export async function runHostTerminationCampaign(options: {
 		report.processTreeDead = true
 
 		const recover = await runPhase("recover")
-		report.recoverHostStatus = recover.status
-		assert.equal(recover.status, "passed")
-		assert.equal(recover.exitCode, 0)
 		const recoveryReceipt = await readPhaseReceipt(recover.artifactsDir, "managed-agent-termination-recover.json")
 		assert.equal(recoveryReceipt.runId, recover.runId)
 		assert.equal(recoveryReceipt.hostVersion, options.host.version)

@@ -11,6 +11,7 @@ import process from "node:process"
 import { TextDecoder } from "node:util"
 
 import { lanceDbBindingForTarget } from "../src/lancedb-native.mjs"
+import treeSitterGrammars from "../src/services/tree-sitter/grammars.json" with { type: "json" }
 import { assertExtensionBuildSource, extensionBuildProvenancePath } from "./extension-build-provenance.mjs"
 
 const archiveArgument = process.argv[2]
@@ -127,6 +128,7 @@ const requiredEntries = [
 	"extension/assets/skills/alpha-tickets/SKILL.md",
 	"extension/assets/skills/alpha-tickets/agents/openai.yaml",
 	"extension/assets/skills/debug/SKILL.md",
+	"extension/assets/skills/mermaid-design/SKILL.md",
 	"extension/assets/skills/review-agent/SKILL.md",
 	"extension/assets/skills/review-agent/agents/openai.yaml",
 	"extension/assets/skills/rich-documents/SKILL.md",
@@ -147,13 +149,25 @@ const requiredEntries = [
 	"extension/webview-ui/build/html-document/viewer.css",
 	"extension/package.nls.json",
 	"extension/dist/extension.js",
+	"extension/dist/bin/esbuild",
+	"extension/dist/esbuild.wasm",
+	"extension/dist/wasm_exec_node.js",
+	"extension/dist/wasm_exec.js",
+	"extension/dist/tree-sitter.wasm",
+	...Object.values(treeSitterGrammars).map((file) => `extension/dist/${file}`),
+	"extension/dist/tiktoken_bg.wasm",
+	"extension/dist/workers/countTokens.js",
+	"extension/dist/workers/tiktoken_bg.wasm",
 	"extension/dist/workers/sanitizeDocument.js",
 	"extension/dist/workers/validateImage.js",
 	"extension/dist/workers/searchCommandOutput.js",
+	"extension/dist/workers/formatPatchPreview.js",
+	"extension/dist/workers/modeShareYaml.js",
 	"extension/dist/workers/magick.wasm",
 	"extension/dist/workers/magick-LICENSE",
 	"extension/dist/workers/magick-NOTICE",
 	"extension/webview-ui/audio/celebration.wav",
+	"extension/webview-ui/build/assets/index.css",
 	"extension/webview-ui/build/assets/index.js",
 	"extension/assets/codicons/codicon.ttf",
 	"extension/assets/vscode-material-icons/icons/3d.svg",

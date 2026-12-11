@@ -62,12 +62,13 @@ function fixture() {
 			callbacks.pushToolResult("Read " + call.id)
 		},
 	})
-	const run = (id: string, signal?: AbortSignal) =>
+	const run = (id: string, signal?: AbortSignal, admissionSignal?: AbortSignal) =>
 		new ToolScheduler({
 			executionHost: { ...host, taskFacade: host as unknown as Task },
 			registry,
 			mode: "code",
 			signal,
+			admissionSignal,
 			preserveAbortedResults: true,
 			validateCall: () => undefined,
 		}).run([{ type: "tool_call", id, name: "read_file", arguments: { path: id + ".txt" } }])
@@ -104,12 +105,13 @@ describe("approvals across streamed-read schedulers", () => {
 		expect(f.host.userMessageContent).toHaveLength(2)
 	})
 
-	it("cancels a queued scheduler without waiting for another scheduler's active approval", async () => {
+	it.each(["stop", "steer"] as const)("releases a queued approval on %s", async (action) => {
 		const f = fixture()
 		const first = f.run("first")
 		await f.firstApproval.promise
 		const cancellation = new AbortController()
-		const second = f.run("second", cancellation.signal)
+		const second =
+			action === "stop" ? f.run("second", cancellation.signal) : f.run("second", undefined, cancellation.signal)
 		await f.secondQueued.promise
 		cancellation.abort()
 		try {

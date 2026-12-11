@@ -72,6 +72,7 @@ describe("mode-validator", () => {
 					"list_archived_threads",
 					"read_thread",
 					"wait_threads",
+					"create_thread",
 				]
 				architectTools.forEach((tool) => {
 					expect(isToolAllowedForMode(tool, architectMode, [])).toBe(true)
@@ -94,7 +95,6 @@ describe("mode-validator", () => {
 					"send_task_message",
 					"steer_task",
 					"stop_task",
-					"create_thread",
 					"fork_thread",
 					"send_message_to_thread",
 					"set_thread_title",

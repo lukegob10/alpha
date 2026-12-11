@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event"
 import type {
 	SkillMetadata,
 	ScheduledTask,
+	ScheduledTaskRun,
 	TaskReasoningPreference,
 	TaskReasoningState,
 	WebviewMessage,
@@ -173,6 +174,47 @@ describe("scheduled task setup", () => {
 		vi.mocked(useExtensionState).mockImplementation(() => state)
 	})
 
+	it("opens the exact older run from a Review notification when its history arrives", () => {
+		const newerRuns = Array.from(
+			{ length: 20 },
+			(_, index): ScheduledTaskRun => ({
+				id: `recent-${index}`,
+				taskId: saved.id,
+				status: "succeeded",
+				trigger: "schedule",
+				scheduledFor: 100 - index,
+				prompt: saved.prompt,
+				summary: `Recent run ${index + 1}`,
+			}),
+		)
+		const olderRun = {
+			...newerRuns[0],
+			id: "reviewed-run",
+			scheduledFor: 1,
+			summary: "Older run requested by Review",
+			output: "Original command output",
+		}
+		state.scheduledTasks = [{ ...saved, apiConfig }]
+		state.scheduledTaskRuns = newerRuns
+		const onDone = () => {}
+		const { rerender } = render(<ScheduledTasksView onDone={onDone} target={{ taskId: saved.id }} />)
+		input("Name", "Unsaved schedule edit")
+		const target = { taskId: saved.id, runId: olderRun.id }
+		rerender(<ScheduledTasksView onDone={onDone} target={target} />)
+		expect(screen.queryByText(olderRun.output)).not.toBeInTheDocument()
+
+		state.scheduledTaskRuns = [...newerRuns, olderRun]
+		rerender(<ScheduledTasksView onDone={onDone} target={target} />)
+		const output = screen.getByText(olderRun.output)
+		expect(output.closest("details")).toHaveAttribute("open")
+		expect(output).toBeVisible()
+		expect(screen.getAllByText("Recent run 1")[0].closest("details")).not.toHaveAttribute("open")
+		expect(screen.getByLabelText("Name")).toHaveValue("Unsaved schedule edit")
+
+		rerender(<ScheduledTasksView onDone={onDone} target={{ taskId: saved.id }} />)
+		expect(screen.queryByText(olderRun.output)).not.toBeInTheDocument()
+	})
+
 	it("saves a prompt without a skill on an explicitly selected profile", () => {
 		render(<ScheduledTasksView onDone={() => {}} />)
 		input("Name", "Prompt review")
@@ -274,6 +316,48 @@ describe("scheduled task setup", () => {
 		expect(screen.queryByRole("button", { name: "Run Now" })).not.toBeInTheDocument()
 		expect(screen.getByLabelText("Name")).toHaveValue("")
 		expect(screen.getByRole("button", { name: "Create" })).toBeDisabled()
+	})
+
+	it("uses the revision the form was opened with and retains edits after a conflict", () => {
+		const task = { ...saved, apiConfig, setupRevision: 3 }
+		state.scheduledTasks = [task]
+		const onDone = () => {}
+		const { rerender } = render(<ScheduledTasksView onDone={onDone} />)
+		input("Name", "My unsaved edit")
+		const latest = { ...task, name: "Other window's edit", setupRevision: 4 }
+		state.scheduledTasks = [latest]
+		rerender(<ScheduledTasksView onDone={onDone} />)
+		const save = screen.getByRole("button", { name: "Save" })
+		fireEvent.click(save)
+		const first = messages().at(-1)
+		expect(first).toMatchObject({
+			type: "updateScheduledTask",
+			scheduledTaskId: task.id,
+			scheduledTaskEditRequest: { setupRevision: 3 },
+			scheduledTaskUpdate: { name: "My unsaved edit" },
+		})
+		expect(save).toBeDisabled()
+		act(() => {
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					data: {
+						type: "scheduledTaskEditResult",
+						scheduledTaskEditResult: {
+							requestId: first?.scheduledTaskEditRequest?.requestId,
+							status: "error",
+							error: "conflict",
+						},
+					},
+				}),
+			)
+		})
+		expect(screen.getByRole("alert")).toHaveTextContent(labels.editErrors.conflict)
+		expect(screen.getByLabelText("Name")).toHaveValue("My unsaved edit")
+		fireEvent.click(screen.getByRole("button", { name: /Other window's edit/ }))
+		expect(screen.getByLabelText("Name")).toHaveValue(latest.name)
+		input("Name", "My reapplied edit")
+		fireEvent.click(save)
+		expect(messages().at(-1)?.scheduledTaskEditRequest?.setupRevision).toBe(4)
 	})
 
 	it("retries the immutable creation after timeout and ignores its late acknowledgement after New Task", () => {

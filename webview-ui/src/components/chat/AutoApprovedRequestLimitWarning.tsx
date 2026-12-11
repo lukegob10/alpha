@@ -1,5 +1,6 @@
 import React, { memo, useState } from "react"
 import { Trans } from "react-i18next"
+import { z } from "zod"
 
 import type { AlphaMessage } from "@alpha-code/types"
 
@@ -11,15 +12,26 @@ type AutoApprovedRequestLimitWarningProps = {
 	message: AlphaMessage
 }
 
+const approvalLimitSchema = z.object({
+	count: z.union([z.number().nonnegative(), z.string().regex(/^\d+(?:\.\d+)?$/)]),
+	type: z.enum(["requests", "cost"]).default("requests"),
+})
+
 export const AutoApprovedRequestLimitWarning = memo(({ message }: AutoApprovedRequestLimitWarningProps) => {
 	const [buttonClicked, setButtonClicked] = useState(false)
 	const { currentTaskId } = useShellState()
-	const { count, type = "requests" } = JSON.parse(message.text ?? "{}")
+	if (buttonClicked || !message.text) return null
 
-	if (buttonClicked) {
+	let payload: unknown
+	try {
+		payload = JSON.parse(message.text)
+	} catch {
 		return null
 	}
+	const parsed = approvalLimitSchema.safeParse(payload)
+	if (!parsed.success) return null
 
+	const { count, type } = parsed.data
 	const isCostLimit = type === "cost"
 	const titleKey = isCostLimit
 		? "ask.autoApprovedCostLimitReached.title"

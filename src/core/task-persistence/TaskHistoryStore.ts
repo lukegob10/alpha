@@ -17,6 +17,7 @@ import {
 	getStorageBasePath,
 	resolveExistingTaskDirectoryInStorage,
 	resolveExistingTaskDirectoryPathReadOnly,
+	resolveTaskDirectoryPath,
 } from "../../utils/storage"
 import { atomicReplaceRetryDelay, withFileLock } from "./atomicWrite"
 
@@ -44,6 +45,15 @@ function workspaceKey(workspace: string): string {
 function isStoredHistoryItem(value: unknown): value is HistoryItem {
 	// Validate known fields while retaining legacy modes and unknown metadata in the stored representation.
 	return historyItemSchema.safeParse(value).success
+}
+
+function isTaskStorageIdentity(storageBasePath: string, taskId: string): boolean {
+	try {
+		resolveTaskDirectoryPath(storageBasePath, taskId)
+		return true
+	} catch {
+		return false
+	}
 }
 
 export class TaskRenameError extends Error {
@@ -190,26 +200,29 @@ export class TaskHistoryStore {
 		return this.cache.get(taskId)
 	}
 
-	/** Opening a saved view may race a deletion or read metadata newer than the list cache. */
+	/** Resolve exact saved metadata without creating directories or changing the catalog cache. */
 	async readExistingTask(
 		taskId: string,
 		getLegacyItem?: () => HistoryItem | undefined,
 	): Promise<{ historyItem: HistoryItem; taskDirPath: string } | undefined> {
-		const taskDirPath = await resolveExistingTaskDirectoryPathReadOnly(this.globalStoragePath, taskId)
+		const storageBasePath = await getStorageBasePath(this.globalStoragePath, { readOnly: true })
+		if (!isTaskStorageIdentity(storageBasePath, taskId)) return undefined
+		const taskDirPath = await resolveExistingTaskDirectoryInStorage(storageBasePath, taskId)
 		const current = await this.readValidatedTaskFile(path.join(taskDirPath, GlobalFileNames.historyItem), taskId)
 		if (current) return { historyItem: current.item, taskDirPath }
-		const legacy = getLegacyItem?.()
-		if (!isStoredHistoryItem(legacy) || legacy.id !== taskId) return undefined
+
+		const legacyItem = getLegacyItem?.()
+		if (!isStoredHistoryItem(legacyItem) || legacyItem.id !== taskId) return undefined
 		try {
 			const stats = await fs.lstat(taskDirPath)
 			if (!stats.isDirectory() || stats.isSymbolicLink()) {
-				throw new Error("Task storage is not a regular directory")
+				throw new Error("Task storage path is not a regular directory")
 			}
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
 			throw error
 		}
-		return { historyItem: legacy, taskDirPath }
+		return { historyItem: legacyItem, taskDirPath }
 	}
 
 	/**
@@ -256,7 +269,14 @@ export class TaskHistoryStore {
 	 * Writes the per-task file immediately (source of truth),
 	 * updates the in-memory Map, and schedules a debounced index write.
 	 */
-	async upsert(item: HistoryItem, options: { preserveMode?: boolean } = {}): Promise<HistoryItem[]> {
+	async upsert(
+		item: HistoryItem,
+		options: {
+			preserveMode?: boolean
+			preserveProfileBinding?: boolean
+			preserveApprovalMode?: boolean
+		} = {},
+	): Promise<HistoryItem[]> {
 		return this.mutateHistoryItem(item, (current) => {
 			if (!current) return item
 			return {
@@ -268,6 +288,13 @@ export class TaskHistoryStore {
 				}),
 				// Metadata projections cannot undo a host mode change or a consumed fork start.
 				...(options.preserveMode && current.mode !== undefined ? { mode: current.mode } : {}),
+				...(options.preserveApprovalMode && current.approvalMode !== undefined
+					? { approvalMode: current.approvalMode }
+					: {}),
+				// A transcript save can outlive a profile rename or selection change.
+				...(options.preserveProfileBinding && current.apiConfigName !== undefined
+					? { apiConfigName: current.apiConfigName }
+					: {}),
 				displayName: current.displayName,
 				generatedTitle: current.generatedTitle,
 				...(current.forkSessionStarted === true ? { forkSessionStarted: true } : {}),
@@ -291,12 +318,24 @@ export class TaskHistoryStore {
 		}))
 	}
 
+	/** Only an explicit, still-owned selection can replace the durable approval mode. */
+	async updateApprovalMode(item: HistoryItem, guard: () => boolean): Promise<HistoryItem[]> {
+		return this.mutateHistoryItem(
+			item,
+			(current) => ({ ...(current ?? item), approvalMode: item.approvalMode }),
+			() => {
+				if (!guard()) throw new Error("Task approval selection is no longer current")
+			},
+		)
+	}
+
 	private async mutateHistoryItem(
 		item: HistoryItem,
 		mutate: (current: HistoryItem | undefined) => HistoryItem,
+		assertOwner?: () => void,
 	): Promise<HistoryItem[]> {
 		return this.withLock(async () => {
-			const merged = await this.writeTaskFile(item, mutate)
+			const merged = await this.writeTaskFile(item, mutate, assertOwner)
 
 			// Update in-memory cache
 			this.cache.set(merged.id, merged)
@@ -705,19 +744,24 @@ export class TaskHistoryStore {
 	/**
 	 * Migrate from globalState taskHistory array to per-task files.
 	 *
-	 * For each entry in the globalState array, writes a `history_item.json`
-	 * file if one doesn't already exist. This is idempotent and safe to re-run.
+	 * Backfill compatible entries without replacing canonical metadata. A false
+	 * result tells the caller to retain malformed source data for a future retry.
 	 */
-	async migrateFromGlobalState(taskHistoryEntries: HistoryItem[]): Promise<void> {
-		if (!taskHistoryEntries || taskHistoryEntries.length === 0) {
-			return
-		}
+	async migrateFromGlobalState(source: unknown): Promise<boolean> {
+		if (source === undefined) return true
+		if (!Array.isArray(source)) return false
+		if (source.length === 0) return true
 
 		return this.withLock(async () => {
 			// Legacy task files and their derived index share one configured root snapshot.
 			const tasksDir = await this.getTasksDir()
-			for (const item of taskHistoryEntries) {
-				if (!item.id) continue
+			const storageBasePath = path.dirname(tasksDir)
+			let complete = true
+			for (const item of source) {
+				if (!isStoredHistoryItem(item) || !isTaskStorageIdentity(storageBasePath, item.id)) {
+					complete = false
+					continue
+				}
 				const filePath = await this.getTaskFilePath(item.id, tasksDir)
 				try {
 					await fs.access(path.dirname(filePath))
@@ -761,6 +805,7 @@ export class TaskHistoryStore {
 			}
 
 			await this.writeIndex(tasksDir)
+			return complete
 		})
 	}
 
@@ -869,6 +914,7 @@ export class TaskHistoryStore {
 	private async writeTaskFile(
 		item: HistoryItem,
 		mutate: (current: HistoryItem | undefined) => HistoryItem,
+		assertOwner?: () => void,
 	): Promise<HistoryItem> {
 		const filePath = await this.getTaskFilePath(item.id)
 		let merged = item
@@ -882,7 +928,7 @@ export class TaskHistoryStore {
 				return merged
 			},
 			commitTempFile: (temporaryPath, destinationPath) =>
-				this.commitTaskFile(temporaryPath, destinationPath, expectedContent),
+				this.commitTaskFile(temporaryPath, destinationPath, expectedContent, assertOwner),
 		})
 		return merged
 	}

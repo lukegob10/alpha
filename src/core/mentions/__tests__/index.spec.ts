@@ -56,6 +56,31 @@ describe("parseMentions - URL mention handling", () => {
 
 describe("parseMentions - terminal output", () => {
 	const clipboardText = "  Sample text\nAnother line\n"
+	const terminalText = "$ echo test\ntest\n$ "
+
+	function deferred<T>() {
+		let resolve!: (value: T) => void
+		const promise = new Promise<T>((complete) => {
+			resolve = complete
+		})
+		return { promise, resolve }
+	}
+
+	function parseTerminalMention(signal: AbortSignal) {
+		return parseMentions(
+			"Check @terminal",
+			"/test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			signal,
+		)
+	}
 
 	beforeEach(() => {
 		vi.mocked(vscode.commands.executeCommand).mockReset()
@@ -88,9 +113,7 @@ describe("parseMentions - terminal output", () => {
 
 	it("attaches copied terminal output and restores the original clipboard", async () => {
 		vi.spyOn(vscode.window, "activeTerminal", "get").mockReturnValue({} as vscode.Terminal)
-		vi.mocked(vscode.env.clipboard.readText)
-			.mockResolvedValueOnce(clipboardText)
-			.mockResolvedValueOnce("$ echo test\ntest\n$ ")
+		vi.mocked(vscode.env.clipboard.readText).mockResolvedValueOnce(clipboardText).mockResolvedValue(terminalText)
 
 		const result = await parseMentions("Check @terminal", "/test")
 
@@ -98,7 +121,7 @@ describe("parseMentions - terminal output", () => {
 		expect(vscode.env.clipboard.writeText).toHaveBeenCalledExactlyOnceWith(clipboardText)
 	})
 
-	it("clears the selection and restores the clipboard when copying fails", async () => {
+	it("clears the selection and leaves unverified clipboard contents alone when copying fails", async () => {
 		vi.spyOn(vscode.window, "activeTerminal", "get").mockReturnValue({} as vscode.Terminal)
 		vi.mocked(vscode.commands.executeCommand)
 			.mockResolvedValueOnce(undefined)
@@ -108,7 +131,79 @@ describe("parseMentions - terminal output", () => {
 
 		expect(result.text).toContain("Error fetching terminal output: copy failed")
 		expect(vscode.commands.executeCommand).toHaveBeenCalledWith("workbench.action.terminal.clearSelection")
-		expect(vscode.env.clipboard.writeText).toHaveBeenCalledExactlyOnceWith(clipboardText)
+		expect(vscode.env.clipboard.writeText).not.toHaveBeenCalled()
+	})
+
+	it("starts no terminal or clipboard writes when cancelled during the initial clipboard read", async () => {
+		vi.spyOn(vscode.window, "activeTerminal", "get").mockReturnValue({} as vscode.Terminal)
+		const controller = new AbortController()
+		const reason = new Error("terminal mention cancelled")
+		const readStarted = deferred<void>()
+		const initialRead = deferred<string>()
+		vi.mocked(vscode.env.clipboard.readText).mockImplementationOnce(() => {
+			readStarted.resolve()
+			return initialRead.promise
+		})
+
+		const result = parseTerminalMention(controller.signal)
+		await readStarted.promise
+		controller.abort(reason)
+		initialRead.resolve(clipboardText)
+
+		await expect(result).rejects.toBe(reason)
+		expect(vscode.commands.executeCommand).not.toHaveBeenCalled()
+		expect(vscode.env.clipboard.writeText).not.toHaveBeenCalled()
+	})
+
+	it("clears a selection already started at cancellation without copying it", async () => {
+		vi.spyOn(vscode.window, "activeTerminal", "get").mockReturnValue({} as vscode.Terminal)
+		const controller = new AbortController()
+		const reason = new Error("terminal selection cancelled")
+		const selectionStarted = deferred<void>()
+		const selection = deferred<void>()
+		vi.mocked(vscode.commands.executeCommand).mockImplementationOnce(() => {
+			selectionStarted.resolve()
+			return selection.promise
+		})
+
+		const result = parseTerminalMention(controller.signal)
+		await selectionStarted.promise
+		controller.abort(reason)
+		selection.resolve()
+
+		await expect(result).rejects.toBe(reason)
+		expect(vscode.commands.executeCommand).toHaveBeenCalledTimes(2)
+		expect(vscode.commands.executeCommand).toHaveBeenNthCalledWith(1, "workbench.action.terminal.selectAll")
+		expect(vscode.commands.executeCommand).toHaveBeenNthCalledWith(2, "workbench.action.terminal.clearSelection")
+		expect(vscode.env.clipboard.writeText).not.toHaveBeenCalled()
+	})
+
+	it("preserves a newer clipboard value when cancelled after capturing the copied text", async () => {
+		vi.spyOn(vscode.window, "activeTerminal", "get").mockReturnValue({} as vscode.Terminal)
+		const controller = new AbortController()
+		const reason = new Error("terminal capture cancelled")
+		const clearStarted = deferred<void>()
+		const clear = deferred<void>()
+		vi.mocked(vscode.commands.executeCommand)
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce(undefined)
+			.mockImplementationOnce(() => {
+				clearStarted.resolve()
+				return clear.promise
+			})
+		vi.mocked(vscode.env.clipboard.readText)
+			.mockResolvedValueOnce(clipboardText)
+			.mockResolvedValueOnce(terminalText)
+			.mockResolvedValue("new clipboard value")
+
+		const result = parseTerminalMention(controller.signal)
+		await clearStarted.promise
+		controller.abort(reason)
+		clear.resolve()
+
+		await expect(result).rejects.toBe(reason)
+		expect(vscode.env.clipboard.readText).toHaveBeenCalledTimes(3)
+		expect(vscode.env.clipboard.writeText).not.toHaveBeenCalled()
 	})
 })
 

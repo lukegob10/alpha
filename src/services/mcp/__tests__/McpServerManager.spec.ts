@@ -17,6 +17,7 @@ vi.mock("../McpHub", () => ({
 			if (disposeWhenUnused && this.clients <= 0) await this.dispose()
 		})
 		waitUntilReady = vi.fn(() => startup.readiness ?? Promise.resolve())
+		handleMcpEnabledChange = vi.fn(async (_enabled: boolean) => {})
 		dispose = vi.fn().mockImplementation(async () => {
 			this.disposed = true
 		})
@@ -111,26 +112,53 @@ describe("McpServerManager", () => {
 		expect(hub.dispose).toHaveBeenCalledTimes(2)
 	})
 
-	it("joins pending initialization before cleanup releases its hub", async () => {
+	it("closes the provisional hub before joining pending initialization", async () => {
 		let release!: () => void
 		startup.readiness = new Promise<void>((resolve) => {
 			release = resolve
 		})
 		const initializing = McpServerManager.getInstance(context, provider)
 		const hub = createdHubs[0]
+		const cancelled = expect(initializing).rejects.toMatchObject({ name: "AbortError" })
 		const cleaning = McpServerManager.cleanup(context)
 		let cleaned = false
 		void cleaning.then(() => {
 			cleaned = true
 		})
 		await Promise.resolve()
+		await Promise.resolve()
 		const completedBeforeReadiness = cleaned
+		const disposedBeforeReadiness = hub.disposed
 		release()
-		await initializing
+		await cancelled
 		await cleaning
 		expect(completedBeforeReadiness).toBe(false)
+		expect(disposedBeforeReadiness).toBe(true)
 		expect(hub.dispose).toHaveBeenCalledOnce()
 		expect(hub.disposed).toBe(true)
+	})
+
+	it("applies an enablement change while the owned hub is still awaiting publication", async () => {
+		let started!: () => void
+		let release!: () => void
+		const publication = new Promise<void>((resolve) => {
+			started = resolve
+		})
+		context.globalState.update.mockImplementationOnce(async () => {
+			await new Promise<void>((resolve) => {
+				release = resolve
+				started()
+			})
+		})
+		const acquiring = McpServerManager.getInstance(context, provider)
+		await publication
+		try {
+			await McpServerManager.handleMcpEnabledChange(false)
+			expect(createdHubs[0].handleMcpEnabledChange).toHaveBeenCalledExactlyOnceWith(false)
+		} finally {
+			release()
+			await acquiring
+		}
 	})
 
 	it("disposes a newly constructed hub when publication fails", async () => {
@@ -172,5 +200,28 @@ describe("McpServerManager", () => {
 		expect(second).not.toBe(first)
 		expect(createdHubs).toHaveLength(2)
 		expect((first as any).dispose).toHaveBeenCalledOnce()
+	})
+
+	it("skips a provider that closes while its acquisition waits for the retiring hub", async () => {
+		const first = await McpServerManager.getInstance(context, provider)
+		let release!: () => void
+		vi.mocked(first.dispose).mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					release = resolve
+				}),
+		)
+		const cleaning = McpServerManager.cleanup(context)
+		const waiting = { context, postMessageToWebview: vi.fn() } as any
+		let open = true
+		const acquiring = McpServerManager.getInstance(context, waiting, () => open)
+		const cancelled = expect(acquiring).rejects.toMatchObject({ name: "AbortError" })
+		open = false
+		const releasing = McpServerManager.unregisterProvider(waiting)
+		await Promise.resolve()
+		await Promise.resolve()
+		release()
+		await Promise.all([cleaning, cancelled, releasing])
+		expect(createdHubs).toEqual([first])
 	})
 })

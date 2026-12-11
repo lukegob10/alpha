@@ -3,6 +3,7 @@ import * as path from "path"
 import * as os from "os"
 import * as vscode from "vscode"
 import matter from "gray-matter"
+import { z } from "zod"
 
 import type { AlphaProvider } from "../../core/webview/AlphaProvider"
 import {
@@ -35,6 +36,19 @@ const MAX_PORTABLE_SKILL_DIRECTORIES = 2_000
 const MAX_PORTABLE_SKILL_ENTRIES = 20_000
 
 type SkillSelection = Partial<Pick<SkillMetadata, "path" | "modeSlugs" | "mode">>
+const skillModeSlugsSchema = z.array(z.string().min(1)).optional()
+
+function parseSkillModeSlugs(value: unknown): string[] | undefined {
+	const parsed = skillModeSlugsSchema.safeParse(value)
+	if (!parsed.success) throw new Error(t("skills:errors.invalid_mode_slugs"))
+	return parsed.data
+}
+
+function ignoreMissingSkillPath(error: unknown): undefined {
+	const code = error instanceof Error && "code" in error ? error.code : undefined
+	if (code !== "ENOENT" && code !== "ENOTDIR") throw error
+	return undefined
+}
 
 export interface SkillsManagerOptions {
 	/** Only the foreground manager may publish the Settings skill catalog. */
@@ -58,6 +72,7 @@ export class SkillsManager {
 	private disposables: vscode.Disposable[] = []
 	private isDisposed = false
 	private discoveryGeneration = 0
+	private catalogUnavailable = false
 	private watcherRefresh: Promise<void> | undefined
 	private watcherRefreshRequested = false
 	private readonly notifyWebview: boolean
@@ -90,8 +105,12 @@ export class SkillsManager {
 	}
 
 	async initialize(): Promise<void> {
-		await this.discoverSkills()
+		await this.tryRefreshCatalog()
 		await this.setupFileWatchers()
+	}
+
+	get isCatalogUnavailable(): boolean {
+		return this.catalogUnavailable
 	}
 
 	getProjectInstructionDiscoveryOptions(): ProjectInstructionDiscoveryOptions {
@@ -110,22 +129,37 @@ export class SkillsManager {
 		const generation = ++this.discoveryGeneration
 		const discovered = new Map<string, SkillMetadata>()
 		const discoveredByPath = new Map<string, SkillMetadata>()
-		const skillsDirs = await this.getSkillsDirectories()
-
-		for (const { dir, source, mode, recursive } of skillsDirs) {
+		try {
+			const skillsDirs = await this.getSkillsDirectories()
+			for (const { dir, source, mode, recursive } of skillsDirs) {
+				if (this.isDisposed || generation !== this.discoveryGeneration) return
+				await this.scanSkillsDirectory(dir, source, discovered, discoveredByPath, mode, recursive, generation)
+			}
+		} catch (error) {
 			if (this.isDisposed || generation !== this.discoveryGeneration) return
-			await this.scanSkillsDirectory(dir, source, discovered, discoveredByPath, mode, recursive, generation)
+			this.catalogUnavailable = true
+			throw error
 		}
 		// Readers see complete catalogs; an older refresh cannot overwrite a newer one.
 		if (!this.isDisposed && generation === this.discoveryGeneration) {
 			this.skills = discovered
 			this.skillsByPath = discoveredByPath
+			this.catalogUnavailable = false
 		}
 	}
 
 	async refreshSkills(): Promise<SkillMetadata[]> {
 		await this.discoverSkills()
 		return this.getSkillsMetadata()
+	}
+
+	/** Keep startup and completed mutations available while Settings retains the last complete catalog. */
+	private async tryRefreshCatalog(): Promise<void> {
+		try {
+			await this.discoverSkills()
+		} catch (error) {
+			console.warn("Failed to refresh skill catalog:", error)
+		}
 	}
 
 	private refreshSkillsAndNotify(): Promise<void> {
@@ -139,15 +173,25 @@ export class SkillsManager {
 				try {
 					while (this.watcherRefreshRequested && !this.isDisposed) {
 						this.watcherRefreshRequested = false
+						const generation = this.discoveryGeneration + 1
 						try {
 							const skills = await this.refreshSkills()
-							if (this.notifyWebview && !this.isDisposed && !this.watcherRefreshRequested) {
+							if (this.notifyWebview && !this.isDisposed && generation === this.discoveryGeneration) {
 								await this.providerRef.deref()?.postMessageToWebview({ type: "skills", skills })
 							}
 						} catch (error) {
 							// VS Code does not await watcher callbacks. Report a current batch failure once.
-							if (!this.watcherRefreshRequested && !this.isDisposed) {
+							if (!this.isDisposed && generation === this.discoveryGeneration) {
 								console.warn("Failed to refresh skills after a file change:", error)
+								if (this.catalogUnavailable && this.notifyWebview) {
+									try {
+										await this.providerRef
+											.deref()
+											?.postMessageToWebview({ type: "skills", skillsError: "unavailable" })
+									} catch (publishError) {
+										console.warn("Failed to report unavailable skill catalog:", publishError)
+									}
+								}
 							}
 						}
 					}
@@ -189,7 +233,8 @@ export class SkillsManager {
 			for (let index = 0; index < queue.length; index++) {
 				if (this.isDisposed || generation !== this.discoveryGeneration) return
 				const { directory, depth } = queue[index]!
-				const entries = await fs.readdir(directory).catch(() => [])
+				const entries = await fs.readdir(directory).catch(ignoreMissingSkillPath)
+				if (!entries) continue
 				// Sorting makes duplicate-name resolution and bounded truncation reproducible.
 				entries.sort()
 				for (const entryName of entries) {
@@ -200,12 +245,12 @@ export class SkillsManager {
 					}
 					if (recursive && entryName.startsWith(".")) continue
 					const entryPath = path.join(directory, entryName)
-					const stats = await fs.stat(entryPath).catch(() => null)
+					const stats = await fs.stat(entryPath).catch(ignoreMissingSkillPath)
 					if (!stats?.isDirectory()) continue
 
 					// Resolve aliases only for the visited set; selected paths retain their discovery identity.
 					if (recursive) {
-						const realEntryPath = await fs.realpath(entryPath).catch(() => undefined)
+						const realEntryPath = await fs.realpath(entryPath).catch(ignoreMissingSkillPath)
 						if (!realEntryPath) continue
 						const identity = this.normalizeSkillPath(realEntryPath)
 						if (visited.has(identity)) continue
@@ -229,8 +274,8 @@ export class SkillsManager {
 					}
 				}
 			}
-		} catch {
-			// Directory doesn't exist or can't be read - this is fine
+		} catch (error) {
+			ignoreMissingSkillPath(error)
 		}
 	}
 
@@ -252,10 +297,10 @@ export class SkillsManager {
 	): Promise<void> {
 		const skillMdPath = path.join(skillDir, "SKILL.md")
 		if (!(await fileExists(skillMdPath))) return
+		const fileContent = await fs.readFile(skillMdPath, "utf-8").catch(ignoreMissingSkillPath)
+		if (fileContent === undefined) return
 
 		try {
-			const fileContent = await fs.readFile(skillMdPath, "utf-8")
-
 			// Use gray-matter to parse frontmatter
 			const { data: frontmatter } = parseImportedSkillDocument(fileContent)
 
@@ -493,6 +538,7 @@ export class SkillsManager {
 	}
 
 	async getSkillContent(name: string, currentMode?: string): Promise<SkillContent | null> {
+		this.assertCatalogAvailable()
 		// If mode is provided, try to find the best matching skill
 		let skill: SkillMetadata | undefined
 
@@ -514,6 +560,7 @@ export class SkillsManager {
 
 		// Read skill content from disk
 		const fileContent = await fs.readFile(skill.path, "utf-8")
+		this.assertCatalogAvailable()
 		const { content: body } = parseImportedSkillDocument(fileContent)
 
 		return {
@@ -524,6 +571,7 @@ export class SkillsManager {
 
 	/** Explicit selection retains normal overrides while checking path selectors against the live task catalog. */
 	async getExplicitSkillContent(selector: string, currentMode?: string): Promise<SkillContent | null> {
+		this.assertCatalogAvailable()
 		const assertAvailable = (skill: SkillMetadata) => {
 			if (!this.isSkillEnabled(skill)) throw new SkillSelectionError(t("skills:errors.explicit_disabled"))
 			if (currentMode !== undefined && !this.isSkillAvailableInMode(skill, currentMode)) {
@@ -585,12 +633,18 @@ export class SkillsManager {
 
 	/** Resolve a previously captured skill by its exact path, independent of mutable mode overrides. */
 	async getSkillContentByPath(name: string, capturedPath: string): Promise<SkillContent | null> {
+		this.assertCatalogAvailable()
 		const skill = this.skillsByPath.get(this.normalizeSkillPath(capturedPath))
 		if (!skill || skill.name !== name) return null
 
 		const fileContent = await fs.readFile(skill.path, "utf-8")
+		this.assertCatalogAvailable()
 		const { content: body } = parseImportedSkillDocument(fileContent)
 		return { ...skill, instructions: body.trim() }
+	}
+
+	private assertCatalogAvailable(): void {
+		if (this.catalogUnavailable) throw new SkillSelectionError(t("skills:errors.catalog_unavailable"))
 	}
 
 	private normalizeSkillPath(candidate: string): string {
@@ -690,6 +744,7 @@ export class SkillsManager {
 	 */
 	async createSkill(name: string, source: SkillSource, description: string, modeSlugs?: string[]): Promise<string> {
 		this.assertWritableSource(source)
+		const parsedModeSlugs = parseSkillModeSlugs(modeSlugs)
 		// Validate skill name
 		const validation = this.validateSkillName(name)
 		if (!validation.valid) {
@@ -745,7 +800,7 @@ Add your skill instructions here.
 			{
 				name,
 				description: trimmedDescription,
-				...(modeSlugs?.length ? { modeSlugs } : {}),
+				...(parsedModeSlugs?.length ? { modeSlugs: parsedModeSlugs } : {}),
 			},
 		)
 
@@ -761,7 +816,7 @@ Add your skill instructions here.
 		}
 
 		// Refresh skills list
-		await this.discoverSkills()
+		await this.tryRefreshCatalog()
 
 		return skillMdPath
 	}
@@ -790,7 +845,7 @@ Add your skill instructions here.
 		await fs.rm(skillDir, { recursive: true, force: true })
 
 		// Refresh skills list
-		await this.discoverSkills()
+		await this.tryRefreshCatalog()
 	}
 
 	/**
@@ -868,7 +923,7 @@ Add your skill instructions here.
 		}
 
 		// Refresh skills list
-		await this.discoverSkills()
+		await this.tryRefreshCatalog()
 	}
 
 	/**
@@ -884,6 +939,7 @@ Add your skill instructions here.
 		selection: SkillSelection = {},
 	): Promise<void> {
 		this.assertWritableSource(source)
+		const modeSlugs = parseSkillModeSlugs(newModeSlugs)
 		const skill = this.findSkillByNameAndSource(name, source, selection)
 
 		if (!skill) {
@@ -892,12 +948,10 @@ Add your skill instructions here.
 
 		await this.assertWritablePath(skill.path)
 		// An explicit empty array overrides skills-{mode}/ defaults during rediscovery.
-		await updateSkillModesInDocument(skill.path, [...(newModeSlugs ?? [])], (candidate) =>
-			this.assertWritablePath(candidate),
-		)
+		await updateSkillModesInDocument(skill.path, modeSlugs ?? [], (candidate) => this.assertWritablePath(candidate))
 
 		// Refresh skills list
-		await this.discoverSkills()
+		await this.tryRefreshCatalog()
 	}
 
 	/**

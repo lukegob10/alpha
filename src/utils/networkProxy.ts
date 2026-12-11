@@ -1,319 +1,268 @@
-/**
- * Network Proxy Configuration Module
- *
- * Provides proxy configuration for all outbound HTTP/HTTPS requests from the Alpha extension.
- * When running in debug mode (F5), a proxy can be enabled for outbound traffic.
- * TLS certificate verification remains enabled. Trust the local inspection proxy's
- * CA before launching the development host (for example with NODE_EXTRA_CA_CERTS).
- *
- * Uses global-agent to globally route all HTTP/HTTPS traffic through the proxy,
- * which works with axios, fetch, and most SDKs that use native Node.js http/https.
- */
-
+import http from "node:http"
+import https from "node:https"
 import * as vscode from "vscode"
 import { Package } from "../shared/package"
 
-/**
- * Proxy configuration state
- */
 export interface ProxyConfig {
-	/** Whether the debug proxy is enabled */
 	enabled: boolean
-	/** The proxy server URL (e.g., http://127.0.0.1:8888) */
 	serverUrl: string
-	/** Legacy setting, retained for compatibility; certificate verification is always enabled. */
+	/** Legacy setting. Certificate verification stays enabled. */
 	tlsInsecure: boolean
-	/** Whether running in debug/development mode */
 	isDebugMode: boolean
 }
 
-let extensionContext: vscode.ExtensionContext | null = null
-let proxyInitialized = false
-let undiciProxyInitialized = false
-let fetchPatched = false
-let originalFetch: typeof fetch | undefined
-let outputChannel: vscode.OutputChannel | null = null
+type GlobalAgent = typeof import("global-agent")
+type Undici = typeof import("undici")
+type HttpTransport = Pick<typeof http, "get" | "request" | "globalAgent">
+type ProxyLogger = (message: string) => void
+type ProxyRoutes = {
+	serverUrl: string
+	restoreNative?: () => void
+	stopUndici?: () => Promise<void>
+}
 
-let loggingEnabled = false
-let consoleLoggingEnabled = false
+let extensionMode: vscode.ExtensionMode | undefined
+let activeProxy: vscode.Disposable | undefined
 
-function redactProxyUrl(proxyUrl: string | undefined): string {
-	if (!proxyUrl) {
-		return "(not set)"
-	}
-
+function redactProxyUrl(proxyUrl: string): string {
 	try {
 		const url = new URL(proxyUrl)
 		url.username = ""
 		url.password = ""
 		return url.toString()
 	} catch {
-		// Fallback for invalid URLs: redact basic auth if present.
-		return proxyUrl.replace(/\/\/[^@/]+@/g, "//REDACTED@")
+		return "(invalid URL)"
 	}
 }
 
-function restoreGlobalFetchPatch(): void {
-	if (!fetchPatched) {
-		return
+/** Capture only the Node transport properties that global-agent replaces. */
+function trackTransportPatch(transport: HttpTransport): () => () => void {
+	const { get, request, globalAgent } = transport
+	return () => {
+		const installed = { get: transport.get, request: transport.request, globalAgent: transport.globalAgent }
+		return () => {
+			if (transport.get === installed.get) transport.get = get
+			if (transport.request === installed.request) transport.request = request
+			if (transport.globalAgent === installed.globalAgent) transport.globalAgent = globalAgent
+		}
 	}
-
-	if (originalFetch) {
-		globalThis.fetch = originalFetch
-	}
-
-	fetchPatched = false
-	originalFetch = undefined
 }
 
-/**
- * Initialize the network proxy module with the extension context.
- * Must be called early in extension activation before any network requests.
- *
- * @param context The VS Code extension context
- * @param channel Optional output channel for logging
- */
+function installNativeProxy(globalAgent: GlobalAgent, serverUrl: string): () => void {
+	const trackHttp = trackTransportPatch(http)
+	const trackHttps = trackTransportPatch(https)
+	try {
+		// A private controller leaves environment variables and an existing GLOBAL_AGENT alone.
+		const controller = globalAgent.createGlobalProxyAgent()
+		const restoreHttp = trackHttp()
+		const restoreHttps = trackHttps()
+		controller.HTTP_PROXY = serverUrl
+		controller.HTTPS_PROXY = serverUrl
+		controller.NO_PROXY = ""
+		return () => {
+			// A caller may still hold a reference to a patched request method.
+			controller.HTTP_PROXY = null
+			controller.HTTPS_PROXY = null
+			restoreHttp()
+			restoreHttps()
+		}
+	} catch (error) {
+		trackHttp()()
+		trackHttps()()
+		throw error
+	}
+}
+
+function installUndiciProxy(
+	undici: Undici,
+	serverUrl: string,
+	retire: (stop: () => Promise<void>) => void,
+): () => Promise<void> {
+	const previousDispatcher = undici.getGlobalDispatcher()
+	const previousFetch = globalThis.fetch
+	const agent = new undici.ProxyAgent({ uri: serverUrl })
+	const fetch: typeof globalThis.fetch = (input, init) =>
+		(undici.fetch as unknown as typeof globalThis.fetch)(input, init)
+	const stop = async () => {
+		try {
+			if (globalThis.fetch === fetch) globalThis.fetch = previousFetch
+			if (undici.getGlobalDispatcher() === agent) undici.setGlobalDispatcher(previousDispatcher)
+		} finally {
+			await agent.destroy()
+		}
+	}
+	try {
+		undici.setGlobalDispatcher(agent)
+		// Preserve the debug route on hosts that wrap the built-in fetch with their own dispatcher.
+		globalThis.fetch = fetch
+		return stop
+	} catch (error) {
+		retire(stop)
+		throw error
+	}
+}
+
+/** Initialize debug routing before the extension's network services start. */
 export async function initializeNetworkProxy(
 	context: vscode.ExtensionContext,
 	channel?: vscode.OutputChannel,
 ): Promise<void> {
-	extensionContext = context
-
-	// extensionMode is immutable for the process lifetime - exit early if not in debug mode.
-	// This avoids any overhead (listeners, logging, etc.) in production.
-	const isDebugMode = context.extensionMode === vscode.ExtensionMode.Development
-	if (!isDebugMode) {
+	const previousCleanup = activeProxy?.dispose()
+	extensionMode = context.extensionMode
+	if (!isDebugMode()) {
+		await previousCleanup
 		return
 	}
 
-	outputChannel = channel ?? null
-	loggingEnabled = true
-	consoleLoggingEnabled = !outputChannel
-
-	const config = getProxyConfig()
-	if (config.tlsInsecure) {
-		log(
-			"debugProxy.tlsInsecure is deprecated. TLS verification remains enabled; trust the proxy CA before launching the development host.",
-		)
+	const log: ProxyLogger = (message) => {
+		if (channel) channel.appendLine(`[NetworkProxy] ${message}`)
+		else console.log(`[NetworkProxy] ${message}`)
 	}
 
-	log(`Initializing network proxy module...`)
-	log(
-		`Proxy config: enabled=${config.enabled}, serverUrl=${redactProxyUrl(config.serverUrl)}, tlsInsecure=${config.tlsInsecure}`,
-	)
+	let routes: ProxyRoutes | undefined
+	let revision = 0
+	let disposed = false
+	let listener: vscode.Disposable | undefined
+	let disposal: Promise<void> | undefined
+	let globalAgentModule: Promise<GlobalAgent> | undefined
+	let undiciModule: Promise<Undici> | undefined
+	const retiredDispatchers = new Set<Promise<void>>()
 
-	// Listen for configuration changes to allow toggling proxy during a debug session.
-	// Guard for test environments where onDidChangeConfiguration may not be mocked.
-	if (typeof vscode.workspace.onDidChangeConfiguration === "function") {
-		context.subscriptions.push(
-			vscode.workspace.onDidChangeConfiguration((e) => {
-				if (
-					e.affectsConfiguration(`${Package.name}.debugProxy.enabled`) ||
-					e.affectsConfiguration(`${Package.name}.debugProxy.serverUrl`) ||
-					e.affectsConfiguration(`${Package.name}.debugProxy.tlsInsecure`)
-				) {
-					const newConfig = getProxyConfig()
-
-					if (newConfig.enabled) {
-						configureGlobalProxy(newConfig)
-						configureUndiciProxy(newConfig)
-					} else {
-						// Proxy disabled - but we can't easily un-bootstrap global-agent or reset undici dispatcher safely.
-						// We *can* restore any global fetch patch immediately.
-						restoreGlobalFetchPatch()
-						log("Debug proxy disabled. Restart VS Code to fully disable proxy routing.")
-					}
-				}
-			}),
-		)
+	const retireDispatcher = (stop: () => Promise<void>) => {
+		const closing = stop().catch(() => log("Failed to close the debug proxy dispatcher"))
+		retiredDispatchers.add(closing)
+		void closing.then(() => retiredDispatchers.delete(closing))
+	}
+	const restoreRoutes = () => {
+		const previous = routes
+		routes = undefined
+		try {
+			previous?.restoreNative?.()
+		} catch {
+			log("Failed to restore the native HTTP transport")
+		} finally {
+			if (previous?.stopUndici) retireDispatcher(previous.stopUndici)
+		}
 	}
 
-	// Ensure we restore any overrides when the extension unloads.
-	context.subscriptions.push({
+	const configure = async (config: ProxyConfig, requestedRevision: number) => {
+		if (config.tlsInsecure) {
+			log(
+				"debugProxy.tlsInsecure is deprecated. TLS verification remains enabled; trust the proxy CA before launching the development host.",
+			)
+		}
+		if (!config.enabled) {
+			restoreRoutes()
+			return
+		}
+
+		const sameRoute = routes?.serverUrl === config.serverUrl ? routes : undefined
+		if (sameRoute?.restoreNative && sameRoute.stopUndici) return
+		const [globalAgent, undici] = await Promise.allSettled([
+			sameRoute?.restoreNative
+				? undefined
+				: (globalAgentModule ??= import("global-agent").catch((error) => {
+						globalAgentModule = undefined
+						throw error
+					})),
+			sameRoute?.stopUndici
+				? undefined
+				: (undiciModule ??= import("undici").catch((error) => {
+						undiciModule = undefined
+						throw error
+					})),
+		])
+		if (requestedRevision !== revision || disposed) return
+
+		if (!sameRoute) restoreRoutes()
+		const next = (routes ??= { serverUrl: config.serverUrl })
+		if (globalAgent.status === "fulfilled" && globalAgent.value) {
+			try {
+				next.restoreNative = installNativeProxy(globalAgent.value, config.serverUrl)
+			} catch {
+				log("Failed to configure the native HTTP debug proxy")
+			}
+		} else if (globalAgent.status === "rejected") {
+			log("Failed to load global-agent for the debug proxy")
+		}
+		if (undici.status === "fulfilled" && undici.value) {
+			try {
+				next.stopUndici = installUndiciProxy(undici.value, config.serverUrl, retireDispatcher)
+			} catch {
+				log("Failed to configure the debug proxy dispatcher")
+			}
+		} else if (undici.status === "rejected") {
+			log("Failed to load Undici for the debug proxy")
+		}
+		if (next.restoreNative || next.stopUndici) log(`Debug proxy configured: ${redactProxyUrl(config.serverUrl)}`)
+	}
+
+	let pending = Promise.resolve()
+	const refresh = () => {
+		if (!disposed) pending = configure(getProxyConfig(), ++revision)
+		return pending
+	}
+	const lifecycle = {
 		dispose: () => {
-			restoreGlobalFetchPatch()
+			if (disposed) return disposal
+			disposed = true
+			if (activeProxy === lifecycle) {
+				activeProxy = undefined
+				extensionMode = undefined
+			}
+			try {
+				listener?.dispose()
+			} catch {
+				log("Failed to remove the debug proxy configuration listener")
+			}
+			restoreRoutes()
+			return (disposal = Promise.all(retiredDispatchers).then(() => undefined))
 		},
+	}
+	activeProxy = lifecycle
+	context.subscriptions.push(lifecycle)
+	listener = vscode.workspace.onDidChangeConfiguration?.((event) => {
+		if (
+			event.affectsConfiguration(`${Package.name}.debugProxy.enabled`) ||
+			event.affectsConfiguration(`${Package.name}.debugProxy.serverUrl`) ||
+			event.affectsConfiguration(`${Package.name}.debugProxy.tlsInsecure`)
+		) {
+			return refresh().catch(() => log("Failed to update debug proxy configuration"))
+		}
+		return undefined
 	})
 
-	if (config.enabled) {
-		await configureGlobalProxy(config)
-		await configureUndiciProxy(config)
-	} else {
-		log(`Debug proxy not enabled.`)
+	let setup = refresh()
+	await setup
+	while (!disposed && setup !== pending) {
+		setup = pending
+		await setup
 	}
+	await previousCleanup
 }
 
-/**
- * Get the current proxy configuration based on VS Code settings and extension mode.
- */
+/** Get the current proxy configuration based on VS Code settings and extension mode. */
 export function getProxyConfig(): ProxyConfig {
 	const defaultServerUrl = "http://127.0.0.1:8888"
-
-	if (!extensionContext) {
-		// Fallback if called before initialization
-		return {
-			enabled: false,
-			serverUrl: defaultServerUrl,
-			tlsInsecure: false,
-			isDebugMode: false,
-		}
+	if (extensionMode === undefined) {
+		return { enabled: false, serverUrl: defaultServerUrl, tlsInsecure: false, isDebugMode: false }
 	}
 
 	const config = vscode.workspace.getConfiguration(Package.name)
-	const enabled = Boolean(config.get<unknown>("debugProxy.enabled"))
 	const rawServerUrl = config.get<unknown>("debugProxy.serverUrl")
-	const serverUrl = typeof rawServerUrl === "string" && rawServerUrl.trim() ? rawServerUrl.trim() : defaultServerUrl
-	const tlsInsecure = Boolean(config.get<unknown>("debugProxy.tlsInsecure"))
-
-	// Debug mode only.
-	const isDebugMode = extensionContext.extensionMode === vscode.ExtensionMode.Development
-
 	return {
-		enabled,
-		serverUrl,
-		tlsInsecure,
-		isDebugMode,
+		enabled: Boolean(config.get<unknown>("debugProxy.enabled")),
+		serverUrl: (typeof rawServerUrl === "string" && rawServerUrl.trim()) || defaultServerUrl,
+		tlsInsecure: Boolean(config.get<unknown>("debugProxy.tlsInsecure")),
+		isDebugMode: isDebugMode(),
 	}
 }
 
-/**
- * Configure global-agent to route all HTTP/HTTPS traffic through the proxy.
- */
-async function configureGlobalProxy(config: ProxyConfig): Promise<void> {
-	if (proxyInitialized) {
-		// global-agent can only be bootstrapped once
-		// Update environment variables for any new connections
-		log(`Proxy already initialized, updating env vars only`)
-		updateProxyEnvVars(config)
-		return
-	}
-
-	// Set up environment variables before bootstrapping
-	log(`Setting proxy environment variables before bootstrap (values redacted)...`)
-	updateProxyEnvVars(config)
-
-	let bootstrap: (() => void) | undefined
-	try {
-		const mod = (await import("global-agent")) as typeof import("global-agent")
-		bootstrap = mod.bootstrap
-	} catch (error) {
-		log(
-			`Failed to load global-agent (proxy support is only available in debug/dev builds): ${error instanceof Error ? error.message : String(error)}`,
-		)
-		return
-	}
-
-	// Bootstrap global-agent to intercept all HTTP/HTTPS requests
-	log(`Calling global-agent bootstrap()...`)
-	try {
-		bootstrap()
-		proxyInitialized = true
-		log(`global-agent bootstrap() completed successfully`)
-	} catch (error) {
-		log(`global-agent bootstrap() FAILED: ${error instanceof Error ? error.message : String(error)}`)
-		return
-	}
-
-	log(`Network proxy configured: ${redactProxyUrl(config.serverUrl)}`)
-}
-
-/**
- * Configure undici's global dispatcher so Node's built-in `fetch()` and any undici-based
- * clients route through the proxy.
- */
-async function configureUndiciProxy(config: ProxyConfig): Promise<void> {
-	if (!config.enabled || !config.serverUrl) {
-		return
-	}
-
-	if (undiciProxyInitialized) {
-		log(`undici global dispatcher already configured; restart VS Code to change proxy safely`)
-		return
-	}
-
-	try {
-		const {
-			ProxyAgent,
-			setGlobalDispatcher,
-			fetch: undiciFetch,
-		} = (await import("undici")) as typeof import("undici")
-
-		const proxyAgent = new ProxyAgent({
-			uri: config.serverUrl,
-		})
-		setGlobalDispatcher(proxyAgent)
-		undiciProxyInitialized = true
-		log(`undici global dispatcher configured for proxy: ${redactProxyUrl(config.serverUrl)}`)
-
-		// Node's built-in `fetch()` (Node 18+) is powered by an internal undici copy.
-		// Setting a dispatcher on our `undici` dependency does NOT affect that internal fetch.
-		// To ensure Alpha's `fetch()` calls are proxied, patch global fetch in debug mode.
-		// This patch is scoped to the extension lifecycle (restored on deactivate) and can be restored
-		// immediately if the proxy is disabled.
-		if (!fetchPatched) {
-			if (typeof globalThis.fetch === "function") {
-				originalFetch = globalThis.fetch
-			}
-
-			globalThis.fetch = undiciFetch as unknown as typeof fetch
-			fetchPatched = true
-			log(`globalThis.fetch patched to undici.fetch (debug proxy mode)`)
-
-			if (extensionContext) {
-				extensionContext.subscriptions.push({
-					dispose: () => restoreGlobalFetchPatch(),
-				})
-			}
-		}
-	} catch (error) {
-		log(`Failed to configure undici proxy dispatcher: ${error instanceof Error ? error.message : String(error)}`)
-	}
-}
-/**
- * Update environment variables for proxy configuration.
- * global-agent reads from GLOBAL_AGENT_* environment variables.
- */
-function updateProxyEnvVars(config: ProxyConfig): void {
-	if (config.serverUrl) {
-		// global-agent uses these environment variables
-		process.env.GLOBAL_AGENT_HTTP_PROXY = config.serverUrl
-		process.env.GLOBAL_AGENT_HTTPS_PROXY = config.serverUrl
-		process.env.GLOBAL_AGENT_NO_PROXY = "" // Proxy all requests
-	}
-}
-
-/**
- * Check if a proxy is currently configured and active.
- */
 export function isProxyEnabled(): boolean {
 	const config = getProxyConfig()
-	// Active proxy is only applied in debug mode.
 	return config.enabled && config.isDebugMode
 }
 
-/**
- * Check if we're running in debug mode.
- */
 export function isDebugMode(): boolean {
-	if (!extensionContext) {
-		return false
-	}
-	return extensionContext.extensionMode === vscode.ExtensionMode.Development
-}
-
-/**
- * Log a message to the output channel if available.
- */
-function log(message: string): void {
-	if (!loggingEnabled) {
-		return
-	}
-
-	const logMessage = `[NetworkProxy] ${message}`
-	if (outputChannel) {
-		outputChannel.appendLine(logMessage)
-	}
-	if (consoleLoggingEnabled) {
-		console.log(logMessage)
-	}
+	return extensionMode === vscode.ExtensionMode.Development
 }

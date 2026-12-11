@@ -2,6 +2,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, timingSafeEqual, 
 import { createServer, type Server } from "node:http"
 import { mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import * as lockfile from "proper-lockfile"
 import type { Memento, SecretStorage } from "vscode"
 import type { ChatGptAuthStatus } from "@alpha-code/types"
@@ -25,6 +26,14 @@ interface Tokens {
 	/** Issuer refresh floor, retained separately from the proactive expiry margin. */
 	earliestRefreshAt?: number
 	scopes: string[]
+	/** Written before sending this generation's rotating refresh request. */
+	refreshAttemptId?: string
+}
+
+interface PendingRotation {
+	attemptId: string
+	tokens: Tokens
+	validated: boolean
 }
 
 export interface ChatGptRequestAuthorization {
@@ -52,6 +61,7 @@ interface SignInAttempt {
 	signal: AbortSignal
 	operation: Promise<ChatGptAuthStatus>
 	accountId?: string
+	superseded?: boolean
 }
 
 export interface ChatGptAuthDependencies {
@@ -128,11 +138,12 @@ export class ChatGptAuthService {
 	private writes: Promise<unknown> = Promise.resolve()
 	private discovery?: Promise<Record<string, unknown>>
 	private readonly refreshes = new Map<string, Promise<string>>()
-	private readonly pendingRotations = new Map<string, Tokens>()
+	private readonly pendingRotations = new Map<string, PendingRotation>()
+	private deferredRotationReload?: boolean
 	private readonly disconnectedAccounts = new Set<string>()
 	private pending?: SignInAttempt
 	private readonly signInAttempts = new Set<SignInAttempt>()
-	private signOutOperation?: Promise<void>
+	private signOutOperation?: { accountId?: string; completion: Promise<void> }
 	private signingOut = false
 	private credentialLockRelease?: () => Promise<void>
 	private secretSubscription?: { dispose(): void }
@@ -155,14 +166,22 @@ export class ChatGptAuthService {
 		this.now = dependencies.now ?? Date.now
 		this.secretSubscription = dependencies.secrets.onDidChange?.((event) => {
 			if (event.key !== SECRET_KEY || this.lifetime.signal.aborted) return
-			const update = this.writes.then(async () => {
-				await this.reload()
-				this.emit()
-			})
-			this.writes = update.catch(() =>
-				this.resetSession(authError("ChatGPT credentials changed and could not be read. Sign in again.")),
-			)
+			if (this.deferredRotationReload !== undefined) this.deferredRotationReload = true
+			else this.reloadChangedCredentials()
 		})
+	}
+
+	private reloadChangedCredentials(): void {
+		void this.queueReload().then(
+			() => this.emit(),
+			() => undefined,
+		)
+	}
+
+	private resumeRotationReload(): void {
+		const reload = this.deferredRotationReload
+		this.deferredRotationReload = undefined
+		if (reload && !this.lifetime.signal.aborted) this.reloadChangedCredentials()
 	}
 
 	onDidChangeStatus(listener: (status: ChatGptAuthStatus) => void): { dispose(): void } {
@@ -178,21 +197,29 @@ export class ChatGptAuthService {
 	private status(): ChatGptAuthStatus {
 		const active = this.saved.accounts.find(({ id }) => id === this.saved.activeId)
 		return {
-			connected:
-				!this.signingOut &&
-				Boolean(
-					active && !this.disconnectedAccounts.has(active.id) && active.tokens?.scopes.includes(DIRECT_SCOPE),
-				),
+			connected: !this.signingOut && Boolean(active && this.isAccountConnected(active)),
 			connecting: Boolean(this.pending && !this.pending.signal.aborted),
 			...(active
 				? { accountId: active.id, email: active.email, availableModelIds: active.availableModelIds }
 				: {}),
-			accounts: this.saved.accounts.map(({ id, email, tokens }) => ({
-				id,
-				email,
-				connected: !this.disconnectedAccounts.has(id) && Boolean(tokens?.scopes.includes(DIRECT_SCOPE)),
+			accounts: this.saved.accounts.map((account) => ({
+				id: account.id,
+				email: account.email,
+				connected: this.isAccountConnected(account),
 			})),
 		}
+	}
+
+	private isAccountConnected(account: Registration): boolean {
+		return (
+			!this.disconnectedAccounts.has(account.id) &&
+			Boolean(
+				account.tokens?.scopes.includes(DIRECT_SCOPE) &&
+					(!account.tokens.refreshAttemptId ||
+						this.refreshes.has(account.id) ||
+						this.getPendingRotation(account)),
+			)
+		)
 	}
 
 	private emit(): void {
@@ -207,26 +234,55 @@ export class ChatGptAuthService {
 		}
 	}
 
-	private load(): Promise<void> {
-		return (this.loaded ??= this.reload().catch((error) => {
-			this.loaded = undefined
-			throw error
-		}))
+	private async load(signal?: AbortSignal): Promise<void> {
+		let read: Promise<void>
+		// A change event can arrive while another read is still pending.
+		do {
+			signal?.throwIfAborted()
+			read = this.loaded ?? this.queueReload()
+			await withAbort(read, signal)
+		} while (this.loaded !== read)
+	}
+
+	private queueReload(): Promise<void> {
+		const read = this.writes.then(() => this.reload()).finally(() => this.releaseSettledCredentialLock())
+		this.loaded = read
+		this.writes = read.catch(() => {
+			if (this.loaded === read) this.loaded = undefined
+		})
+		return read
 	}
 
 	private async reload(): Promise<void> {
 		const before = this.saved.accounts.find(({ id }) => id === this.saved.activeId)
+		const saved = await this.readSavedAccounts().catch((error: unknown) => {
+			// Preserve the account labels, but stop using tokens whose current storage state is unknown.
+			this.saved = {
+				...this.saved,
+				accounts: this.saved.accounts.map((account) => ({ ...account, tokens: undefined })),
+			}
+			this.resetSession(error)
+			this.emit()
+			throw error
+		})
+		this.replaceSavedAccounts(saved)
+		const after = saved.accounts.find(({ id }) => id === saved.activeId)
+		if (
+			before?.id !== after?.id ||
+			before?.subject !== after?.subject ||
+			(before?.tokens?.scopes.includes(DIRECT_SCOPE) && !after?.tokens?.scopes.includes(DIRECT_SCOPE))
+		)
+			this.resetSession()
+	}
+
+	private async readSavedAccounts(): Promise<SavedAccounts> {
 		let raw: string | undefined
 		try {
 			raw = await this.dependencies.secrets.get(SECRET_KEY)
 		} catch {
 			throw authError("Could not read saved ChatGPT credentials. Check system credential storage and try again.")
 		}
-		if (!raw) {
-			this.saved = { version: 1, accounts: [] }
-			if (before) this.resetSession()
-			return
-		}
+		if (!raw) return { version: 1, accounts: [] }
 		try {
 			const parsed: unknown = JSON.parse(raw)
 			const source = record(parsed)
@@ -250,6 +306,9 @@ export class ChatGptAuthService {
 							(typeof tokens.earliestRefreshAt !== "number" ||
 								!Number.isFinite(tokens.earliestRefreshAt) ||
 								tokens.earliestRefreshAt < 0)) ||
+						(tokens.refreshAttemptId !== undefined &&
+							(typeof tokens.refreshAttemptId !== "string" ||
+								!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(tokens.refreshAttemptId))) ||
 						!Array.isArray(tokens.scopes) ||
 						!tokens.scopes.every((scope) => typeof scope === "string"))
 				)
@@ -266,16 +325,28 @@ export class ChatGptAuthService {
 				}
 			})
 			if (new Set(accounts.map(({ id }) => id)).size !== accounts.length) throw new Error()
-			this.saved = { version: 1, accounts, activeId: text(source.activeId) }
-			const after = accounts.find(({ id }) => id === this.saved.activeId)
-			if (
-				before?.id !== after?.id ||
-				before?.subject !== after?.subject ||
-				(before?.tokens?.scopes.includes(DIRECT_SCOPE) && !after?.tokens?.scopes.includes(DIRECT_SCOPE))
-			)
-				this.resetSession()
+			return { version: 1, accounts, activeId: text(source.activeId) }
 		} catch {
 			throw authError("Saved ChatGPT sign-in data is invalid. Sign out and connect again.")
+		}
+	}
+
+	private replaceSavedAccounts(saved: SavedAccounts): void {
+		this.saved = saved
+		for (const [id, rotation] of this.pendingRotations) {
+			if (
+				!saved.accounts.some(
+					(account) => account.id === id && account.tokens?.refreshAttemptId === rotation.attemptId,
+				)
+			)
+				this.pendingRotations.delete(id)
+		}
+		if (!this.disconnectedAccounts.size) return
+		// Retain a local disconnect while storage can still contain the invalidated login.
+		// A durable clear makes a later login with the same registration eligible again.
+		const storedLogins = new Set(saved.accounts.filter(({ tokens }) => tokens).map(({ id }) => id))
+		for (const id of this.disconnectedAccounts) {
+			if (!storedLogins.has(id)) this.disconnectedAccounts.delete(id)
 		}
 	}
 
@@ -285,12 +356,20 @@ export class ChatGptAuthService {
 
 	private async commit(update: (saved: SavedAccounts) => SavedAccounts, onCommit?: () => void): Promise<void> {
 		const next = update(this.saved)
+		const serialized = JSON.stringify(next)
 		try {
-			await this.dependencies.secrets.store(SECRET_KEY, JSON.stringify(next))
+			await this.dependencies.secrets.store(SECRET_KEY, serialized)
 		} catch {
-			throw authError("Could not save ChatGPT credentials. Check your system credential storage and try again.")
+			// An exact readback while holding the credential lock can settle a lost storage acknowledgement.
+			const observed = await Promise.resolve()
+				.then(() => this.dependencies.secrets.get(SECRET_KEY))
+				.catch(() => undefined)
+			if (observed !== serialized)
+				throw authError(
+					"Could not save ChatGPT credentials. Check your system credential storage and try again.",
+				)
 		}
-		this.saved = next
+		this.replaceSavedAccounts(next)
 		onCommit?.()
 		this.emit()
 	}
@@ -311,21 +390,27 @@ export class ChatGptAuthService {
 				}
 			}
 			try {
+				const read = this.loaded
 				try {
 					await this.reload()
 				} catch (error) {
+					if (this.loaded === read) this.loaded = undefined
 					if (!allowCorrupt) throw error
 					this.saved = { version: 1, accounts: [] }
 				}
 				return await work()
 			} finally {
-				// A consumed refresh token must never be exposed to another window
-				// while its validated replacement is waiting for secure persistence.
-				if (!this.pendingRotations.size || this.lifetime.signal.aborted) await this.releaseCredentialLock()
+				await this.releaseSettledCredentialLock()
 			}
 		})
 		this.writes = operation.catch(() => undefined)
 		return operation
+	}
+
+	private async releaseSettledCredentialLock(): Promise<void> {
+		// Leave a validated replacement in its owning window until storage confirms it.
+		if (this.lifetime.signal.aborted || ![...this.pendingRotations.values()].some(({ validated }) => validated))
+			await this.releaseCredentialLock()
 	}
 
 	private async acquireCredentialLock(storagePath: string): Promise<() => Promise<void>> {
@@ -540,12 +625,8 @@ export class ChatGptAuthService {
 	async signIn(options: ChatGptSignInOptions = {}): Promise<ChatGptAuthStatus> {
 		this.lifetime.signal.throwIfAborted()
 		options.signal?.throwIfAborted()
-		await this.load()
-		this.lifetime.signal.throwIfAborted()
-		options.signal?.throwIfAborted()
 		if (this.signingOut) throw authError("Wait for ChatGPT sign-out to finish.")
-		if (this.pending && !this.pending.controller.signal.aborted)
-			return withAbort(this.pending.operation, options.signal)
+		if (this.pending && !this.pending.signal.aborted) return withAbort(this.pending.operation, options.signal)
 		const controller = new AbortController()
 		const signal = AbortSignal.any([
 			controller.signal,
@@ -561,9 +642,7 @@ export class ChatGptAuthService {
 		const attempt: SignInAttempt = { controller, signal, operation: Promise.resolve(this.status()) }
 		this.pending = attempt
 		this.signInAttempts.add(attempt)
-		attempt.operation = this.performSignIn(options, signal, (id) => {
-			attempt.accountId = id
-		}).finally(() => {
+		attempt.operation = this.performSignIn(options, attempt).finally(() => {
 			clearTimeout(timer)
 			this.signInAttempts.delete(attempt)
 			if (this.pending === attempt) this.pending = undefined
@@ -577,11 +656,10 @@ export class ChatGptAuthService {
 		}
 	}
 
-	private async performSignIn(
-		options: ChatGptSignInOptions,
-		signal: AbortSignal,
-		registered: (id: string) => void,
-	): Promise<ChatGptAuthStatus> {
+	private async performSignIn(options: ChatGptSignInOptions, attempt: SignInAttempt): Promise<ChatGptAuthStatus> {
+		const { signal } = attempt
+		await withAbort(this.load(), signal)
+		signal.throwIfAborted()
 		const id = options.accountId ?? this.saved.activeId
 		const previous = options.newAccount ? undefined : this.saved.accounts.find((account) => account.id === id)
 		if (options.accountId && !previous && !options.newAccount)
@@ -667,6 +745,7 @@ export class ChatGptAuthService {
 			for (const [key, value] of Object.entries(parameters)) authorize.searchParams.set(key, value)
 			let opened: boolean
 			try {
+				signal.throwIfAborted()
 				opened = await withAbort(Promise.resolve(this.dependencies.openExternal(authorize.href)), signal)
 			} catch {
 				signal.throwIfAborted()
@@ -693,9 +772,8 @@ export class ChatGptAuthService {
 			) {
 				throw authError("ChatGPT registration did not return the expected client identity.")
 			}
-			registered(clientId)
-			// Once exchanged, persist the returned credential set even if its caller
-			// cancels. Cancellation still prevents activating a different account.
+			attempt.accountId = clientId
+			// Let an admitted exchange finish so sign-out can revoke the returned credentials.
 			const result = await this.request(TOKEN_ENDPOINT, {
 				method: "POST",
 				headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -714,26 +792,37 @@ export class ChatGptAuthService {
 				throw authError("ChatGPT returned a different account. Add it as a new account instead.")
 			const account: Registration = { id: clientId, ...identity, tokens }
 			await this.refreshes.get(clientId)?.catch(() => undefined)
-			await this.mutate(
-				(saved) => ({
-					...saved,
-					accounts: [...saved.accounts.filter(({ id }) => id !== account.id), account],
-					activeId: signal.aborted ? saved.activeId : account.id,
-				}),
-				() => {
-					this.pendingRotations.delete(clientId)
-					if (!signal.aborted) {
-						this.disconnectedAccounts.delete(clientId)
-						this.resetSession()
-					}
-				},
-			)
+			const catalogSession = await this.credentialTransaction(async () => {
+				if (attempt.superseded) return
+				let committedSession: AbortSignal | undefined
+				await this.commit(
+					(saved) => ({
+						...saved,
+						accounts: [...saved.accounts.filter(({ id }) => id !== account.id), account],
+						activeId: signal.aborted ? saved.activeId : account.id,
+					}),
+					() => {
+						// A late result may be kept for revocation only while its registration has no newer commit.
+						for (const earlier of this.signInAttempts) {
+							if (earlier === attempt) break
+							if (earlier.accountId === clientId) earlier.superseded = true
+						}
+						this.pendingRotations.delete(clientId)
+						if (!signal.aborted) {
+							this.disconnectedAccounts.delete(clientId)
+							this.resetSession()
+							committedSession = this.session.signal
+						}
+					},
+				)
+				return committedSession
+			})
 			signal.throwIfAborted()
 			if (!tokens.scopes.includes(DIRECT_SCOPE))
 				throw authError(
 					"ChatGPT plan usage was not enabled. Sign in again to enable it, or choose an API-key provider.",
 				)
-			await this.loadCatalog(account, signal)
+			if (catalogSession) await this.loadCatalog(account, AbortSignal.any([catalogSession, signal]))
 			return this.status()
 		} finally {
 			if (close) {
@@ -764,12 +853,13 @@ export class ChatGptAuthService {
 		this.session = new AbortController()
 	}
 
-	private async loadCatalog(account: Registration, signal?: AbortSignal): Promise<void> {
-		if (!account.tokens) return
+	private async loadCatalog(account: Registration, signal: AbortSignal): Promise<void> {
+		const { id, subject, tokens } = account
+		if (!tokens) return
 		const source = record(
 			await this.request(
 				`${RESOURCE}/models`,
-				{ headers: { Authorization: `Bearer ${account.tokens.accessToken}` } },
+				{ headers: { Authorization: `Bearer ${tokens.accessToken}` } },
 				signal,
 			),
 		)
@@ -778,12 +868,16 @@ export class ChatGptAuthService {
 			const model = record(candidate)
 			return model?.visibility === "list" && text(model.slug) ? [model.slug as string] : []
 		})
-		await this.mutate((saved) => ({
-			...saved,
-			accounts: saved.accounts.map((item) =>
-				item.id === account.id ? { ...item, availableModelIds: ids } : item,
-			),
-		}))
+		await this.credentialTransaction(async () => {
+			// The request can settle while a selection or credential rotation holds the write lock.
+			if (signal.aborted || this.saved.activeId !== id || this.disconnectedAccounts.has(id)) return
+			const current = this.saved.accounts.find((item) => item.id === id)
+			if (current?.subject !== subject || !isDeepStrictEqual(current.tokens, tokens)) return
+			await this.commit((saved) => ({
+				...saved,
+				accounts: saved.accounts.map((item) => (item.id === id ? { ...item, availableModelIds: ids } : item)),
+			}))
+		})
 	}
 
 	async selectAccount(accountId: string): Promise<ChatGptAuthStatus> {
@@ -793,20 +887,29 @@ export class ChatGptAuthService {
 			throw authError("Saved ChatGPT account was not found.")
 		this.cancelSignIn()
 		this.resetSession()
+		let session = this.session.signal
 		await this.mutate(
-			(saved) => ({ ...saved, activeId: accountId }),
-			() => this.resetSession(),
+			(saved) => {
+				if (!saved.accounts.some(({ id }) => id === accountId))
+					throw authError("Saved ChatGPT account was not found.")
+				return { ...saved, activeId: accountId }
+			},
+			() => {
+				this.resetSession()
+				session = this.session.signal
+			},
 		)
-		const account = this.saved.accounts.find(({ id }) => id === accountId)!
-		if (!this.disconnectedAccounts.has(account.id) && account.tokens?.scopes.includes(DIRECT_SCOPE)) {
-			await this.getAccessToken()
-			await this.loadCatalog(this.saved.accounts.find(({ id }) => id === accountId)!)
+		const account = this.saved.accounts.find(({ id }) => id === accountId)
+		if (account && this.isAccountConnected(account)) {
+			const { accessToken } = await this.authorizeRequest(session)
+			const current = this.saved.accounts.find(({ id }) => id === accountId)
+			if (current?.tokens?.accessToken === accessToken) await this.loadCatalog(current, session)
 		}
 		return this.status()
 	}
 
 	async authorizeRequest(signal?: AbortSignal): Promise<ChatGptRequestAuthorization> {
-		await this.load()
+		await this.load(signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal)
 		signal?.throwIfAborted()
 		this.lifetime.signal.throwIfAborted()
 		const session = this.session.signal
@@ -818,7 +921,9 @@ export class ChatGptAuthService {
 		)
 			throw authError("Sign in with ChatGPT and enable plan usage before starting a request.")
 		const accessToken =
-			account.tokens.refreshAt > this.now() && account.tokens.expiresAt > this.now()
+			!account.tokens.refreshAttemptId &&
+			account.tokens.refreshAt > this.now() &&
+			account.tokens.expiresAt > this.now()
 				? account.tokens.accessToken
 				: await withAbort(this.refresh(account), AbortSignal.any([session, ...(signal ? [signal] : [])]))
 		session.throwIfAborted()
@@ -831,7 +936,8 @@ export class ChatGptAuthService {
 		authorization: ChatGptRequestAuthorization,
 		signal?: AbortSignal,
 	): Promise<ChatGptRequestAuthorization> {
-		await this.load()
+		const requestSignal = signal ? AbortSignal.any([authorization.signal, signal]) : authorization.signal
+		await this.load(requestSignal)
 		signal?.throwIfAborted()
 		this.lifetime.signal.throwIfAborted()
 		this.assertAuthorizationCurrent(authorization)
@@ -842,10 +948,7 @@ export class ChatGptAuthService {
 			this.disconnectedAccounts.has(account.id)
 		)
 			throw authError("Sign in with ChatGPT before starting a request.")
-		const accessToken = await withAbort(
-			this.refresh(account, authorization),
-			AbortSignal.any([authorization.signal, ...(signal ? [signal] : [])]),
-		)
+		const accessToken = await withAbort(this.refresh(account, authorization), requestSignal)
 		signal?.throwIfAborted()
 		this.assertAuthorizationCurrent(authorization)
 		return { accessToken, signal: authorization.signal }
@@ -861,6 +964,11 @@ export class ChatGptAuthService {
 		return (await this.authorizeRequest(signal)).accessToken
 	}
 
+	private getPendingRotation(account: Registration): PendingRotation | undefined {
+		const rotation = this.pendingRotations.get(account.id)
+		return rotation?.attemptId === account.tokens?.refreshAttemptId ? rotation : undefined
+	}
+
 	private refresh(account: Registration, rejected?: ChatGptRequestAuthorization): Promise<string> {
 		const pending = this.refreshes.get(account.id)
 		if (pending) return pending
@@ -872,16 +980,36 @@ export class ChatGptAuthService {
 			if (!current?.tokens?.scopes.includes(DIRECT_SCOPE) || this.disconnectedAccounts.has(account.id))
 				throw authError("Sign in with ChatGPT before starting a request.")
 			const previous = current.tokens
-			let tokens = this.pendingRotations.get(account.id)
-			if (!tokens && previous.expiresAt > this.now() && previous.refreshAt > this.now()) {
+			let rotation = this.getPendingRotation(current)
+			if (previous.refreshAttemptId && !rotation) {
+				throw authError(
+					"ChatGPT token refresh could not be confirmed. Sign in again to reconnect.",
+					"chatgpt_refresh_unconfirmed",
+				)
+			}
+			if (!rotation && previous.expiresAt > this.now() && previous.refreshAt > this.now()) {
 				// Another window's replacement is usable without rotating it again. Legacy
 				// token sets did not retain the issuer floor, so keep their scheduled bound.
 				const rejectedCurrentToken = rejected && sameSecret(previous.accessToken, rejected.accessToken)
 				if (!rejectedCurrentToken || (previous.earliestRefreshAt ?? previous.refreshAt) > this.now())
 					return previous.accessToken
 			}
+			// The marker write holds the credential lock. Its change notification must not prevent
+			// account selection or sign-out from cancelling callers while the exchange is pending.
+			this.deferredRotationReload = false
 			try {
-				if (!tokens) {
+				if (!rotation) {
+					// Codex's auth manager records the attempted generation before exchange (reviewed 2026-11-21).
+					// Keep the marker in secure storage so another Alpha host cannot replay a lost response.
+					const attemptId = randomUUID()
+					await this.commit((saved) => ({
+						...saved,
+						accounts: saved.accounts.map((item) =>
+							item.id === account.id
+								? { ...item, tokens: { ...previous, refreshAttemptId: attemptId } }
+								: item,
+						),
+					}))
 					const result = await this.request(TOKEN_ENDPOINT, {
 						method: "POST",
 						headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -892,22 +1020,23 @@ export class ChatGptAuthService {
 							resource: RESOURCE,
 						}),
 					})
-					tokens = this.parseTokens(result, previous)
-					if (tokens.idToken !== previous.idToken) {
-						const identity = await this.validateIdentity(tokens.idToken, account.id)
-						if (identity.subject !== account.subject)
-							throw authError("ChatGPT refreshed a different account identity. Sign in again.")
-					}
-					this.pendingRotations.set(account.id, tokens)
+					const tokens = this.parseTokens(result, previous)
+					rotation = { attemptId, tokens, validated: tokens.idToken === previous.idToken }
+					this.pendingRotations.set(account.id, rotation)
 				}
-				const replacement = tokens
+				const { tokens } = rotation
+				if (!rotation.validated) {
+					const identity = await this.validateIdentity(tokens.idToken, account.id)
+					if (identity.subject !== account.subject) {
+						this.pendingRotations.delete(account.id)
+						throw authError("ChatGPT refreshed a different account identity. Sign in again.")
+					}
+					rotation.validated = true
+				}
 				await this.commit((saved) => ({
 					...saved,
-					accounts: saved.accounts.map((item) =>
-						item.id === account.id ? { ...item, tokens: replacement } : item,
-					),
+					accounts: saved.accounts.map((item) => (item.id === account.id ? { ...item, tokens } : item)),
 				}))
-				this.pendingRotations.delete(account.id)
 				if (!tokens.scopes.includes(DIRECT_SCOPE))
 					throw authError("ChatGPT plan usage is no longer enabled. Sign in again.")
 				return tokens.accessToken
@@ -934,48 +1063,61 @@ export class ChatGptAuthService {
 					}))
 				}
 				throw error
+			} finally {
+				this.resumeRotationReload()
 			}
 		}).finally(() => {
 			this.refreshes.delete(account.id)
+			if (this.saved.accounts.some((item) => item.id === account.id && item.tokens?.refreshAttemptId)) this.emit()
 		})
 		this.refreshes.set(account.id, operation)
 		return operation
 	}
 
-	signOut(): Promise<void> {
-		return (this.signOutOperation ??= this.performSignOut().finally(() => {
+	signOut(expectedAccountId?: string): Promise<void> {
+		if (this.signOutOperation) {
+			if (expectedAccountId === undefined || expectedAccountId === this.signOutOperation.accountId)
+				return this.signOutOperation.completion
+			return Promise.reject(authError("Wait for ChatGPT sign-out to finish."))
+		}
+		const completion = this.performSignOut(expectedAccountId).finally(() => {
 			this.signOutOperation = undefined
-		}))
+		})
+		this.signOutOperation = { accountId: expectedAccountId, completion }
+		return completion
 	}
 
-	private async performSignOut(): Promise<void> {
+	private async performSignOut(expectedAccountId?: string): Promise<void> {
+		const assertAccount = () => {
+			if (expectedAccountId !== undefined && this.saved.activeId !== expectedAccountId) {
+				throw authError(
+					"The active ChatGPT account changed before sign-out.",
+					"chatgpt_sign_out_account_changed",
+				)
+			}
+		}
+		assertAccount()
 		this.cancelSignIn()
 		await this.load()
+		assertAccount()
 		this.signingOut = true
 		const attempts = this.cancelAllSignIns()
 		this.resetSession()
 		this.emit()
-		const accountId = this.saved.activeId
-		if (accountId) this.disconnectedAccounts.add(accountId)
+		const accountId = expectedAccountId ?? this.saved.activeId
 		let confirmed = true
 		try {
 			await Promise.allSettled(attempts.map(({ operation }) => operation))
 			const ids = new Set([accountId, ...attempts.map(({ accountId }) => accountId)])
-			for (const id of ids) {
-				if (!id) continue
-				this.disconnectedAccounts.add(id)
-				await this.refreshes.get(id)?.catch(() => undefined)
-			}
+			for (const id of ids) if (id) await this.refreshes.get(id)?.catch(() => undefined)
 			await this.credentialTransaction(async () => {
+				// A different window may have changed selection while we joined local exchanges.
+				assertAccount()
 				for (const id of ids) {
 					if (!id) continue
+					this.disconnectedAccounts.add(id)
 					const account = this.saved.accounts.find((account) => account.id === id)
-					if (account?.tokens)
-						confirmed =
-							(await this.revoke({
-								...account,
-								tokens: this.pendingRotations.get(id) ?? account.tokens,
-							})) && confirmed
+					if (account?.tokens) confirmed = (await this.revoke(account)) && confirmed
 				}
 				await this.commit((saved) => ({
 					...saved,
@@ -997,7 +1139,9 @@ export class ChatGptAuthService {
 	}
 
 	private async revoke(account: Registration): Promise<boolean> {
-		if (!account.tokens) return true
+		const rotation = this.getPendingRotation(account)
+		const tokens = rotation?.validated ? rotation.tokens : account.tokens
+		if (!tokens) return true
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
 				const discovery = await this.getDiscovery()
@@ -1005,12 +1149,13 @@ export class ChatGptAuthService {
 					method: "POST",
 					headers: { "Content-Type": "application/x-www-form-urlencoded" },
 					body: new URLSearchParams({
-						token: account.tokens.refreshToken,
+						token: tokens.refreshToken,
 						token_type_hint: "refresh_token",
 						client_id: account.id,
 					}),
 				})
-				return true
+				// The old token may already have been consumed, so its revocation cannot confirm the unknown replacement.
+				return !tokens.refreshAttemptId
 			} catch (error) {
 				const status = record(error)?.status
 				if (this.lifetime.signal.aborted || (typeof status === "number" && status < 500)) break
@@ -1021,7 +1166,7 @@ export class ChatGptAuthService {
 	}
 
 	async resetAccounts(): Promise<void> {
-		await this.signOutOperation?.catch(() => undefined)
+		await this.signOutOperation?.completion.catch(() => undefined)
 		this.cancelSignIn()
 		await this.load().catch(() => {
 			this.saved = { version: 1, accounts: [] }
@@ -1036,8 +1181,7 @@ export class ChatGptAuthService {
 			for (const account of this.saved.accounts) this.disconnectedAccounts.add(account.id)
 			await Promise.allSettled(this.refreshes.values())
 			await this.credentialTransaction(async () => {
-				for (const account of this.saved.accounts)
-					await this.revoke({ ...account, tokens: this.pendingRotations.get(account.id) ?? account.tokens })
+				for (const account of this.saved.accounts) await this.revoke(account)
 				try {
 					await this.dependencies.secrets.delete(SECRET_KEY)
 				} catch {
@@ -1046,7 +1190,7 @@ export class ChatGptAuthService {
 					)
 				}
 				this.saved = { version: 1, accounts: [] }
-				this.loaded = Promise.resolve()
+				this.loaded ??= Promise.resolve()
 				this.pendingRotations.clear()
 				this.disconnectedAccounts.clear()
 			}, true)

@@ -994,6 +994,38 @@ describe("SettingsView - Approval Mode", () => {
 		act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "state", state } })))
 	}
 
+	it.each([false, true])("preserves optional grants (%s) through Full Access edits and reopening", (granted) => {
+		const initial = {
+			...settingsForApprovalMode("auto"),
+			approvalModeBypassAcknowledged: true,
+			alwaysAllowWriteProtected: granted,
+			alwaysAllowMcp: granted,
+		}
+		const { unmount } = renderSettingsView("preferences", initial)
+		const select = (mode: string) =>
+			fireEvent.click(within(getPermissionsContent()).getByTestId(`approval-mode-${mode}`))
+		const expectSavedGrants = () => {
+			for (const id of ["always-allow-write-protected-checkbox", "always-allow-mcp-checkbox"]) {
+				expect(within(getPermissionsContent()).getByTestId(id)).toHaveProperty("checked", granted)
+			}
+		}
+		select("bypass")
+		select("ask")
+		select("auto")
+		expectSavedGrants()
+		select("bypass")
+		fireEvent.click(screen.getByTestId("save-button"))
+		const save = vi
+			.mocked(vscode.postMessage)
+			.mock.calls.findLast(([message]) => message.type === "updateSettings")?.[0]
+		expect(save?.updatedSettings?.approvalMode).toBe("bypass")
+		acknowledgeSettingsSave()
+		unmount()
+		renderSettingsView("preferences", { ...initial, ...save?.updatedSettings })
+		select("auto")
+		expectSavedGrants()
+	})
+
 	it("keeps the session dial buffered through live refreshes and saves mode with derived chips", () => {
 		const { revealSection, getSettingsContent } = renderSettingsView()
 		dispatchSettings({ settingsImportedAt: 1, approvalMode: "ask" })

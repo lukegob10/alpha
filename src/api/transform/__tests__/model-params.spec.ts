@@ -1,6 +1,6 @@
 // npx vitest run api/transform/__tests__/model-params.spec.ts
 
-import { type ModelInfo, ANTHROPIC_DEFAULT_MAX_TOKENS } from "@alpha-code/types"
+import { type ModelInfo, ANTHROPIC_DEFAULT_MAX_TOKENS, reasoningEffortsExtended } from "@alpha-code/types"
 
 import { getModelParams } from "../model-params"
 import {
@@ -700,9 +700,7 @@ describe("getModelParams", () => {
 				supportsReasoningEffort: true,
 			}
 
-			const efforts: Array<"low" | "medium" | "high"> = ["low", "medium", "high"]
-
-			efforts.forEach((effort) => {
+			reasoningEffortsExtended.forEach((effort) => {
 				const result = getModelParams({
 					...openaiParams,
 					settings: { reasoningEffort: effort },

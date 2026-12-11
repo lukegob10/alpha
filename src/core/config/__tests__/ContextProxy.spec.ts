@@ -61,6 +61,24 @@ describe("ContextProxy", () => {
 		await proxy.initialize()
 	})
 
+	describe("settings export", () => {
+		it("fails when a saved preference cannot be read and recovers when storage becomes readable", async () => {
+			mockGlobalState.get.mockImplementation((key: string) => {
+				if (key === "soundVolume") throw new Error("storage unavailable")
+			})
+
+			await expect(proxy.export()).rejects.toThrow()
+			mockGlobalState.get.mockImplementation((key: string) => (key === "soundVolume" ? 0.4 : undefined))
+			await expect(proxy.export()).resolves.toMatchObject({ soundVolume: 0.4 })
+		})
+
+		it("rejects invalid saved preferences before preparing a backup", async () => {
+			mockGlobalState.get.mockImplementation((key: string) => (key === "soundVolume" ? "invalid" : undefined))
+
+			await expect(proxy.export()).rejects.toThrow()
+		})
+	})
+
 	describe("retired settings", () => {
 		it("ignores stored and imported speech settings while preserving notification sounds", async () => {
 			const stored = new Map<string, unknown>([
@@ -70,6 +88,7 @@ describe("ContextProxy", () => {
 				["soundVolume", 0.4],
 			])
 			mockGlobalState.get.mockImplementation((key: string) => stored.get(key))
+			mockGlobalState.update.mockImplementation(async (key: string, value: unknown) => stored.set(key, value))
 			const reloaded = new ContextProxy(mockContext)
 			await reloaded.initialize()
 			expect(reloaded.getValues()).not.toHaveProperty("ttsEnabled")
@@ -94,6 +113,7 @@ describe("ContextProxy", () => {
 				["customInstructions", "My instructions"],
 			])
 			mockGlobalState.get.mockImplementation((key: string) => stored.get(key))
+			mockGlobalState.update.mockImplementation(async (key: string, value: unknown) => stored.set(key, value))
 			const reloaded = new ContextProxy(mockContext)
 			await reloaded.initialize()
 			expect(reloaded.getValues()).not.toHaveProperty("personality")
@@ -359,6 +379,53 @@ describe("ContextProxy", () => {
 	})
 
 	describe("storeSecret", () => {
+		it.each(["new-secret", undefined])(
+			"does not install a precommit refresh result while writing %s",
+			async (value) => {
+				let finishWrite!: () => void
+				const pendingWrite = new Promise<void>((resolve) => (finishWrite = resolve))
+				mockSecrets.store.mockReturnValueOnce(pendingWrite)
+				mockSecrets.delete.mockReturnValueOnce(pendingWrite)
+				mockSecrets.get.mockClear()
+
+				const saving = proxy.storeSecret("openAiApiKey", value)
+				try {
+					await proxy.refreshSecrets()
+					expect(mockSecrets.get).toHaveBeenCalledWith("openAiApiKey")
+					expect(proxy.getSecret("openAiApiKey")).toBe(value)
+				} finally {
+					finishWrite()
+					await saving
+				}
+			},
+		)
+
+		it("orders writes per key and restores the last committed value when a later write fails", async () => {
+			let finishFirst!: () => void
+			const firstWrite = new Promise<void>((resolve) => (finishFirst = resolve))
+			const failure = new Error("SecretStorage unavailable")
+			mockSecrets.store.mockImplementation((key: string, value: string) => {
+				if (key === "openAiApiKey" && value === "first") return firstWrite
+				if (key === "openAiApiKey" && value === "second") return Promise.reject(failure)
+				return Promise.resolve()
+			})
+
+			const savingFirst = proxy.storeSecret("openAiApiKey", "first")
+			const savingSecond = proxy.storeSecret("openAiApiKey", "second")
+			const rejection = expect(savingSecond).rejects.toBe(failure)
+			try {
+				await proxy.storeSecret("geminiApiKey", "independent")
+				expect(mockSecrets.store).not.toHaveBeenCalledWith("openAiApiKey", "second")
+				expect(proxy.getSecret("openAiApiKey")).toBe("second")
+				expect(proxy.getSecret("geminiApiKey")).toBe("independent")
+			} finally {
+				finishFirst()
+				await savingFirst
+				await rejection
+			}
+			expect(proxy.getSecret("openAiApiKey")).toBe("first")
+		})
+
 		it.each(["new-secret", undefined])("keeps a newer secret edit to %s during refresh", async (value) => {
 			let finishRead!: (value: string) => void
 			const pendingRead = new Promise<string>((resolve) => (finishRead = resolve))

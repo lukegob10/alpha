@@ -150,6 +150,8 @@ export const scheduledTaskSchema = z.object({
 	id: z.string(),
 	// Persist the creation intent so retries remain idempotent across extension reloads.
 	creationRequestId: scheduledTaskCreationRequestIdSchema.optional(),
+	// Only setup edits advance this revision. Run status and enablement can change independently.
+	setupRevision: z.number().int().nonnegative().optional(),
 	name: z.string(),
 	prompt: z.string(),
 	// Optional for legacy schedules. Model runs must explicitly select a saved profile.
@@ -188,6 +190,19 @@ export const scheduledTaskCreationResultSchema = z.discriminatedUnion("status", 
 ])
 
 export type ScheduledTaskCreationResult = z.infer<typeof scheduledTaskCreationResultSchema>
+
+export const scheduledTaskEditRequestSchema = z.object({
+	requestId: z.guid(),
+	setupRevision: z.number().int().nonnegative(),
+})
+
+export const scheduledTaskEditResultSchema = z.discriminatedUnion("status", [
+	z.object({ requestId: z.guid(), status: z.literal("success"), task: scheduledTaskSchema }),
+	z.object({ requestId: z.guid(), status: z.literal("error"), error: z.enum(["conflict", "save_failed"]) }),
+])
+
+export type ScheduledTaskEditRequest = z.infer<typeof scheduledTaskEditRequestSchema>
+export type ScheduledTaskEditResult = z.infer<typeof scheduledTaskEditResultSchema>
 
 export const scheduledTaskRunSchema = z.object({
 	id: z.string(),
@@ -242,7 +257,21 @@ export type CreateScheduledTaskPayload = {
 	notificationPreference?: ScheduledTaskNotificationPreference
 }
 
-export type UpdateScheduledTaskPayload = Partial<Omit<CreateScheduledTaskPayload, "creationRequestId">> & {
-	enabled?: boolean
-	permissions?: ScheduledTaskPermissionSet
-}
+export const updateScheduledTaskPayloadSchema = scheduledTaskSchema
+	.pick({
+		name: true,
+		prompt: true,
+		apiConfig: true,
+		reasoningPreference: true,
+		execution: true,
+		mode: true,
+		autoApproval: true,
+		schedule: true,
+		workspace: true,
+		notificationPreference: true,
+		enabled: true,
+		permissions: true,
+	})
+	.partial()
+
+export type UpdateScheduledTaskPayload = z.infer<typeof updateScheduledTaskPayloadSchema>

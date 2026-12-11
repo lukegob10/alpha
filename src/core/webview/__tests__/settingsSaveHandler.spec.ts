@@ -6,6 +6,7 @@ import type { GlobalSettings, WebviewMessage } from "@alpha-code/types"
 import { ContextProxy } from "../../config/ContextProxy"
 import type { AlphaProvider } from "../AlphaProvider"
 import { handleSettingsUpdate } from "../settingsSaveHandler"
+import { Terminal } from "../../../integrations/terminal/Terminal"
 
 vi.mock("vscode", async (importOriginal) => ({
 	...(await importOriginal<typeof import("vscode")>()),
@@ -43,6 +44,24 @@ function request(updatedSettings: GlobalSettings, expectedSettings: GlobalSettin
 }
 
 describe("correlated preference saves", () => {
+	it("validates a legacy patch before persisting settings or applying terminal effects", async () => {
+		const test = fixture()
+		const previous = Terminal.getShellIntegrationTimeout()
+		try {
+			await handleSettingsUpdate(test.provider, {
+				type: "updateSettings",
+				updatedSettings: {
+					soundEnabled: true,
+					terminalShellIntegrationTimeout: "immediate",
+				} as unknown as GlobalSettings,
+			})
+			expect(test.update).not.toHaveBeenCalled()
+			expect(Terminal.getShellIntegrationTimeout()).toBe(previous)
+		} finally {
+			Terminal.setShellIntegrationTimeout(previous)
+		}
+	})
+
 	it("ignores a retired reporting key in an old uncorrelated settings payload", async () => {
 		const test = fixture()
 		await handleSettingsUpdate(test.provider, {

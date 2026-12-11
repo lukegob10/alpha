@@ -7,6 +7,14 @@ type AuthView = {
 	postMessageToWebview(message: ExtensionMessage): Promise<void>
 }
 
+function accountFailureMessage(error: unknown): string {
+	// OAuth failures can contain authorization codes or tokens. Only host-owned text crosses IPC.
+	const code = error instanceof Error && "code" in error ? error.code : undefined
+	if (code === "chatgpt_revocation_unconfirmed") return t("common:chatGptAuth.revocationUnconfirmed")
+	if (code === "chatgpt_sign_out_account_changed") return t("common:chatGptAuth.signOutAccountChanged")
+	return t("common:chatGptAuth.failed")
+}
+
 /** Browser sign-in belongs to the host service, so it never holds the settings message queue. */
 export async function handleChatGptAuthMessage(
 	view: AuthView,
@@ -21,26 +29,40 @@ export async function handleChatGptAuthMessage(
 		await post({ type: "chatGptAuthError", text: t("common:chatGptAuth.invalidAction") })
 		return
 	}
+	const action = parsed.data
 	const auth = ChatGptAuthService.tryGetInstance()
+	if (action.type === "chatGptSignOut") {
+		const finish = (text?: string) =>
+			post({ type: "chatGptSignOutResult", requestId: action.requestId, ...(text === undefined ? {} : { text }) })
+		if (!auth) {
+			await finish(t("common:chatGptAuth.unavailable"))
+			return
+		}
+		let failure: string | undefined
+		try {
+			await auth.signOut(action.accountId)
+		} catch (error) {
+			failure = accountFailureMessage(error)
+		}
+		try {
+			await post({ type: "chatGptAuthStatus", chatGptAuthStatus: await auth.getStatus() })
+		} finally {
+			await finish(failure)
+		}
+		return
+	}
 	if (!auth) {
 		await post({ type: "chatGptAuthError", text: t("common:chatGptAuth.unavailable") })
 		return
 	}
 	const publish = async () => post({ type: "chatGptAuthStatus", chatGptAuthStatus: await auth.getStatus() })
 	const reportFailure = async (error: unknown) => {
-		// OAuth failures can contain authorization codes or tokens. Only host-owned text crosses IPC.
 		if (!(error instanceof Error && error.name === "AbortError")) {
-			const unconfirmed =
-				error instanceof Error && "code" in error && error.code === "chatgpt_revocation_unconfirmed"
-			await post({
-				type: "chatGptAuthError",
-				text: t(unconfirmed ? "common:chatGptAuth.revocationUnconfirmed" : "common:chatGptAuth.failed"),
-			})
+			await post({ type: "chatGptAuthError", text: accountFailureMessage(error) })
 		}
 		await publish()
 	}
 	try {
-		const action = parsed.data
 		switch (action.type) {
 			case "chatGptSignIn":
 				// The service owns cancellation and shutdown for this bounded browser operation.
@@ -51,9 +73,6 @@ export async function handleChatGptAuthMessage(
 				break
 			case "chatGptCancelSignIn":
 				auth.cancelSignIn()
-				break
-			case "chatGptSignOut":
-				await auth.signOut()
 				break
 			case "chatGptSelectAccount":
 				await auth.selectAccount(action.accountId)

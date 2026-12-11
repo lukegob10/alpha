@@ -3,6 +3,7 @@ import { watch, type FSWatcher } from "node:fs"
 import path from "path"
 import os from "os"
 import { createHash, randomUUID } from "crypto"
+import { setImmediate as yieldToHost } from "node:timers/promises"
 import { parseDocument, stringify } from "yaml"
 import { z } from "zod"
 import {
@@ -35,6 +36,7 @@ import {
 	type TicketImportPreviewItem,
 } from "@alpha-code/types"
 import { atomicWriteText, withFileLock } from "../../core/task-persistence/atomicWrite"
+import { t } from "../../i18n"
 import { observeTicketProgress, ticketProgressHistorySchema, type TicketProgressHistory } from "./TicketProgress"
 
 const headings = {
@@ -44,6 +46,7 @@ const headings = {
 	implementationSummary: "Implementation summary",
 } as const
 const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+const creationFingerprintKey = "alphaCreationFingerprint"
 const revisionOf = (status: TicketStatus, text: string) => digest(`${status}\0${text}`)
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT"
 const checkCancelled = (signal?: AbortSignal) => signal?.throwIfAborted()
@@ -56,12 +59,27 @@ export type TicketImportPlan = {
 }
 const maxTransferTickets = 1000
 const maxTransferBytes = 16 * 1024 * 1024
+const importYieldInterval = 8
 const transferEntrySchema = z
 	.object({ path: z.string().min(1).max(300), markdown: z.string().max(100000), status: ticketStatusSchema })
 	.strict()
+const sourceClaimsSchema = z.object({ version: z.literal(1), id: ticketIdSchema, complete: z.boolean() }).strict()
+type SourceClaims = z.infer<typeof sourceClaimsSchema>
+const moveJournalSchema = z
+	.object({
+		sourceClaims: sourceClaimsSchema.optional(),
+		id: ticketIdSchema,
+		from: ticketStatusSchema,
+		to: ticketStatusSchema,
+		revision: z.string().regex(/^[a-f0-9]{64}$/),
+		text: z.string(),
+	})
+	.strict()
+	.refine(({ from, to }) => from !== to)
 const importJournalSchema = z
 	.object({
 		version: z.literal(1),
+		sourceClaims: sourceClaimsSchema.optional(),
 		operations: z
 			.array(
 				z
@@ -83,9 +101,25 @@ const importJournalSchema = z
 	})
 	.strict()
 type ImportOperation = z.infer<typeof importJournalSchema>["operations"][number]
+type SourceMove = ImportOperation & { fromStatus: TicketStatus; expectedRevision: string }
+type ClaimedSource = SourceMove | Pick<SourceMove, "id" | "fromStatus" | "expectedRevision">
+const isSourceMove = (operation: ImportOperation): operation is SourceMove =>
+	operation.fromStatus !== undefined &&
+	operation.fromStatus !== operation.status &&
+	operation.expectedRevision !== undefined
+
+async function statIfPresent(file: string) {
+	try {
+		return await fs.lstat(file)
+	} catch (error) {
+		if (missing(error)) return undefined
+		throw error
+	}
+}
 const deleteJournalSchema = z
 	.object({
 		version: z.literal(1),
+		sourceClaims: sourceClaimsSchema.optional(),
 		tickets: z
 			.array(
 				z
@@ -124,6 +158,8 @@ function compareTickets(
 	)
 }
 const normalizeSearchText = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")
+const hasReference = (ticket: Pick<Ticket, "reference">, normalized: string) =>
+	ticket.reference !== undefined && normalizeTicketReference(ticket.reference) === normalized
 type TicketSearchEntry = {
 	signature: string
 	ticket: TicketSearchResponse["tickets"][number]
@@ -136,6 +172,8 @@ type TicketSearchCache = {
 	metadata?: Map<string, string>
 	checking?: Promise<void>
 	changed: Set<string>
+	changeRevision: number
+	checkedChangeRevision: number
 	directories?: string
 	bytes: number
 	generation: number
@@ -190,13 +228,15 @@ function sections(body: string) {
 	const starts: { title: string; start: number; content: number }[] = []
 	let fence: string | undefined
 	for (const match of body.matchAll(/^.*(?:\r?\n|$)/gm)) {
-		const line = match[0].trimEnd()
-		const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+		const marker = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(match[0])
 		if (marker) {
-			if (!fence) fence = marker
-			else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined
+			const [, run, suffix] = marker
+			if (fence) {
+				if (run.startsWith(fence) && /^[ \t]*$/.test(suffix)) fence = undefined
+			} else if (run.startsWith("~") || !suffix.includes("`")) fence = run
 			continue
 		}
+		const line = match[0].trimEnd()
 		if (!fence && line.startsWith("## "))
 			starts.push({ title: line.slice(3), start: match.index!, content: match.index! + match[0].length })
 	}
@@ -436,6 +476,15 @@ export class TicketStore {
 		return fs.readFile(file, "utf8")
 	}
 
+	private async readIfPresent(file: string): Promise<string | undefined> {
+		try {
+			return await this.raw(file)
+		} catch (error) {
+			if (missing(error)) return undefined
+			throw error
+		}
+	}
+
 	private parse(
 		raw: string,
 		status: TicketStatus,
@@ -494,7 +543,7 @@ export class TicketStore {
 		return text
 	}
 
-	private async locate(id: string) {
+	private async findById(id: string) {
 		const found: { file: string; raw: string; ticket: Ticket; metadata: Record<string, unknown>; body: string }[] =
 			[]
 		for (const status of ticketStatusSchema.options) {
@@ -508,9 +557,14 @@ export class TicketStore {
 				if (!missing(error)) throw error
 			}
 		}
-		if (found.length !== 1)
-			throw new Error(found.length ? "Duplicate ticket ID; repair Markdown files" : "Ticket not found")
+		if (found.length > 1) throw new Error("Duplicate ticket ID; repair Markdown files")
 		return found[0]
+	}
+
+	private async locate(id: string) {
+		const found = await this.findById(id)
+		if (!found) throw new Error("Ticket not found")
+		return found
 	}
 
 	async read(id: string, signal?: AbortSignal): Promise<Ticket> {
@@ -538,7 +592,7 @@ export class TicketStore {
 					const expectedReference = ticketIdSchema.safeParse(normalizedLocator).success
 						? undefined
 						: normalizeTicketReference(normalizedLocator)
-					if (expectedReference && normalizeTicketReference(ticket.reference ?? "") !== expectedReference)
+					if (expectedReference && !hasReference(ticket, expectedReference))
 						throw new Error("Ticket reference changed during attachment loading; reload")
 					results.push({ ticket })
 				} catch (error) {
@@ -615,9 +669,7 @@ export class TicketStore {
 		if (ticketIdSchema.safeParse(locator).success) return locator
 		const reference = normalizeTicketReference(locator)
 		const tickets = referenceTickets ? await referenceTickets() : (await this.scan(signal)).tickets
-		const matches = tickets.filter(
-			(ticket) => ticket.reference && normalizeTicketReference(ticket.reference) === reference,
-		)
+		const matches = tickets.filter((ticket) => reference && hasReference(ticket, reference))
 		if (matches.length > 1) throw new Error("Duplicate ticket reference; repair Markdown files")
 		if (!matches.length) throw new Error("Alpha ticket not found in this project; use list_tickets to search")
 		return matches[0].id
@@ -650,7 +702,7 @@ export class TicketStore {
 						(!filter.status || ticket.status === filter.status) &&
 						(filter.type === undefined || (ticket.type ?? null) === filter.type) &&
 						(reference
-							? ticket.reference === reference
+							? hasReference(ticket, reference)
 							: terms.every((term) =>
 									`${ticket.reference ?? ""}\n${ticket.name}\n${ticket.description}\n${ticket.context}`
 										.toLowerCase()
@@ -721,7 +773,7 @@ export class TicketStore {
 								(!filter.status || ticket.status === filter.status) &&
 								(filter.type === undefined || (ticket.type ?? null) === filter.type) &&
 								(reference
-									? ticket.reference === reference
+									? hasReference(ticket, reference)
 									: terms.every((term) =>
 											`${ticket.reference ?? ""}\n${ticket.name}\n${ticket.description}\n${ticket.context}`
 												.toLowerCase()
@@ -750,6 +802,7 @@ export class TicketStore {
 				const current = await this.locate(ticket.id)
 				if (current.ticket.revision !== ticket.revision)
 					throw new Error("Ticket changed during export; try again")
+				delete current.metadata[creationFingerprintKey]
 				const markdown = this.serialize(
 					{ ...current.ticket, linkedTaskIds: [] },
 					current.metadata,
@@ -803,6 +856,7 @@ export class TicketStore {
 			const source = this.parse(entry.markdown, entry.status)
 			if (entry.path !== `${entry.status}/${source.ticket.id}.md`)
 				throw new Error("Imported ticket identity does not match its path")
+			delete source.metadata[creationFingerprintKey]
 			parsed.push({ ...entry, ...source })
 			// Large batches must give cancellation and extension-host events a chance between YAML parses.
 			if (parsed.length % 32 === 0) await new Promise<void>((resolve) => setImmediate(resolve))
@@ -812,6 +866,8 @@ export class TicketStore {
 	}
 
 	private comparableTicket(ticket: Ticket, metadata: Record<string, unknown>, body: string): string {
+		const portableMetadata = { ...metadata }
+		delete portableMetadata[creationFingerprintKey]
 		return (
 			this.serialize(
 				{
@@ -822,7 +878,7 @@ export class TicketStore {
 					completedAt: undefined,
 					linkedTaskIds: [],
 				},
-				metadata,
+				portableMetadata,
 				body,
 			).replace(/\r\n/g, "\n") + `\0${ticket.status}`
 		)
@@ -940,7 +996,9 @@ export class TicketStore {
 			const operations: ImportOperation[] = []
 			const changed: Ticket[] = []
 			let skipped = 0
-			for (const source of sources) {
+			for (const [index, source] of sources.entries()) {
+				// Copies can serialize an entire batch without awaiting filesystem work.
+				if (index > 0 && index % importYieldInterval === 0) await yieldToHost()
 				checkCancelled(signal)
 				const existing = options.mode === "update" ? local.get(source.ticket.id) : undefined
 				const old = existing && (await this.locate(existing.id))
@@ -1031,6 +1089,8 @@ export class TicketStore {
 			const cache: TicketSearchCache = TicketStore.searches.get(directory) ?? {
 				files: new Map(),
 				changed: new Set(),
+				changeRevision: 0,
+				checkedChangeRevision: 0,
 				bytes: 0,
 				generation: 0,
 			}
@@ -1053,7 +1113,6 @@ export class TicketStore {
 			let entries: TicketSearchEntry[]
 			for (;;) {
 				checkCancelled(signal)
-				if (!cache.refreshing) await TicketStore.joinPending(this.checkSearchChanges(cache), signal)
 				const generation = cache.generation
 				if (!cache.entries && !cache.refreshing) {
 					const refresh = this.refreshSearch(cache, generation)
@@ -1064,6 +1123,7 @@ export class TicketStore {
 					void refresh.then(settled, settled)
 				}
 				entries = cache.entries ?? (await TicketStore.joinPending(cache.refreshing!, signal))
+				await TicketStore.joinPending(this.checkSearchChanges(cache), signal)
 				if (cache.generation === generation) break
 			}
 			checkCancelled(signal)
@@ -1078,7 +1138,7 @@ export class TicketStore {
 						id.success
 							? entry.ticket.id !== id.data
 							: reference
-								? entry.ticket.reference !== reference
+								? !hasReference(entry.ticket, reference)
 								: number !== undefined
 									? Number(entry.ticket.reference?.split("-")[1]) !== number
 									: !terms.every((term) => entry.text.includes(term))
@@ -1134,8 +1194,10 @@ export class TicketStore {
 				const parts = relative.split(/[\\/]/)
 				if (parts.length !== 2 || !ticketStatusSchema.safeParse(parts[0]).success || !parts[1].endsWith(".md"))
 					return
-				if (cache.changed.size < maxSearchFiles) cache.changed.add(path.join(this.directory, ...parts))
-				else {
+				if (cache.changed.size < maxSearchFiles) {
+					cache.changed.add(path.join(this.directory, ...parts))
+					cache.changeRevision++
+				} else {
 					watcher.close()
 					cache.watcher = undefined
 					cache.generation++
@@ -1181,9 +1243,12 @@ export class TicketStore {
 		cache.directories = signature
 	}
 
-	private checkSearchChanges(cache: TicketSearchCache): Promise<void> {
-		if (cache.checking) return cache.checking
+	private checkSearchChanges(cache: TicketSearchCache, requiredRevision = cache.changeRevision): Promise<void> {
+		if (cache.checkedChangeRevision >= requiredRevision) return Promise.resolve()
+		// An in-flight check may have captured its paths before this caller's notification arrived.
+		if (cache.checking) return cache.checking.then(() => this.checkSearchChanges(cache, requiredRevision))
 		const generation = cache.generation
+		const revision = cache.changeRevision
 		const changed = [...cache.changed]
 		cache.changed.clear()
 		// Watchers also report reads/access changes. Only content or identity changes invalidate the index.
@@ -1208,9 +1273,12 @@ export class TicketStore {
 		})()
 		cache.checking = check
 		const settled = () => {
-			if (cache.checking === check) cache.checking = undefined
+			cache.checking = undefined
 		}
-		void check.then(settled, settled)
+		void check.then(() => {
+			cache.checkedChangeRevision = revision
+			settled()
+		}, settled)
 		return check
 	}
 
@@ -1321,19 +1389,37 @@ export class TicketStore {
 		cache.bytes -= entry.bytes
 	}
 
-	async create(input: CreateTicket, signal?: AbortSignal, initialStatus: TicketStatus = "backlog"): Promise<Ticket> {
+	async create(
+		input: CreateTicket,
+		signal?: AbortSignal,
+		initialStatus: TicketStatus = "backlog",
+		creationId?: string,
+	): Promise<Ticket> {
 		const fields = createTicketSchema.parse(input)
+		const status = ticketStatusSchema.parse(initialStatus)
+		const intent = ticketIdSchema.optional().parse(creationId)?.toLowerCase()
+		const fingerprint = intent && digest(JSON.stringify([status, fields]))
 		return this.transaction(async () => {
+			if (intent) {
+				const existing = await this.findById(intent)
+				if (existing) {
+					if (existing.metadata[creationFingerprintKey] !== fingerprint)
+						throw new Error(
+							t("common:ticketCreation.conflict", { reference: existing.ticket.reference ?? intent }),
+						)
+					return existing.ticket
+				}
+			}
 			const { tickets } = await this.scan(signal)
 			const sequence = await this.sequence(tickets)
 			const now = new Date().toISOString()
 			const ticket: Ticket = {
 				schemaVersion: 1,
-				id: randomUUID(),
-				status: initialStatus,
+				id: intent ?? randomUUID(),
+				status,
 				createdAt: now,
 				updatedAt: now,
-				completedAt: initialStatus === "complete" ? now : undefined,
+				completedAt: status === "complete" ? now : undefined,
 				linkedTaskIds: [],
 				revision: "",
 				description: "",
@@ -1347,7 +1433,9 @@ export class TicketStore {
 			const file = this.file(ticket.id, ticket.status)
 			await this.safe(file)
 			checkCancelled(signal)
-			await atomicWriteText(file, this.serialize(ticket), { requireAtomicReplace: true })
+			// Store the proof of the original request in the same write as the ticket.
+			const metadata = fingerprint ? { [creationFingerprintKey]: fingerprint } : undefined
+			await atomicWriteText(file, this.serialize(ticket, metadata), { requireAtomicReplace: true })
 			return (await this.locate(ticket.id)).ticket
 		}, signal)
 	}
@@ -1385,13 +1473,15 @@ export class TicketStore {
 				// A durable intent lets the next transaction finish a move after a crash.
 				await atomicWriteText(
 					path.join(this.directory, ".move.json"),
-					JSON.stringify({
-						id: ticket.id,
-						from: old.ticket.status,
-						to: ticket.status,
-						revision: old.ticket.revision,
-						text,
-					}),
+					JSON.stringify(
+						moveJournalSchema.parse({
+							id: ticket.id,
+							from: old.ticket.status,
+							to: ticket.status,
+							revision: old.ticket.revision,
+							text,
+						}),
+					),
 					{ requireAtomicReplace: true },
 				)
 				await this.recover()
@@ -1406,7 +1496,7 @@ export class TicketStore {
 			const old = await this.locate(await this.resolveId(request.id, signal))
 			if (old.ticket.revision !== request.expectedRevision)
 				throw new Error("Ticket changed; reload before deleting. The ticket has not been deleted.")
-			const { tickets } = await this.scan(signal)
+			const tickets = await this.scanDeletionCandidates(signal)
 			const sequence = await this.sequence(tickets)
 			if (tickets.some((ticket) => ticket.parentId === old.ticket.id))
 				throw new Error("Detach or delete child tickets before deleting their parent")
@@ -1418,8 +1508,7 @@ export class TicketStore {
 			const current = await this.locate(old.ticket.id)
 			if (current.ticket.revision !== request.expectedRevision || current.file !== old.file)
 				throw new Error("Ticket changed; reload before deleting. The ticket has not been deleted.")
-			checkCancelled(signal)
-			await fs.unlink(current.file)
+			await this.commitDeletion([current.ticket], signal)
 			return current.ticket
 		}, signal)
 	}
@@ -1428,8 +1517,7 @@ export class TicketStore {
 	async deleteMany(input: DeleteTickets, signal?: AbortSignal): Promise<Ticket[]> {
 		const request = deleteTicketsSchema.parse(input)
 		return this.transaction(async () => {
-			const { tickets, invalidFiles } = await this.scan(signal)
-			if (invalidFiles.length) throw new Error("Repair invalid ticket Markdown files before deleting tickets")
+			const tickets = await this.scanDeletionCandidates(signal)
 			const byId = this.uniqueTickets(tickets)
 			const selected = new Set(request.tickets.map((ticket) => ticket.id))
 			const originals = request.tickets.map(({ id, expectedRevision }) => {
@@ -1441,23 +1529,35 @@ export class TicketStore {
 			this.assertDeleteClosure(tickets, selected)
 			const ordered = this.orderDeletionTargets(originals)
 			const sequence = await this.sequence(tickets)
-			const journal = path.join(this.directory, ".delete.json")
 			const sequenceFile = path.join(this.directory, ".sequence.json")
-			await this.safe(journal)
 			await this.safe(sequenceFile)
-			const intent = deleteJournalSchema.parse({
-				version: 1,
-				tickets: ordered.map(({ id, status, revision }) => ({ id, status, revision })),
-			})
 			checkCancelled(signal)
 			// Reserve the high-water mark once; cancellation can leave gaps but never reuse references.
 			await atomicWriteText(sequenceFile, JSON.stringify(sequence), { requireAtomicReplace: true })
-			checkCancelled(signal)
-			await atomicWriteText(journal, JSON.stringify(intent), { requireAtomicReplace: true })
-			// Once durable, finish the batch or retain a replayable intent; never report a partial success.
-			await this.recoverDelete()
+			await this.commitDeletion(ordered, signal)
 			return originals
 		}, signal)
+	}
+
+	private async commitDeletion(tickets: Ticket[], signal?: AbortSignal): Promise<void> {
+		const journal = path.join(this.directory, ".delete.json")
+		await this.safe(journal)
+		const intent = deleteJournalSchema.parse({
+			version: 1,
+			sourceClaims: { version: 1, id: randomUUID(), complete: false },
+			tickets: tickets.map(({ id, status, revision }) => ({ id, status, revision })),
+		})
+		checkCancelled(signal)
+		await atomicWriteText(journal, JSON.stringify(intent), { requireAtomicReplace: true })
+		// Once durable, finish deletion or retain the exact selection for recovery.
+		await this.recoverDelete()
+	}
+
+	private async scanDeletionCandidates(signal?: AbortSignal): Promise<Ticket[]> {
+		const { tickets, invalidFiles } = await this.scan(signal)
+		// An unreadable ticket may be a child of a deletion target.
+		if (invalidFiles.length) throw new Error("Repair invalid ticket Markdown files before deleting tickets")
+		return tickets
 	}
 
 	private assertDeleteClosure(tickets: Ticket[], selected: Set<string>): void {
@@ -1505,6 +1605,14 @@ export class TicketStore {
 			throw error
 		}
 		const intent = deleteJournalSchema.parse(JSON.parse(raw))
+		const sources = intent.tickets.map(({ id, status, revision }) => ({
+			id,
+			fromStatus: status,
+			expectedRevision: revision,
+		}))
+		if (intent.sourceClaims) {
+			for (const source of sources) await this.checkSourceClaim(source, intent.sourceClaims)
+		}
 		const selected = new Set(intent.tickets.map((ticket) => ticket.id))
 		const expected = new Map(intent.tickets.map((ticket) => [ticket.id, ticket]))
 		const { tickets, invalidFiles } = await this.scan()
@@ -1513,13 +1621,17 @@ export class TicketStore {
 		const remaining: Ticket[] = []
 		for (const ticket of intent.tickets) {
 			const current = byId.get(ticket.id)
-			if (!current) continue // An earlier attempt may already have unlinked this exact record.
-			if (current.status !== ticket.status || current.revision !== ticket.revision)
+			if (!current) continue // An earlier attempt may already have removed this exact record.
+			if (
+				intent.sourceClaims?.complete ||
+				current.status !== ticket.status ||
+				current.revision !== ticket.revision
+			)
 				throw new Error("Ticket deletion conflicts with an external edit; repair the deletion journal")
 			remaining.push(current)
 		}
 		this.assertDeleteClosure(tickets, selected)
-		// Preflight every target again before any unlink. One stale member must preserve the entire remaining batch.
+		// Preflight every target again before claiming any remaining member of the batch.
 		for (const ticket of remaining) {
 			const current = (await this.locate(ticket.id)).ticket
 			if (current.status !== ticket.status || current.revision !== ticket.revision)
@@ -1593,7 +1705,11 @@ export class TicketStore {
 				revisionOf(original.status, await this.raw(current.file)) !== original.revision
 			)
 				throw new Error("Ticket deletion conflicts with an external edit; repair the deletion journal")
-			await fs.unlink(current.file)
+			await this.retireSource(journal, intent, {
+				id: original.id,
+				fromStatus: original.status,
+				expectedRevision: original.revision,
+			})
 			removed.add(ticket.id)
 			expectedFiles.delete(path.join(ticket.status, `${ticket.id}.md`))
 		}
@@ -1601,6 +1717,78 @@ export class TicketStore {
 		if (final.invalidFiles.length || final.tickets.some((ticket) => selected.has(ticket.id)))
 			throw new Error("Ticket deletion conflicts with an external replacement; repair the deletion journal")
 		this.assertDeleteClosure(final.tickets, selected)
+		await this.finishJournal(journal, intent, sources)
+	}
+
+	private sourceClaimPath(claims: SourceClaims, move: ClaimedSource): string {
+		// A sibling can be renamed and restored even when the status directory is a separate volume.
+		return path.join(this.directory, move.fromStatus, `.source-${claims.id}-${move.id}.tmp`)
+	}
+
+	private async writeClaimState(journal: string, intent: { sourceClaims?: SourceClaims }, complete: boolean) {
+		const sourceClaims: SourceClaims = { version: 1, id: intent.sourceClaims?.id ?? randomUUID(), complete }
+		const text = JSON.stringify({ ...intent, sourceClaims })
+		if (Buffer.byteLength(text, "utf8") > maxTransferBytes * 2)
+			throw new Error("Ticket journal exceeds its size limit")
+		// Existing strict readers stop on this extension before any public source name is detached.
+		await atomicWriteText(journal, text, { requireAtomicReplace: true })
+		intent.sourceClaims = sourceClaims
+		return sourceClaims
+	}
+
+	private async checkSourceClaim(move: ClaimedSource, claims: SourceClaims, cleanup = false): Promise<void> {
+		const slot = this.sourceClaimPath(claims, move)
+		const source = this.file(move.id, move.fromStatus)
+		const operation = "status" in move ? "move" : "deletion"
+		const conflict = `Ticket ${operation} conflicts with an external edit; repair the pending journal and preserve ${path.basename(slot)}`
+		await this.safe(slot)
+		const entry = await statIfPresent(slot)
+		if (!entry) {
+			// After commit, never claim a newly recreated public name, even if it has the original bytes.
+			if (claims.complete && (await statIfPresent(source))) throw new Error(conflict)
+			return
+		}
+		if (!entry.isFile()) throw new Error(conflict)
+		try {
+			if (
+				(await statIfPresent(source)) ||
+				("status" in move && (await this.raw(this.file(move.id, move.status))) !== move.text) ||
+				revisionOf(move.fromStatus, await this.raw(slot)) !== move.expectedRevision
+			)
+				throw new Error(conflict)
+		} catch (error) {
+			// Restore the exact detached object only if the editor has not already recreated the source.
+			await this.safe(source)
+			try {
+				await fs.link(slot, source)
+			} catch (restoreError) {
+				if ((restoreError as NodeJS.ErrnoException).code !== "EEXIST")
+					throw new AggregateError([error, restoreError], conflict)
+			}
+			throw new Error(conflict, { cause: error })
+		}
+		if (cleanup) await fs.unlink(slot)
+	}
+
+	private async retireSource(journal: string, intent: { sourceClaims?: SourceClaims }, move: ClaimedSource) {
+		const claims = intent.sourceClaims ?? (await this.writeClaimState(journal, intent, false))
+		const slot = this.sourceClaimPath(claims, move)
+		await this.safe(slot)
+		if (!claims.complete && !(await statIfPresent(slot))) {
+			// Rename first so validation and deletion apply to the object actually removed from the public name.
+			await fs.rename(this.file(move.id, move.fromStatus), slot)
+		}
+		await this.checkSourceClaim(move, claims)
+	}
+
+	private async finishJournal(journal: string, intent: { sourceClaims?: SourceClaims }, moves: ClaimedSource[]) {
+		if (intent.sourceClaims) {
+			// Persist once per batch. Replay after a partial cleanup only touches private claim slots.
+			const claims = intent.sourceClaims.complete
+				? intent.sourceClaims
+				: await this.writeClaimState(journal, intent, true)
+			for (const move of moves) await this.checkSourceClaim(move, claims, true)
+		}
 		await fs.unlink(journal)
 	}
 
@@ -1619,7 +1807,9 @@ export class TicketStore {
 		const intent = importJournalSchema.parse(JSON.parse(text))
 		const ids = new Set<string>()
 		let totalBytes = 0
-		const incoming = intent.operations.map((operation) => {
+		const incoming: Ticket[] = []
+		for (const [index, operation] of intent.operations.entries()) {
+			if (index > 0 && index % importYieldInterval === 0) await yieldToHost()
 			if (ids.has(operation.id)) throw new Error("Duplicate ticket ID in import journal")
 			ids.add(operation.id)
 			const bytes = Buffer.byteLength(operation.text, "utf8")
@@ -1627,23 +1817,20 @@ export class TicketStore {
 			totalBytes += bytes
 			const ticket = this.parse(operation.text, operation.status).ticket
 			if (ticket.id !== operation.id) throw new Error("Invalid ticket import ID")
-			return ticket
-		})
+			incoming.push(ticket)
+		}
 		if (totalBytes > maxTransferBytes) throw new Error("Ticket import exceeds 16 MiB")
-		const readOptional = async (file: string): Promise<string | undefined> => {
-			try {
-				return await this.raw(file)
-			} catch (error) {
-				if (missing(error)) return undefined
-				throw error
-			}
+		const moves = intent.operations.filter(isSourceMove)
+		if (intent.sourceClaims) {
+			if (!moves.length) throw new Error("Invalid source claims in ticket import journal")
+			for (const move of moves) await this.checkSourceClaim(move, intent.sourceClaims)
 		}
 		const inspectOperation = async (operation: ImportOperation) => {
 			const target = this.file(operation.id, operation.status)
 			const source = operation.fromStatus ? this.file(operation.id, operation.fromStatus) : undefined
 			await this.safe(target)
-			const targetText = await readOptional(target)
-			const sourceText = source === target ? targetText : source ? await readOptional(source) : undefined
+			const targetText = await this.readIfPresent(target)
+			const sourceText = source === target ? targetText : source ? await this.readIfPresent(source) : undefined
 			const targetMatches = targetText === operation.text
 			const sourceMatches =
 				sourceText !== undefined &&
@@ -1657,7 +1844,7 @@ export class TicketStore {
 				throw new Error("Ticket import conflicts with an external edit; repair the import journal")
 			for (const status of ticketStatusSchema.options) {
 				const file = this.file(operation.id, status)
-				if (file !== source && file !== target && (await readOptional(file)) !== undefined)
+				if (file !== source && file !== target && (await this.readIfPresent(file)) !== undefined)
 					throw new Error("Duplicate ticket ID conflicts with the import journal")
 			}
 			return { source, sourceText, target, targetMatches }
@@ -1669,18 +1856,29 @@ export class TicketStore {
 		this.uniqueTickets(candidates)
 		await this.sequence(candidates)
 		for (const ticket of incoming) this.validateParent(candidates, ticket.id, ticket.parentId)
-		for (const operation of intent.operations) await inspectOperation(operation)
 		for (const operation of intent.operations) {
 			const current = await inspectOperation(operation)
-			if (!current.targetMatches)
-				await atomicWriteText(current.target, operation.text, { requireAtomicReplace: true })
-			if (current.source && current.source !== current.target && current.sourceText !== undefined) {
-				if ((await this.raw(current.source)) !== current.sourceText)
-					throw new Error("Ticket import source changed; repair the import journal")
-				await fs.unlink(current.source)
+			if (intent.sourceClaims?.complete && !current.targetMatches)
+				throw new Error("Ticket import conflicts with an external edit; repair the import journal")
+		}
+		if (intent.sourceClaims?.complete) return this.finishJournal(journal, intent, moves)
+		for (const operation of intent.operations) {
+			const current = await inspectOperation(operation)
+			if (!current.targetMatches) {
+				const publication =
+					current.source === current.target ? { requireAtomicReplace: true } : { createOnly: true }
+				await atomicWriteText(current.target, operation.text, publication)
+			}
+			if (isSourceMove(operation) && current.source && current.sourceText !== undefined) {
+				if (
+					(await this.raw(current.target)) !== operation.text ||
+					(await this.raw(current.source)) !== current.sourceText
+				)
+					throw new Error("Ticket import conflicts with an external edit; repair the import journal")
+				await this.retireSource(journal, intent, operation)
 			}
 		}
-		await fs.unlink(journal)
+		await this.finishJournal(journal, intent, moves)
 	}
 
 	private async recoverMove(): Promise<void> {
@@ -1694,38 +1892,45 @@ export class TicketStore {
 			if (missing(error)) return
 			throw error
 		}
-		const intent = JSON.parse(raw) as {
-			id: string
-			from: TicketStatus
-			to: TicketStatus
-			revision: string
-			text: string
+		let payload: unknown
+		try {
+			payload = JSON.parse(raw)
+		} catch {
+			throw new Error("Invalid ticket move journal")
 		}
-		const source = this.file(intent.id, intent.from),
-			target = this.file(intent.id, intent.to)
-		if (source === target || typeof intent.text !== "string") throw new Error("Invalid ticket move journal")
+		const parsed = moveJournalSchema.safeParse(payload)
+		if (!parsed.success) throw new Error("Invalid ticket move journal")
+		const intent = parsed.data
+		const source = this.file(intent.id, intent.from)
+		const target = this.file(intent.id, intent.to)
 		if (Buffer.byteLength(intent.text, "utf8") > 100000) throw new Error("Ticket exceeds 100 KB")
 		if (this.parse(intent.text, intent.to).ticket.id !== intent.id) throw new Error("Invalid ticket move ID")
+		const move: SourceMove = {
+			id: intent.id,
+			fromStatus: intent.from,
+			expectedRevision: intent.revision,
+			status: intent.to,
+			text: intent.text,
+		}
+		if (intent.sourceClaims) await this.checkSourceClaim(move, intent.sourceClaims)
 		await this.safe(source)
 		await this.safe(target)
-		let sourceText: string | undefined, targetText: string | undefined
-		try {
-			sourceText = await this.raw(source)
-		} catch (error) {
-			if (!missing(error)) throw error
-		}
-		try {
-			targetText = await this.raw(target)
-		} catch (error) {
-			if (!missing(error)) throw error
-		}
+		const sourceText = await this.readIfPresent(source)
+		const targetText = await this.readIfPresent(target)
 		if (
+			(sourceText === undefined && targetText === undefined) ||
 			(sourceText !== undefined && revisionOf(intent.from, sourceText) !== intent.revision) ||
-			(targetText !== undefined && targetText !== intent.text)
+			(targetText !== undefined && targetText !== intent.text) ||
+			(intent.sourceClaims?.complete && (sourceText !== undefined || targetText !== intent.text))
 		)
 			throw new Error("Ticket move conflicts with an external edit; repair the move journal")
-		if (targetText === undefined) await atomicWriteText(target, intent.text, { requireAtomicReplace: true })
-		if (sourceText !== undefined) await fs.unlink(source)
-		await fs.unlink(journal)
+		if (targetText === undefined) await atomicWriteText(target, intent.text, { createOnly: true })
+		if (sourceText !== undefined) {
+			// Publishing the destination can take time. Keep the source and the journal if either copy changed.
+			if ((await this.raw(target)) !== intent.text || (await this.raw(source)) !== sourceText)
+				throw new Error("Ticket move conflicts with an external edit; repair the move journal")
+			await this.retireSource(journal, intent, move)
+		}
+		await this.finishJournal(journal, intent, [move])
 	}
 }

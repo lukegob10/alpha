@@ -10,11 +10,12 @@ import { formatResponse } from "../prompts/responses"
 import { RecordSource } from "../context-tracking/FileContextTrackerTypes"
 import { fileExistsAtPath } from "../../utils/fs"
 import { arePathsEqual } from "../../utils/path"
-import { sanitizeUnifiedDiff, computeDiffStats } from "../diff/stats"
 import { BaseTool, ToolCallbacks } from "./BaseTool"
 import type { ToolResponse, ToolUse } from "../../shared/tools"
 import { parsePatch, ParseError, processAllHunks } from "./apply-patch"
-import type { ApplyPatchFileChange } from "./apply-patch"
+import type { ApplyPatchFileChange, Hunk } from "./apply-patch"
+import { formatPatchPreview } from "./helpers/formatPatchPreview"
+import { PatchRemovalRecoveryError, removeApprovedFile } from "./conditionalFileRemoval"
 import { getTaskReadablePath, isTaskPathOutsideWorkspace } from "./taskPathPresentation"
 import type { ExpectedFileState, WriteDiagnosticsBatch } from "../../integrations/editor/DiffViewProvider"
 import { t } from "../../i18n"
@@ -45,16 +46,42 @@ interface PreflightChange {
 	change: ApplyPatchFileChange
 	isWriteProtected: boolean
 	expectedMoveFileState?: ExpectedFileState
-	expectedDeleteStat?: BigIntStats
+	expectedRemovalStat?: BigIntStats
 }
 
 function isPatchCancelled(task: Task, callbacks: ToolCallbacks): boolean {
-	return !!(callbacks.signal?.aborted || task.abort || task.abandoned)
+	return !!((callbacks.signal ?? task.getTaskCancellationSignal())?.aborted || task.abort || task.abandoned)
 }
 
 function assertPatchPathAccess(task: Task, relPath: string): void {
 	if (task.alphaIgnoreController?.validateAccess(relPath) === false) {
 		throw new Error(formatResponse.alphaIgnoreError(relPath))
+	}
+}
+
+function writeProtectionChangedMessage(relPath: string): string {
+	return `Write protection changed after approval: ${relPath}`
+}
+
+function assertPatchWriteProtection(task: Task, relPath: string, wasWriteProtected: boolean): void {
+	if (!wasWriteProtected && task.alphaProtectedController?.isWriteProtected(relPath)) {
+		throw new Error(writeProtectionChangedMessage(relPath))
+	}
+}
+
+function assertSourceEditorClean(absolutePath: string, relPath: string): void {
+	if (
+		vscode.workspace.textDocuments.some(
+			(document) =>
+				document.uri.scheme === "file" && arePathsEqual(document.uri.fsPath, absolutePath) && document.isDirty,
+		)
+	) {
+		throw new Error(
+			t("tools:fileConflicts.delete", {
+				path: relPath,
+				reason: t("tools:fileConflicts.reasons.fileUnsavedChanges"),
+			}),
+		)
 	}
 }
 
@@ -119,7 +146,11 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			}
 
 			if (parsedPatch.hunks.length === 0) {
-				pushToolResult("No file operations found in patch.")
+				// Codex apply-patch/src/lib.rs rejects an empty hunk list (2026-11-21).
+				callbacks.setResultMetadata?.({ status: "error" })
+				task.consecutiveMistakeCount++
+				task.recordToolError("apply_patch")
+				pushToolResult(formatResponse.toolError(t("tools:applyPatch.noOperations")))
 				return
 			}
 
@@ -131,18 +162,6 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			}))
 			const prepared: Array<PreflightChange | undefined> = []
 			let status: ApplyPatchChangeOutcome["status"] = "success"
-			// Codex b75d1e89665 rejects duplicate resolved source paths before effects.
-			// Preparing both against the original bytes would otherwise let the first
-			// operation commit before the second fails its stale-content check.
-			const sourcePaths: string[] = []
-			for (const hunk of parsedPatch.hunks) {
-				const resolved = path.resolve(task.cwd, hunk.path)
-				if (sourcePaths.some((source) => arePathsEqual(source, resolved))) {
-					throw new Error(`Multiple operations target ${hunk.path}`)
-				}
-				sourcePaths.push(resolved)
-			}
-
 			// Validate the full patch before approval. Report every target's outcome
 			// without reading ignored paths or partially applying an invalid patch.
 			for (const [index, hunk] of parsedPatch.hunks.entries()) {
@@ -185,9 +204,11 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 					const [change] = await processAllHunks([hunk], (filePath) =>
 						fs.readFile(path.resolve(task.cwd, filePath), "utf8"),
 					)
-					const expectedDeleteStat =
-						change.type === "delete" ? await fs.lstat(absolutePath, { bigint: true }) : undefined
-					prepared[index] = { change, isWriteProtected, expectedMoveFileState, expectedDeleteStat }
+					const expectedRemovalStat =
+						change.type === "delete" || expectedMoveFileState
+							? await fs.lstat(absolutePath, { bigint: true })
+							: undefined
+					prepared[index] = { change, isWriteProtected, expectedMoveFileState, expectedRemovalStat }
 				} catch (error) {
 					files[index].status = "error"
 					files[index].reason = error instanceof Error ? error.message : String(error)
@@ -198,6 +219,8 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			// Codex CLI 970111f6cb62 verifies the full patch and approves its paths
 			// before execution. A failed preflight or rejected batch cannot leave
 			// earlier files written while later files still await authorization.
+			if (status === "success")
+				await assertDistinctPatchTargets(task.cwd, parsedPatch.hunks, () => isPatchCancelled(task, callbacks))
 			let stopped = status === "success" ? undefined : "Not attempted because patch preflight failed"
 			let batchApproved = false
 			const batch = prepared.filter((entry): entry is PreflightChange => {
@@ -213,26 +236,41 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				)
 			})
 			if (!stopped && batch.length > 1) {
-				for (const entry of batch) {
-					entry.isWriteProtected ||=
-						task.alphaProtectedController?.isWriteProtected(entry.change.path) || false
+				const signal = callbacks.signal ?? task.getTaskCancellationSignal()
+				let batchDiffs: AlphaSayTool["batchDiffs"]
+				try {
+					batchDiffs = await this.batchApprovalDiffs(batch, task, signal)
+				} catch (error) {
+					status = isPatchCancelled(task, callbacks) ? "cancelled" : "error"
+					stopped = error instanceof Error ? error.message : String(error)
 				}
-				const protectedBatch = batch.some((entry) => entry.isWriteProtected)
-				const approved = await callbacks.askApproval(
-					"tool",
-					this.batchApprovalMessage(batch, task),
-					undefined,
-					protectedBatch,
-				)
+				if (batchDiffs && !isPatchCancelled(task, callbacks)) {
+					for (const entry of batch) {
+						entry.isWriteProtected ||=
+							task.alphaProtectedController?.isWriteProtected(entry.change.path) || false
+					}
+					const isProtected = batch.some((entry) => entry.isWriteProtected)
+					const message = JSON.stringify({
+						tool: "appliedDiff",
+						batchDiffs,
+						isProtected,
+						isOutsideWorkspace: batch.some(({ change }) =>
+							[change.path, change.movePath].some(
+								(candidate) =>
+									candidate && isTaskPathOutsideWorkspace(task, path.resolve(task.cwd, candidate)),
+							),
+						),
+					} satisfies AlphaSayTool)
+					batchApproved = await callbacks.askApproval("tool", message, undefined, isProtected)
+					if (!batchApproved && !isPatchCancelled(task, callbacks)) {
+						task.didRejectTool = true
+						status = "denied"
+						stopped = "Changes were rejected by the user."
+					}
+				}
 				if (isPatchCancelled(task, callbacks)) {
 					status = "cancelled"
 					stopped = "Patch cancelled during approval"
-				} else if (!approved) {
-					task.didRejectTool = true
-					status = "denied"
-					stopped = "Changes were rejected by the user."
-				} else {
-					batchApproved = true
 				}
 			}
 			const state =
@@ -279,7 +317,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 					if (batchApproved && isWriteProtected && !entry.isWriteProtected) {
 						outcome = {
 							status: "denied",
-							result: `Write protection changed after approval: ${change.path}`,
+							result: writeProtectionChangedMessage(change.path),
 						}
 					} else if (deniedPath) {
 						outcome = { status: "denied", result: `Access denied by .alphaignore: ${deniedPath}` }
@@ -305,7 +343,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 							isWriteProtected,
 							markApplied,
 							batchApproved,
-							entry.expectedDeleteStat,
+							entry.expectedRemovalStat,
 						)
 					} else {
 						outcome = await this.handleUpdateFile(
@@ -319,6 +357,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 							diagnostics,
 							expectedMoveFileState,
 							batchApproved,
+							entry.expectedRemovalStat,
 						)
 					}
 				} catch (error) {
@@ -377,36 +416,29 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		}
 	}
 
-	private batchApprovalMessage(entries: PreflightChange[], task: Task): string {
-		const batchDiffs = entries.map(({ change }) => {
+	private async batchApprovalDiffs(entries: PreflightChange[], task: Task, signal: AbortSignal) {
+		const batchDiffs: NonNullable<AlphaSayTool["batchDiffs"]> = []
+		for (const { change } of entries) {
 			const originalContent = change.originalContent ?? ""
 			const finalContent = change.newContent ?? ""
-			const diff = sanitizeUnifiedDiff(
-				formatResponse.createPrettyPatch(change.path, originalContent, finalContent),
+			const { diff, diffStats } = await formatPatchPreview(
+				{ filename: change.path, originalContent, finalContent },
+				signal,
 			)
 			const content = change.movePath
 				? `${diff}\n\nMove destination: ${getTaskReadablePath(task, change.movePath)}`
 				: diff
-			return {
+			batchDiffs.push({
 				path: getTaskReadablePath(task, change.path),
 				key: change.path,
 				changeCount: 1,
 				content,
 				originalContent,
 				finalContent,
-				diffStats: computeDiffStats(diff) ?? undefined,
-			}
-		})
-		return JSON.stringify({
-			tool: "appliedDiff",
-			batchDiffs,
-			isProtected: entries.some((entry) => entry.isWriteProtected),
-			isOutsideWorkspace: entries.some(({ change }) =>
-				[change.path, change.movePath].some(
-					(candidate) => candidate && isTaskPathOutsideWorkspace(task, path.resolve(task.cwd, candidate)),
-				),
-			),
-		} satisfies AlphaSayTool)
+				diffStats: diffStats ?? undefined,
+			})
+		}
+		return batchDiffs
 	}
 
 	private async handleAddFile(
@@ -433,34 +465,32 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		}
 
 		const newContent = change.newContent || ""
-		const isOutsideWorkspace = isTaskPathOutsideWorkspace(task, absolutePath)
-
 		// Initialize diff view for new file
 		task.diffViewProvider.editType = "create"
 		task.diffViewProvider.originalContent = undefined
 
-		const diff = formatResponse.createPrettyPatch(relPath, "", newContent)
-
-		const sanitizedDiff = sanitizeUnifiedDiff(diff || "")
-		const diffStats = computeDiffStats(sanitizedDiff) || undefined
-
-		const sharedMessageProps: AlphaSayTool = {
-			tool: "newFileCreated",
-			path: getTaskReadablePath(task, relPath),
-			diff: sanitizedDiff,
-			isOutsideWorkspace,
+		let didApprove = preapproved
+		if (!preapproved) {
+			const { diff, diffStats } = await formatPatchPreview(
+				{ filename: relPath, originalContent: "", finalContent: newContent },
+				callbacks.signal ?? task.getTaskCancellationSignal(),
+			)
+			if (!isPatchCancelled(task, callbacks)) {
+				isWriteProtected ||= task.alphaProtectedController?.isWriteProtected(relPath) || false
+				const message = JSON.stringify({
+					tool: "newFileCreated",
+					path: getTaskReadablePath(task, relPath),
+					diff,
+					isOutsideWorkspace: isTaskPathOutsideWorkspace(task, absolutePath),
+					content: diff,
+					originalContent: "",
+					finalContent: newContent,
+					isProtected: isWriteProtected,
+					diffStats: diffStats ?? undefined,
+				} satisfies AlphaSayTool)
+				didApprove = await askApproval("tool", message, undefined, isWriteProtected)
+			}
 		}
-
-		const completeMessage = JSON.stringify({
-			...sharedMessageProps,
-			content: sanitizedDiff,
-			originalContent: "",
-			finalContent: newContent,
-			isProtected: isWriteProtected,
-			diffStats,
-		} satisfies AlphaSayTool)
-
-		const didApprove = preapproved || (await askApproval("tool", completeMessage, undefined, isWriteProtected))
 
 		if (!didApprove || isPatchCancelled(task, callbacks)) {
 			await task.diffViewProvider.reset()
@@ -470,9 +500,16 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				: { status: "denied", result: "Changes were rejected by the user." }
 		}
 
-		await task.diffViewProvider.saveDirectly(relPath, newContent, false, diagnostics.mode, diagnostics.delayMs, {
-			exists: false,
-		})
+		await task.diffViewProvider.saveDirectly(
+			relPath,
+			newContent,
+			false,
+			diagnostics.mode,
+			diagnostics.delayMs,
+			{ exists: false },
+			() => assertPatchWriteProtection(task, relPath, isWriteProtected),
+			callbacks.signal,
+		)
 
 		onApplied()
 		// Track file edit operation
@@ -496,28 +533,14 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		preapproved = false,
 		preflightStat?: BigIntStats,
 	): Promise<ApplyPatchChangeOutcome> {
-		const { askApproval, signal } = callbacks
-		const isCancelled = () => signal?.aborted || task.abort || task.abandoned
+		const { askApproval } = callbacks
+		const isCancelled = () => isPatchCancelled(task, callbacks)
 		const assertCanDelete = () => {
 			if (isCancelled()) throw new Error(t("tools:applyPatch.deleteCancelled"))
 			assertPatchPathAccess(task, relPath)
+			assertPatchWriteProtection(task, relPath, isWriteProtected)
 
-			// Deletion never owns an editor buffer, including a previous managed diff.
-			if (
-				vscode.workspace.textDocuments.some(
-					(document) =>
-						document.uri.scheme === "file" &&
-						arePathsEqual(document.uri.fsPath, absolutePath) &&
-						document.isDirty,
-				)
-			) {
-				throw new Error(
-					t("tools:fileConflicts.delete", {
-						path: relPath,
-						reason: t("tools:fileConflicts.reasons.fileUnsavedChanges"),
-					}),
-				)
-			}
+			assertSourceEditorClean(absolutePath, relPath)
 		}
 
 		try {
@@ -560,26 +583,29 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			assertCanDelete()
 			await task.diffViewProvider.assertExpectedFileState(absolutePath, relPath, expectedState)
 			const currentStat = await fs.lstat(absolutePath, { bigint: true })
+			const changedMessage = t("tools:fileConflicts.delete", {
+				path: relPath,
+				reason: t("tools:fileConflicts.reasons.fileChangedDuringApproval"),
+			})
 			// Content alone cannot distinguish a replacement containing the same text.
 			if (
 				(["dev", "ino", "birthtimeNs", "ctimeNs", "mtimeNs", "size"] as const).some(
 					(key) => currentStat[key] !== expectedStat[key],
 				)
 			) {
-				throw new Error(
-					t("tools:fileConflicts.delete", {
-						path: relPath,
-						reason: t("tools:fileConflicts.reasons.fileChangedDuringApproval"),
-					}),
-				)
+				throw new Error(changedMessage)
 			}
-			// Check editor changes and cancellation after all awaited validation, with
-			// no intervening await before unlink. External filesystem writes are not atomic with unlink.
 			assertCanDelete()
-			await fs.unlink(absolutePath)
-			onApplied()
+			await removeApprovedFile(
+				absolutePath,
+				expectedStat,
+				expectedState.content,
+				assertCanDelete,
+				changedMessage,
+				onApplied,
+			)
 		} catch (error) {
-			if (isCancelled()) {
+			if (isCancelled() && !(error instanceof PatchRemovalRecoveryError)) {
 				return { status: "cancelled", result: t("tools:applyPatch.deleteCancelled") }
 			}
 			const errorMessage = `Failed to delete file '${relPath}': ${error instanceof Error ? error.message : String(error)}`
@@ -604,6 +630,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		diagnostics: PatchWriteDiagnostics,
 		expectedMoveFileState?: ExpectedFileState,
 		preapproved = false,
+		preflightRemovalStat?: BigIntStats,
 	): Promise<ApplyPatchChangeOutcome> {
 		const { askApproval } = callbacks
 
@@ -619,14 +646,10 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 
 		const originalContent = change.originalContent || ""
 		const newContent = change.newContent || ""
-		let isOutsideWorkspace = isTaskPathOutsideWorkspace(task, absolutePath)
-
 		// Initialize diff view
 		task.diffViewProvider.editType = "modify"
 		task.diffViewProvider.originalContent = originalContent
 
-		// Generate and validate diff
-		const diff = formatResponse.createPrettyPatch(relPath, originalContent, newContent)
 		const moveAbsolutePath = change.movePath ? path.resolve(task.cwd, change.movePath) : undefined
 		const effectiveMovePath =
 			change.movePath && moveAbsolutePath && path.relative(absolutePath, moveAbsolutePath) !== ""
@@ -634,7 +657,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				: undefined
 		// An unchanged body can still rename the file; that effect must pass the
 		// same approval and stale-source/destination checks as a content update.
-		if (!diff && !effectiveMovePath) {
+		if (originalContent === newContent && !effectiveMovePath) {
 			await task.diffViewProvider.reset()
 			return { status: "success", result: `No changes needed for '${relPath}'` }
 		}
@@ -671,7 +694,6 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				return { status: "error", result: formatResponse.toolError(errorMessage) }
 			}
 
-			isOutsideWorkspace ||= isMoveOutsideWorkspace
 			expectedMoveFileState ??= await captureExpectedFileState(moveAbsolutePath)
 			await task.diffViewProvider.assertExpectedFileState(
 				moveAbsolutePath,
@@ -680,29 +702,33 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			)
 		}
 
-		const sanitizedDiff = sanitizeUnifiedDiff(diff)
-		const diffStats = computeDiffStats(sanitizedDiff) || undefined
-
-		const sharedMessageProps: AlphaSayTool = {
-			tool: "appliedDiff",
-			path: getTaskReadablePath(task, relPath),
-			diff: sanitizedDiff,
-			originalContent,
-			isOutsideWorkspace,
+		let didApprove = preapproved
+		if (!preapproved) {
+			const { diff, diffStats } = await formatPatchPreview(
+				{ filename: relPath, originalContent, finalContent: newContent },
+				callbacks.signal ?? task.getTaskCancellationSignal(),
+			)
+			if (!isPatchCancelled(task, callbacks)) {
+				isWriteProtected ||= task.alphaProtectedController?.isWriteProtected(relPath) || false
+				const isOutsideWorkspace =
+					isTaskPathOutsideWorkspace(task, absolutePath) ||
+					!!(effectiveMovePath && moveAbsolutePath && isTaskPathOutsideWorkspace(task, moveAbsolutePath))
+				const message = JSON.stringify({
+					tool: "appliedDiff",
+					path: getTaskReadablePath(task, relPath),
+					diff,
+					originalContent,
+					isOutsideWorkspace,
+					content: effectiveMovePath
+						? `${diff}\n\nMove destination: ${getTaskReadablePath(task, effectiveMovePath)}`
+						: diff,
+					finalContent: newContent,
+					isProtected: isWriteProtected,
+					diffStats: diffStats ?? undefined,
+				} satisfies AlphaSayTool)
+				didApprove = await askApproval("tool", message, undefined, isWriteProtected)
+			}
 		}
-		const approvalContent = effectiveMovePath
-			? `${sanitizedDiff}\n\nMove destination: ${getTaskReadablePath(task, effectiveMovePath)}`
-			: sanitizedDiff
-
-		const completeMessage = JSON.stringify({
-			...sharedMessageProps,
-			content: approvalContent,
-			finalContent: newContent,
-			isProtected: isWriteProtected,
-			diffStats,
-		} satisfies AlphaSayTool)
-
-		const didApprove = preapproved || (await askApproval("tool", completeMessage, undefined, isWriteProtected))
 
 		if (!didApprove || isPatchCancelled(task, callbacks)) {
 			await task.diffViewProvider.reset()
@@ -715,12 +741,22 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		// Handle file move if specified and distinct from the source path.
 		if (effectiveMovePath && moveAbsolutePath && expectedMoveFileState) {
 			// Either baseline read can yield; both paths must remain allowed at commit.
-			const validateMoveAccess = () => {
+			const validateSourceAccess = () => {
 				assertPatchPathAccess(task, relPath)
+				assertPatchWriteProtection(task, relPath, isWriteProtected)
+			}
+			const validateMoveAccess = () => {
+				validateSourceAccess()
 				assertPatchPathAccess(task, effectiveMovePath)
+				// A protected destination is rejected before approval.
+				assertPatchWriteProtection(task, effectiveMovePath, false)
 			}
 			validateMoveAccess()
 			await task.diffViewProvider.assertExpectedFileState(absolutePath, relPath, expectedSourceFileState)
+			if (isPatchCancelled(task, callbacks)) {
+				await task.diffViewProvider.reset()
+				return { status: "cancelled", result: "Patch cancelled" }
+			}
 
 			// Save new content to the new path
 			await task.diffViewProvider.saveDirectly(
@@ -731,6 +767,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				diagnostics.delayMs,
 				expectedMoveFileState,
 				validateMoveAccess,
+				callbacks.signal,
 			)
 
 			// The destination is committed even if cancellation or source cleanup
@@ -753,9 +790,9 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			// Re-check immediately before removing the source. If it changed after
 			// the destination write, report the partial move and preserve the source.
 			try {
-				assertPatchPathAccess(task, relPath)
+				validateSourceAccess()
 				await task.diffViewProvider.assertExpectedFileState(absolutePath, relPath, expectedSourceFileState)
-				assertPatchPathAccess(task, relPath)
+				validateSourceAccess()
 			} catch (error) {
 				if (isPatchCancelled(task, callbacks)) return cancelledMove()
 				task.consecutiveMistakeCount++
@@ -772,8 +809,24 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			// Delete the original file
 			if (isPatchCancelled(task, callbacks)) return cancelledMove()
 			try {
-				await fs.unlink(absolutePath)
+				const assertCanRemove = () => {
+					if (isPatchCancelled(task, callbacks)) throw new Error(t("tools:applyPatch.deleteCancelled"))
+					validateSourceAccess()
+					assertSourceEditorClean(absolutePath, relPath)
+				}
+				await removeApprovedFile(
+					absolutePath,
+					preflightRemovalStat ?? (await fs.lstat(absolutePath, { bigint: true })),
+					originalContent,
+					assertCanRemove,
+					t("tools:fileConflicts.delete", {
+						path: relPath,
+						reason: t("tools:fileConflicts.reasons.fileChangedDuringApproval"),
+					}),
+				)
 			} catch (error) {
+				if (isPatchCancelled(task, callbacks) && !(error instanceof PatchRemovalRecoveryError))
+					return cancelledMove()
 				task.consecutiveMistakeCount++
 				task.recordToolError("apply_patch")
 				const errorMessage = `Updated '${effectiveMovePath}', but failed to remove original '${relPath}': ${
@@ -793,6 +846,8 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				diagnostics.mode,
 				diagnostics.delayMs,
 				expectedSourceFileState,
+				() => assertPatchWriteProtection(task, relPath, isWriteProtected),
+				callbacks.signal,
 			)
 
 			onApplied()
@@ -831,6 +886,56 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 
 		await task.ask("tool", JSON.stringify(sharedMessageProps), block.partial).catch(() => {})
 	}
+}
+
+/** Codex 081295be checks repeated sources. Alpha snapshots every move destination too. */
+async function assertDistinctPatchTargets(cwd: string, hunks: Hunk[], isCancelled: () => boolean): Promise<void> {
+	const paths = hunks.flatMap((hunk) => {
+		if (hunk.type === "UpdateFile" && hunk.movePath) {
+			const source = path.resolve(cwd, hunk.path)
+			if (!arePathsEqual(source, path.resolve(cwd, hunk.movePath))) return [hunk.path, hunk.movePath]
+		}
+		return [hunk.path]
+	})
+	if (paths.length < 2) return
+	const seen = new Set<string>()
+	const identities = new Map<string, string>()
+	for (const filePath of paths) {
+		if (isCancelled()) return
+		const key = await patchTargetIdentity(path.resolve(cwd, filePath), identities)
+		if (seen.has(key)) throw new Error(`Multiple operations target ${filePath}`)
+		seen.add(key)
+	}
+}
+
+async function patchTargetIdentity(absolute: string, identities: Map<string, string>): Promise<string> {
+	const cached = identities.get(absolute)
+	if (cached !== undefined) return cached
+	let key: string
+	try {
+		// Device and inode also identify hard links, directory junctions and case aliases on the actual volume.
+		const stat = await fs.stat(absolute, { bigint: true })
+		if (stat.ino !== 0n) key = `file:${stat.dev}:${stat.ino}`
+		else {
+			const real = await fs.realpath(absolute)
+			key = `path:${process.platform === "win32" ? real.toLowerCase() : real}`
+		}
+	} catch (error) {
+		const parent = path.dirname(absolute)
+		if (!isFileNotFoundError(error) || parent === absolute) throw error
+		// A dangling link is an occupied name. The exclusive create used for a missing
+		// target cannot commit through it; discover that before approving earlier hunks.
+		const entry = await fs.lstat(absolute).catch((linkError: unknown) => {
+			if (!isFileNotFoundError(linkError)) throw linkError
+			return undefined
+		})
+		if (entry) throw new Error(`Cannot create a patch target through an unresolved path: ${absolute}`)
+		const ancestor = await patchTargetIdentity(parent, identities)
+		const name = path.basename(absolute)
+		key = `${ancestor}\0${process.platform === "win32" ? name.toLowerCase() : name}`
+	}
+	identities.set(absolute, key)
+	return key
 }
 
 async function captureExpectedFileState(absolutePath: string): Promise<ExpectedFileState> {

@@ -695,7 +695,8 @@ suite("Alpha VS Code LM exact-host contract", function () {
 	test("steers after a tool result commits and starts the next call without a Continue prompt", async () => {
 		const provider = getHostProvider()
 		const cleanupReadProof = await createReadProofFile()
-		const guidance = "Use the existing read and answer in one sentence."
+		const originalRequest = "Find the workspace proof and report it."
+		const guidance = "Also include the name of the file containing the proof."
 		fixture.reset("tool-followup", { holdRequestIndexes: [0, 1] })
 		let completed = 0
 		const onCompleted = () => completed++
@@ -703,7 +704,7 @@ suite("Alpha VS Code LM exact-host contract", function () {
 		try {
 			const taskId = await globalThis.api.startNewTask({
 				configuration: createCommandReadConfiguration(),
-				text: "Find the workspace proof and report it.",
+				text: originalRequest,
 			})
 			await waitForRequestCount(provider, fixture, taskId, 1)
 			const task = provider.getLiveTask(taskId)!
@@ -732,6 +733,14 @@ suite("Alpha VS Code LM exact-host contract", function () {
 				assert.notEqual(task.taskAsk?.ask, "resume_task")
 				assert.equal(provider.getAgentLifecycleSnapshot(taskId)?.turnId, turnId)
 				const request = fixture.getRequests()[1]!
+				const userTexts = request.messages
+					.filter((message) => message.role === vscode.LanguageModelChatMessageRole.User)
+					.flatMap((message) =>
+						message.parts.filter((part) => part.kind === "text").map((part) => part.value),
+					)
+				const originalIndex = userTexts.findIndex((text) => text?.includes(originalRequest))
+				assert.ok(originalIndex >= 0, "The steered provider request lost the original assignment")
+				assert.ok(userTexts.findIndex((text) => text?.includes(guidance)) > originalIndex)
 				assert.equal(JSON.stringify(request.messages).split(guidance).length - 1, 1)
 				assert.ok(getToolResultText(request, "alpha-e2e-command-read-1").includes(READ_PROOF))
 				fixture.releaseRequest(1)
@@ -905,21 +914,13 @@ suite("Alpha VS Code LM exact-host contract", function () {
 			)
 			assert.ok(resultPart?.content?.some((part) => part.kind === "text" && Boolean(part.value)))
 			const resultText = getToolResultText(toolResultRequest, callId)
-			if (tail === "steer") {
-				// The read's deferred result was still unpublished when the user interrupted its request.
-				assert.match(resultText, /cancelled|cancellation/i)
-			} else {
-				assert.ok(
-					resultText.includes(READ_PROOF),
-					"The persisted exec_command result omitted the workspace proof",
-				)
-			}
+			assert.ok(resultText.includes(READ_PROOF), "The next request must contain the completed read's output")
 			assert.equal(
 				provider
 					.getLiveTask(taskId)
 					?.alphaMessages?.filter(({ say, text }) => say === "command_output" && text?.includes(READ_PROOF))
 					.length,
-				tail === "steer" ? 0 : 1,
+				1,
 				"The read presentation must reflect the terminal result",
 			)
 
@@ -945,8 +946,7 @@ suite("Alpha VS Code LM exact-host contract", function () {
 				.map((event) => event.payload.item)
 				.filter((item) => item.toolCallId === callId)
 			assert.equal(results.length, 1)
-			// Once the effect has started, a cancellation without committed output has an indeterminate result.
-			assert.equal(results[0]!.status, tail === "steer" ? "indeterminate" : "success")
+			assert.equal(results[0]!.status, "success")
 			if (tail === "fail") {
 				assert.ok(Array.isArray(history))
 				assert.equal(
@@ -1146,7 +1146,7 @@ suite("Alpha VS Code LM exact-host contract", function () {
 		const assertReplay = (request: FixtureRequest) => {
 			const calls = request.messages
 				.flatMap(({ parts }) => parts)
-				.filter((part) => part.kind === "tool_call" && part.callId === "alpha-e2e-command-read-1")
+				.filter((part) => part.kind === "tool_call" && part.callId === "alpha/e2e:read-1")
 			assert.equal(calls.length, 1)
 			const assistant = request.messages.find(({ parts }) => parts.includes(calls[0]!))!
 			assert.deepStrictEqual(
@@ -1158,7 +1158,7 @@ suite("Alpha VS Code LM exact-host contract", function () {
 				mimeType: "stateful_marker",
 				bytes: MARKER_BYTES,
 			})
-			assert.ok(getToolResultText(request, "alpha-e2e-command-read-1").includes(READ_PROOF))
+			assert.ok(getToolResultText(request, "alpha/e2e:read-1").includes(READ_PROOF))
 		}
 		try {
 			const taskId = await globalThis.api.startNewTask({

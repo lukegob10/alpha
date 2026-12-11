@@ -203,10 +203,11 @@
 		"resetToDefault": "Reset to default",
 		"startIndexingButton": "Start Indexing",
 		"clearIndexDataButton": "Clear Index Data",
+		"clearDataError": "Failed to clear the code index for this workspace.",
 		"unsavedSettingsMessage": "Please save your settings before starting the indexing process.",
 		"clearDataDialog": {
 			"title": "Are you sure?",
-			"description": "This action cannot be undone. This will permanently delete your codebase index data.",
+			"description": "This will permanently delete the code index for {{workspace}}. This action cannot be undone.",
 			"cancelButton": "Cancel",
 			"confirmButton": "Clear Data"
 		},
@@ -486,6 +487,7 @@
 		"openAiApiKey": "OpenAI API Key",
 		"apiKey": "API Key",
 		"openAiBaseUrl": "Base URL",
+		"openAiModelDiscoveryFailed": "Could not load models from this endpoint. You can enter a model ID manually.",
 		"getOpenAiApiKey": "Get OpenAI API Key",
 		"vscodeLmModel": "Language Model",
 		"vscodeLmUnavailable": "This saved model is no longer in Alpha's supported model list. Choose a supported model to replace it.",

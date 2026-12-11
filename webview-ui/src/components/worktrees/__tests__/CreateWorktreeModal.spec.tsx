@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react"
 
-import type { ExtensionMessage, WebviewMessage } from "@alpha-code/types"
+import type { BranchInfo, ExtensionMessage, WebviewMessage } from "@alpha-code/types"
 
 import { CreateWorktreeModal } from "../CreateWorktreeModal"
 
@@ -21,7 +21,7 @@ const receive = (message: Partial<ExtensionMessage>) => {
 const initializationRequest = () =>
 	mockPostMessage.mock.calls.findLast(([message]) => message.type === "getWorktreeDefaults")?.[0].requestId
 
-const populate = () => {
+const populate = (branches: BranchInfo = { localBranches: ["main"], remoteBranches: [], currentBranch: "main" }) => {
 	const requestId = initializationRequest()
 	expect(requestId).toEqual(expect.any(String))
 	receive({
@@ -30,7 +30,7 @@ const populate = () => {
 		suggestedBranch: "worktree/feature",
 		suggestedPath: "/worktrees/submitted",
 	})
-	receive({ type: "branchList", requestId, localBranches: ["main"], remoteBranches: [], currentBranch: "main" })
+	receive({ type: "branchList", requestId, ...branches })
 }
 
 const create = () => {
@@ -44,6 +44,24 @@ const create = () => {
 
 describe("CreateWorktreeModal", () => {
 	beforeEach(() => mockPostMessage.mockClear())
+
+	it.each(["trunk", "origin/release"])("requires a branch selection on detached HEAD and submits %s", (branch) => {
+		render(<CreateWorktreeModal open onClose={vi.fn()} />)
+		populate({ localBranches: ["trunk"], remoteBranches: ["origin/release"], currentBranch: "" })
+
+		const submit = screen.getByRole("button", { name: "worktrees:create" })
+		const selector = screen.getByRole("combobox")
+		expect(selector).toHaveTextContent("worktrees:selectBranch")
+		expect(submit).toBeDisabled()
+		fireEvent.click(selector)
+		fireEvent.click(screen.getByRole("option", { name: branch }))
+		expect(selector).toHaveTextContent(branch)
+		expect(submit).toBeEnabled()
+		fireEvent.click(submit)
+		expect(mockPostMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ type: "createWorktree", worktreeBaseBranch: branch }),
+		)
+	})
 
 	it("ignores operation results when it has no pending create request", () => {
 		const onClose = vi.fn()

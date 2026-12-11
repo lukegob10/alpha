@@ -12,6 +12,7 @@ import vm from "node:vm"
 import { zipSync } from "fflate"
 
 import { hostVsixTarget, lanceDbBindingForTarget } from "../src/lancedb-native.mjs"
+import treeSitterGrammars from "../src/services/tree-sitter/grammars.json" with { type: "json" }
 import {
 	captureExtensionBuildSource,
 	completeExtensionBuildProvenance,
@@ -34,6 +35,14 @@ const thirdPartyNotices = [
 const noticeEntries = thirdPartyNotices.flatMap(([, name, files]) =>
 	files.map((file) => `extension/dist/third-party/${name}/${file}`),
 )
+const toolRuntimeEntries = [
+	"extension/dist/bin/esbuild",
+	"extension/dist/esbuild.wasm",
+	"extension/dist/wasm_exec_node.js",
+	"extension/dist/wasm_exec.js",
+	"extension/dist/tree-sitter.wasm",
+	...Object.values(treeSitterGrammars).map((file) => `extension/dist/${file}`),
+]
 // Exercise the build's copy step without executing an extension bundle or importing its build dependencies.
 const copyNoticesSource = readFileSync(path.join(repository, "src/esbuild.mjs"), "utf8").match(
 	/function copyThirdPartyNotices\(srcDir, distDir\) \{[\s\S]*?(?=\nasync function removeDirWithRetries)/u,
@@ -48,15 +57,21 @@ const required = [
 	"extension/package.json",
 	"extension/package.nls.json",
 	"extension/dist/extension.js",
+	"extension/dist/tiktoken_bg.wasm",
+	"extension/dist/workers/countTokens.js",
+	"extension/dist/workers/tiktoken_bg.wasm",
 	"extension/dist/workers/sanitizeDocument.js",
 	"extension/dist/workers/validateImage.js",
 	"extension/dist/workers/searchCommandOutput.js",
+	"extension/dist/workers/formatPatchPreview.js",
+	"extension/dist/workers/modeShareYaml.js",
 	"extension/dist/workers/magick.wasm",
 	"extension/dist/workers/magick-LICENSE",
 	"extension/dist/workers/magick-NOTICE",
 	"extension/assets/skills/alpha-tickets/SKILL.md",
 	"extension/assets/skills/alpha-tickets/agents/openai.yaml",
 	"extension/assets/skills/debug/SKILL.md",
+	"extension/assets/skills/mermaid-design/SKILL.md",
 	"extension/assets/skills/review-agent/SKILL.md",
 	"extension/assets/skills/review-agent/agents/openai.yaml",
 	"extension/assets/skills/rich-documents/SKILL.md",
@@ -66,6 +81,7 @@ const required = [
 	"extension/assets/codicons/codicon.ttf",
 	"extension/assets/vscode-material-icons/icons/3d.svg",
 	"extension/webview-ui/audio/celebration.wav",
+	"extension/webview-ui/build/assets/index.css",
 	"extension/webview-ui/build/assets/index.js",
 	"extension/webview-ui/build/artifact-kit/v1/kit.css",
 	"extension/webview-ui/build/artifact-kit/v1/kit.js",
@@ -79,6 +95,7 @@ const required = [
 	"extension/webview-ui/build/html-document/viewer.js",
 	"extension/webview-ui/build/html-document/purify.min.js",
 	"extension/webview-ui/build/html-document/viewer.css",
+	...toolRuntimeEntries,
 	...noticeEntries,
 ]
 if (lanceDbBindingForTarget(hostTarget)) required.push(`extension/dist/${lanceDbBindingForTarget(hostTarget)}`)
@@ -478,20 +495,39 @@ test("VSIX verification refuses extra native platforms and oversized manifest al
 	})
 })
 
+test("VSIX content verification requires all custom tool transpiler and Tree-sitter runtime files", async () => {
+	await withArchive(
+		required.filter((entry) => !toolRuntimeEntries.includes(entry)),
+		({ archive }) => {
+			const result = runVerifier([archive])
+			assert.equal(result.status, 1)
+			assert.match(result.stderr, /VSIX is missing required files/u)
+			for (const entry of toolRuntimeEntries) assert.ok(result.stderr.includes(`- ${entry}\n`), entry)
+		},
+	)
+})
+
 for (const entry of [
 	"extension.vsixmanifest",
 	"extension/dist/extension.js",
+	"extension/dist/tiktoken_bg.wasm",
+	"extension/dist/workers/countTokens.js",
+	"extension/dist/workers/tiktoken_bg.wasm",
 	"extension/dist/workers/sanitizeDocument.js",
 	"extension/dist/workers/validateImage.js",
 	"extension/dist/workers/searchCommandOutput.js",
+	"extension/dist/workers/formatPatchPreview.js",
+	"extension/dist/workers/modeShareYaml.js",
 	"extension/dist/workers/magick.wasm",
 	"extension/dist/workers/magick-LICENSE",
 	"extension/dist/workers/magick-NOTICE",
 	"extension/assets/skills/alpha-tickets/SKILL.md",
 	"extension/assets/skills/alpha-tickets/agents/openai.yaml",
 	"extension/assets/skills/skill-builder/references/evaluation.md",
+	"extension/assets/skills/mermaid-design/SKILL.md",
 	"extension/assets/skills/review-agent/SKILL.md",
 	"extension/assets/skills/review-agent/agents/openai.yaml",
+	"extension/webview-ui/build/assets/index.css",
 	"extension/webview-ui/build/html-document/viewer.js",
 	"extension/webview-ui/build/html-document/purify.min.js",
 	...noticeEntries,

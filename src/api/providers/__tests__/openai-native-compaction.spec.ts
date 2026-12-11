@@ -19,7 +19,12 @@ function response() {
 		id: "compact-1",
 		output: [
 			{ type: "message", role: "user", content: [{ type: "input_text", text: "Retained requirement" }] },
-			{ type: "compaction", id: "checkpoint-1", encrypted_content: "opaque-native-state" },
+			{
+				type: "compaction",
+				id: "checkpoint-1",
+				encrypted_content: "opaque-native-state",
+				["__proto__"]: { v: 1 },
+			},
 		],
 		usage: { input_tokens: 1_000, output_tokens: 100, input_tokens_details: { cached_tokens: 200 } },
 	}

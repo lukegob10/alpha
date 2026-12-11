@@ -131,7 +131,6 @@ export class DirectoryScanner implements IDirectoryScanner {
 		let skippedCount = 0
 
 		// Initialize parallel processing tools
-		const parseLimiter = pLimit(PARSING_CONCURRENCY) // Concurrency for file parsing
 		const batchLimiter = pLimit(BATCH_PROCESSING_CONCURRENCY) // Concurrency for batch processing
 		const mutex = new Mutex()
 
@@ -175,121 +174,120 @@ export class DirectoryScanner implements IDirectoryScanner {
 		// Initialize block counter
 		let totalBlockCount = 0
 
-		// Process all files in parallel with concurrency control
-		const parsePromises = supportedPaths.map((filePath) =>
-			parseLimiter(async () => {
-				// Check abort signal before processing each file
-				if (signal?.aborted) return
+		const parseFile = async (filePath: string): Promise<void> => {
+			try {
+				const resolved = await resolveIndexFilePath(filePath, directoryPath, signal)
+				if (
+					!resolved ||
+					isPathInIgnoredDirectory(resolved.relativePath) ||
+					!ignoreController.validateAccess(resolved.absolutePath)
+				) {
+					skippedCount++
+					return
+				}
+				// Check file size
+				const stats = await stat(resolved.absolutePath)
+				if (stats.size > MAX_FILE_SIZE_BYTES) {
+					skippedCount++ // Skip large files
+					return
+				}
+				// The file is present and still indexable. Keep its existing index entry if
+				// a later read or parse fails transiently instead of treating it as deleted.
+				processedFiles.add(filePath)
 
-				try {
-					const resolved = await resolveIndexFilePath(filePath, directoryPath, signal)
-					if (
-						!resolved ||
-						isPathInIgnoredDirectory(resolved.relativePath) ||
-						!ignoreController.validateAccess(resolved.absolutePath)
-					) {
-						skippedCount++
-						return
-					}
-					// Check file size
-					const stats = await stat(resolved.absolutePath)
-					if (stats.size > MAX_FILE_SIZE_BYTES) {
-						skippedCount++ // Skip large files
-						return
-					}
-					// The file is present and still indexable. Keep its existing index entry if
-					// a later read or parse fails transiently instead of treating it as deleted.
-					processedFiles.add(filePath)
+				// Read file content
+				const content = await vscode.workspace.fs
+					.readFile(vscode.Uri.file(resolved.absolutePath))
+					.then((buffer) => Buffer.from(buffer).toString("utf-8"))
 
-					// Read file content
-					const content = await vscode.workspace.fs
-						.readFile(vscode.Uri.file(resolved.absolutePath))
-						.then((buffer) => Buffer.from(buffer).toString("utf-8"))
+				// Calculate current hash
+				const currentFileHash = createHash("sha256").update(content).digest("hex")
+				// Check against cache
+				const cachedFileHash = this.cacheManager.getHash(filePath)
+				const isNewFile = !cachedFileHash
+				if (cachedFileHash === currentFileHash) {
+					// File is unchanged
+					skippedCount++
+					return
+				}
 
-					// Calculate current hash
-					const currentFileHash = createHash("sha256").update(content).digest("hex")
-					// Check against cache
-					const cachedFileHash = this.cacheManager.getHash(filePath)
-					const isNewFile = !cachedFileHash
-					if (cachedFileHash === currentFileHash) {
-						// File is unchanged
-						skippedCount++
-						return
-					}
+				// File is new or changed - parse it using the injected parser function
+				const blocks = await this.codeParser.parseFile(filePath, {
+					content,
+					fileHash: currentFileHash,
+					signal,
+				})
+				const fileBlockCount = blocks.length
+				onFileParsed?.(fileBlockCount)
+				processedCount++
 
-					// File is new or changed - parse it using the injected parser function
-					const blocks = await this.codeParser.parseFile(filePath, {
-						content,
-						fileHash: currentFileHash,
-						signal,
-					})
-					const fileBlockCount = blocks.length
-					onFileParsed?.(fileBlockCount)
-					processedCount++
-
-					// Process embeddings if configured
-					if (this.embedder && this.qdrantClient) {
-						const indexedBlocks = blocks.filter((block) => block.content.trim().length > 0)
-						const release = await mutex.acquire()
-						try {
-							if (signal?.aborted) {
-								throw new DOMException("Indexing aborted", "AbortError")
-							}
-
-							if (
-								currentBatchBlocks.length > 0 &&
-								indexedBlocks.length > 0 &&
-								currentBatchBlocks.length + indexedBlocks.length > this.batchDispatchThreshold
-							) {
-								await dispatchCurrentBatch()
-							}
-
-							currentBatchBlocks.push(...indexedBlocks)
-							currentBatchFileInfos.push({ filePath, fileHash: currentFileHash, isNew: isNewFile })
-							if (indexedBlocks.length > 0) {
-								totalBlockCount += fileBlockCount
-							}
-
-							if (
-								currentBatchBlocks.length >= this.batchDispatchThreshold ||
-								(this.embedder.embedderInfo.preferredBatchSize !== undefined &&
-									pendingBatchCount === 0) ||
-								(currentBatchBlocks.length === 0 &&
-									currentBatchFileInfos.length >= this.batchDispatchThreshold)
-							) {
-								await dispatchCurrentBatch()
-							}
-						} finally {
-							release()
+				// Process embeddings if configured
+				if (this.embedder && this.qdrantClient) {
+					const indexedBlocks = blocks.filter((block) => block.content.trim().length > 0)
+					const release = await mutex.acquire()
+					try {
+						if (signal?.aborted) {
+							throw new DOMException("Indexing aborted", "AbortError")
 						}
-					} else {
-						// Only update hash if not being processed in a batch
-						await this.cacheManager.updateHash(filePath, currentFileHash)
+
+						if (
+							currentBatchBlocks.length > 0 &&
+							indexedBlocks.length > 0 &&
+							currentBatchBlocks.length + indexedBlocks.length > this.batchDispatchThreshold
+						) {
+							await dispatchCurrentBatch()
+						}
+
+						currentBatchBlocks.push(...indexedBlocks)
+						currentBatchFileInfos.push({ filePath, fileHash: currentFileHash, isNew: isNewFile })
+						if (indexedBlocks.length > 0) {
+							totalBlockCount += fileBlockCount
+						}
+
+						if (
+							currentBatchBlocks.length >= this.batchDispatchThreshold ||
+							(this.embedder.embedderInfo.preferredBatchSize !== undefined && pendingBatchCount === 0) ||
+							currentBatchFileInfos.length >= this.batchDispatchThreshold
+						) {
+							await dispatchCurrentBatch()
+						}
+					} finally {
+						release()
 					}
-				} catch (error) {
-					// Discovery confirmed this path; a transient stat/read failure is not evidence of deletion.
-					processedFiles.add(filePath)
-					// Re-throw AbortError — it's not a file processing error, just a user-initiated stop
-					if (error instanceof DOMException && error.name === "AbortError") {
-						throw error
-					}
-					console.error(`Error processing file ${filePath} in workspace ${scanWorkspace}:`, error)
-					if (onError) {
-						onError(
-							error instanceof Error
-								? new Error(`${error.message} (Workspace: ${scanWorkspace}, File: ${filePath})`)
-								: new Error(
-										t("embeddings:scanner.unknownErrorProcessingFile", { filePath }) +
-											` (Workspace: ${scanWorkspace})`,
-									),
-						)
-					}
+				} else {
+					// Only update hash if not being processed in a batch
+					await this.cacheManager.updateHash(filePath, currentFileHash)
+				}
+			} catch (error) {
+				// Discovery confirmed this path; a transient stat/read failure is not evidence of deletion.
+				processedFiles.add(filePath)
+				// Re-throw AbortError — it's not a file processing error, just a user-initiated stop
+				if (error instanceof DOMException && error.name === "AbortError") {
+					throw error
+				}
+				console.error(`Error processing file ${filePath} in workspace ${scanWorkspace}:`, error)
+				if (onError) {
+					onError(
+						error instanceof Error
+							? new Error(`${error.message} (Workspace: ${scanWorkspace}, File: ${filePath})`)
+							: new Error(
+									t("embeddings:scanner.unknownErrorProcessingFile", { filePath }) +
+										` (Workspace: ${scanWorkspace})`,
+								),
+					)
+				}
+			}
+		}
+
+		// Pull paths only when a parser slot is available. Cancellation leaves no backlog to drain.
+		let nextFile = 0
+		const parsing = await Promise.allSettled(
+			Array.from({ length: Math.min(PARSING_CONCURRENCY, supportedPaths.length) }, async () => {
+				while (!signal?.aborted && nextFile < supportedPaths.length) {
+					await parseFile(supportedPaths[nextFile++]!)
 				}
 			}),
 		)
-
-		// Wait for all parsing to complete
-		const parsing = await Promise.allSettled(parsePromises)
 		const failure = parsing.find((result) => result.status === "rejected")
 		if (failure?.status === "rejected") {
 			await Promise.allSettled(activeBatchPromises)
@@ -339,6 +337,7 @@ export class DirectoryScanner implements IDirectoryScanner {
 		}
 		const oldHashes = this.cacheManager.getAllHashes()
 		for (const cachedFilePath of Object.keys(oldHashes)) {
+			if (signal?.aborted) break
 			if (!processedFiles.has(cachedFilePath)) {
 				// File was deleted or is no longer supported/indexed
 				if (this.qdrantClient) {
@@ -393,36 +392,42 @@ export class DirectoryScanner implements IDirectoryScanner {
 		let success = false
 		let lastError: Error | null = null
 		// Validated vectors survive storage retries; retrying an upsert must not re-embed source files.
-		let pendingPoints: PointStruct[] | undefined
+		let pointsByFile: Map<string, PointStruct[]> | undefined
+		let nextFile = 0
 
 		while (attempts < MAX_BATCH_RETRIES && !success) {
 			if (signal?.aborted) return
 			attempts++
 			try {
-				pendingPoints ??= await prepareIndexPoints(batchBlocks, scanWorkspace, {
-					embedder: this.embedder,
-					vectorStore: this.qdrantClient,
-					rateLimiter: this.embeddingRateLimiter,
-					batchSize: this.batchSegmentThreshold,
-					signal,
-					reusableFilePaths: new Set(
-						batchFileInfos.filter((info) => !info.isNew).map((info) => info.filePath),
-					),
-				})
-				if (signal?.aborted) return
-				// Settle replacement writes before teardown, retaining prepared vectors across storage retries.
-				for (const fileInfo of batchFileInfos) {
-					const points = pendingPoints.filter(
-						(point) => point.payload.filePath === relativeIndexPath(fileInfo.filePath, scanWorkspace),
-					)
-					await this.qdrantClient.replaceFilePoints(fileInfo.filePath, points)
+				if (!pointsByFile) {
+					const points = await prepareIndexPoints(batchBlocks, scanWorkspace, {
+						embedder: this.embedder,
+						vectorStore: this.qdrantClient,
+						rateLimiter: this.embeddingRateLimiter,
+						batchSize: this.batchSegmentThreshold,
+						signal,
+						reusableFilePaths: new Set(
+							batchFileInfos.filter((info) => !info.isNew).map((info) => info.filePath),
+						),
+					})
+					if (signal?.aborted) return
+					pointsByFile = new Map()
+					for (const point of points) {
+						const filePath = point.payload.filePath
+						const group = pointsByFile.get(filePath)
+						if (group) group.push(point)
+						else pointsByFile.set(filePath, [point])
+					}
 				}
-
-				// Update hashes for successfully processed files in this batch
-				for (const fileInfo of batchFileInfos) {
+				// Settle each admitted write and its hash together. Resume at the failed file on retry.
+				for (; nextFile < batchFileInfos.length; nextFile++) {
+					if (signal?.aborted) return
+					const fileInfo = batchFileInfos[nextFile]
+					const points = pointsByFile.get(relativeIndexPath(fileInfo.filePath, scanWorkspace)) ?? []
+					await this.qdrantClient.replaceFilePoints(fileInfo.filePath, points)
 					await this.cacheManager.updateHash(fileInfo.filePath, fileInfo.fileHash)
 				}
-				onBlocksIndexed?.(pendingPoints.length)
+				onBlocksIndexed?.(batchBlocks.length)
 				success = true
 			} catch (error) {
 				if (signal?.aborted) return

@@ -13,6 +13,7 @@ import {
 	scheduledTaskExecutionSchema,
 	scheduledTaskProfileSchema,
 	scheduledTaskScheduleSchema,
+	updateScheduledTaskPayloadSchema,
 	taskReasoningPreferenceSchema,
 	taskReasoningStateSchema,
 	type CreateScheduledTaskPayload,
@@ -39,10 +40,11 @@ import { checkAutoApproval } from "../../core/auto-approval"
 import { getNextRunAt, isRecurringSchedule } from "./schedule"
 import { runScheduledCommand, ScheduledCommandCleanupError } from "./runScheduledCommand"
 
-const ACTIVE_RUN_STATUSES = new Set(["pending", "queued", "running", "waiting_for_approval"])
 const DEFAULT_TICK_MS = 60 * 1000
 const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000
 const MAX_COMMAND_OUTPUT_CHARS = 12_000
+
+export class ScheduledTaskEditConflictError extends Error {}
 
 const defaultPermissions: ScheduledTaskPermissionSet = {
 	readFiles: true,
@@ -62,6 +64,15 @@ const normalizeExecution = (execution?: ScheduledTaskExecution): ScheduledTaskEx
 
 const normalizeReasoningPreference = (preference?: TaskReasoningPreference): TaskReasoningPreference =>
 	taskReasoningPreferenceSchema.parse(preference ?? defaultReasoningPreference)
+
+const nextRunAtAfterEnablement = (task: ScheduledTask, enabled: boolean | undefined, now: number) =>
+	!task.enabled && enabled === true ? getNextRunAt(task.schedule, now - 1) : task.nextRunAt
+
+const getOpenWorkspacePaths = (): string[] =>
+	(vscode.workspace.workspaceFolders ?? []).filter(({ uri }) => uri.scheme === "file").map(({ uri }) => uri.fsPath)
+
+const isOpenWorkspace = (workspace: string | undefined): workspace is string =>
+	!!workspace && getOpenWorkspacePaths().some((root) => arePathsEqual(root, workspace))
 
 const normalizeReasoningState = (state: unknown): TaskReasoningState | undefined => {
 	const parsed = taskReasoningStateSchema.safeParse(state)
@@ -117,9 +128,12 @@ type ActiveScheduledAlphaTask = {
 }
 
 type ScheduledRunClaim = { task: ScheduledTask; run: ScheduledTaskRun }
+type ScheduledCommand = Extract<ScheduledTaskExecution, { type: "command" }>
+type QueuedRun = ScheduledRunClaim & { approvedCommand?: ScheduledCommand }
 
 export class ScheduledTaskService implements vscode.Disposable {
 	private readonly store: ScheduledTaskStore
+	private readonly stateListeners = new Set<(state: ScheduledTaskState) => Promise<void>>()
 	private readonly ownerId = crypto.randomUUID()
 	private releaseOwnerLease: (() => Promise<void>) | undefined
 	private workspaceListener: vscode.Disposable | undefined
@@ -127,6 +141,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 	private refreshTimer: ReturnType<typeof setTimeout> | undefined
 	private timer: ReturnType<typeof setTimeout> | undefined
 	private disposed = false
+	private initialization: Promise<void> | undefined
 	private disposalPromise: Promise<void> | undefined
 	private readonly commandControllers = new Set<AbortController>()
 	private readonly commandCompletions = new Map<AbortController, Promise<void>>()
@@ -136,7 +151,8 @@ export class ScheduledTaskService implements vscode.Disposable {
 		{ task: ScheduledTask; run: ScheduledTaskRun; inFlight?: Promise<void> }
 	>()
 	private readonly pendingRunClaims = new Set<Promise<boolean>>()
-	private readonly queue: ScheduledRunClaim[] = []
+	private readonly waitingCommandApprovals = new Map<string, ScheduledRunClaim>()
+	private readonly queue: QueuedRun[] = []
 	private processingCompletion: Promise<void> | undefined
 
 	constructor(
@@ -145,24 +161,30 @@ export class ScheduledTaskService implements vscode.Disposable {
 		private readonly outputChannel: vscode.OutputChannel,
 		private readonly tickMs = DEFAULT_TICK_MS,
 	) {
-		this.store = new ScheduledTaskStore(
-			context.globalStorageUri.fsPath,
-			() => vscode.workspace.workspaceFolders?.map((folder) => folder.uri.fsPath) ?? [],
-			(message) => this.outputChannel.appendLine(`[ScheduledTaskService] ${message}`),
+		this.store = new ScheduledTaskStore(context.globalStorageUri.fsPath, getOpenWorkspacePaths, (message) =>
+			this.outputChannel.appendLine(`[ScheduledTaskService] ${message}`),
 		)
 	}
 
-	async initialize(): Promise<void> {
+	initialize(): Promise<void> {
+		if (this.initialization) return this.initialization
+		if (this.disposed) return Promise.reject(new Error("Scheduled task service is disposed"))
+		this.initialization = this.initializeResources()
+		void this.initialization.catch(() => {
+			// Disposal joins startup, so it must not be awaited by startup's failure path.
+			void this.dispose()
+		})
+		return this.initialization
+	}
+
+	private async initializeResources(): Promise<void> {
 		await this.store.initialize()
+		if (this.disposed) return
 		this.releaseOwnerLease = await this.store.acquireOwnerLease(this.ownerId, (error) => {
 			this.outputChannel.appendLine(`[ScheduledTaskService] Owner lease lost: ${error.message}`)
-			this.dispose()
+			void this.dispose()
 		})
-		if (this.disposed) {
-			await this.releaseOwnerLease()
-			this.releaseOwnerLease = undefined
-			return
-		}
+		if (this.disposed) return
 		this.provider.on(AlphaCodeEventName.TaskCompleted, this.handleTaskCompleted)
 		this.provider.on(AlphaCodeEventName.TaskAborted, this.handleTaskAborted)
 		this.workspaceListener = vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -173,31 +195,26 @@ export class ScheduledTaskService implements vscode.Disposable {
 					this.outputChannel.appendLine(`[ScheduledTaskService] Workspace refresh failed: ${String(error)}`)
 				})
 		})
+		await this.recoverInterruptedRuns()
+		await this.detectMissedRuns()
+		if (this.disposed) return
+		await this.broadcast()
+		if (this.disposed) return
 		try {
-			await this.recoverInterruptedRuns()
-			await this.detectMissedRuns()
-			await this.broadcast()
-			try {
-				this.stopWatching = await this.store.watchChanges(
-					() => this.scheduleRefresh(),
-					(error) =>
-						this.outputChannel.appendLine(
-							`[ScheduledTaskService] Schedule watcher failed: ${error.message}`,
-						),
-				)
-			} catch (error) {
-				this.outputChannel.appendLine(`[ScheduledTaskService] Schedule watcher unavailable: ${String(error)}`)
-			}
-			if (this.disposed) {
-				this.stopWatching?.()
-				this.stopWatching = undefined
-				return
-			}
-			this.scheduleTick()
+			this.stopWatching = await this.store.watchChanges(
+				() => this.scheduleRefresh(),
+				(error) =>
+					this.outputChannel.appendLine(`[ScheduledTaskService] Schedule watcher failed: ${error.message}`),
+			)
 		} catch (error) {
-			this.dispose()
-			throw error
+			this.outputChannel.appendLine(`[ScheduledTaskService] Schedule watcher unavailable: ${String(error)}`)
 		}
+		if (this.disposed) {
+			this.stopWatching?.()
+			this.stopWatching = undefined
+			return
+		}
+		this.scheduleTick()
 	}
 
 	dispose(): Promise<void> {
@@ -251,7 +268,8 @@ export class ScheduledTaskService implements vscode.Disposable {
 		} else {
 			for (const active of activeTasks) active.closing = undefined
 		}
-		const queuedRuns = this.queue.splice(0)
+		const unstartedRuns = [...this.queue.splice(0), ...this.waitingCommandApprovals.values()]
+		this.waitingCommandApprovals.clear()
 		this.provider.off(AlphaCodeEventName.TaskCompleted, this.handleTaskCompleted)
 		this.provider.off(AlphaCodeEventName.TaskAborted, this.handleTaskAborted)
 		this.workspaceListener?.dispose()
@@ -276,7 +294,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 		})
 		const results = await Promise.allSettled([
 			...this.pendingRunClaims,
-			...queuedRuns.map((claim) => this.cancelUnstartedRun(claim)),
+			...unstartedRuns.map((claim) => this.cancelUnstartedRun(claim)),
 			...this.commandCompletions.values(),
 			...taskCompletions,
 			...pendingCompletions.flatMap(({ task, run, inFlight }) =>
@@ -284,6 +302,9 @@ export class ScheduledTaskService implements vscode.Disposable {
 			),
 			...(this.processingCompletion ? [this.processingCompletion] : []),
 		])
+		// A provisional lease can reach the service after shutdown starts. Join startup
+		// before releasing it. Its failure is already reported to startup's callers.
+		await this.initialization?.catch(() => undefined)
 		const failures = results.filter((result) => result.status === "rejected").map((result) => result.reason)
 		for (const { run } of this.pendingRunCompletions.values()) {
 			failures.push(new Error(`Could not persist scheduled run ${run.id} during shutdown`))
@@ -317,12 +338,23 @@ export class ScheduledTaskService implements vscode.Disposable {
 		return this.store.getState()
 	}
 
-	async createTask(payload: CreateScheduledTaskPayload): Promise<ScheduledTask> {
+	subscribeToState(listener: (state: ScheduledTaskState) => Promise<void>): vscode.Disposable {
+		this.stateListeners.add(listener)
+		return { dispose: () => this.stateListeners.delete(listener) }
+	}
+
+	private assertOpen(): void {
 		if (this.disposed) throw new Error("Scheduled task service is disposed")
+	}
+
+	async createTask(payload: CreateScheduledTaskPayload): Promise<ScheduledTask> {
+		await this.initialize()
+		this.assertOpen()
 		this.validateSetup(payload)
 		const now = Date.now()
 		const execution = normalizeExecution(payload.execution)
 		const autoApproval = normalizeAutoApproval(payload.autoApproval, "auto")
+		const schedule = scheduledTaskScheduleSchema.parse(payload.schedule)
 		const task: ScheduledTask = {
 			id: crypto.randomUUID(),
 			creationRequestId: scheduledTaskCreationRequestIdSchema.optional().parse(payload.creationRequestId),
@@ -335,12 +367,12 @@ export class ScheduledTaskService implements vscode.Disposable {
 			autoApproval,
 			workspace: payload.workspace || getWorkspacePath(),
 			enabled: true,
-			schedule: payload.schedule,
+			schedule,
 			permissions: permissionsForExecution(autoApproval),
 			notificationPreference: payload.notificationPreference ?? "on_failure",
 			createdAt: now,
 			updatedAt: now,
-			nextRunAt: getNextRunAt(payload.schedule, now - 1),
+			nextRunAt: getNextRunAt(schedule, now - 1),
 		}
 
 		const created = await this.store.createTask(task)
@@ -348,23 +380,32 @@ export class ScheduledTaskService implements vscode.Disposable {
 		return created
 	}
 
-	async updateTask(taskId: string, payload: UpdateScheduledTaskPayload): Promise<void> {
-		const now = Date.now()
-		await this.store.updateTask(taskId, (existing) => {
+	async updateTask(
+		taskId: string,
+		update: UpdateScheduledTaskPayload,
+		expectedSetupRevision?: number,
+	): Promise<ScheduledTask> {
+		await this.initialize()
+		this.assertOpen()
+		const payload = updateScheduledTaskPayloadSchema.parse(update)
+		const updated = await this.store.updateTask(taskId, (existing) => {
+			const setupRevision = existing.setupRevision ?? 0
+			if (expectedSetupRevision !== undefined && expectedSetupRevision !== setupRevision) {
+				throw new ScheduledTaskEditConflictError("Scheduled task setup changed since it was opened")
+			}
+			const now = Date.now()
 			this.validateSetup({ ...existing, ...payload })
 			const schedule = scheduledTaskScheduleSchema.parse(payload.schedule ?? existing.schedule)
 			// Compare the persisted form, where optional fields with undefined values are omitted.
 			const rescheduled =
 				JSON.stringify(schedule) !== JSON.stringify(existing.schedule) ||
-				(!existing.enabled && payload.enabled === true) ||
 				!arePathsEqual(existing.workspace, payload.workspace ?? existing.workspace)
 			const execution = normalizeExecution(payload.execution ?? existing.execution)
 			const autoApproval = normalizeAutoApproval(payload.autoApproval ?? existing.autoApproval)
 			return {
 				...existing,
 				...payload,
-				id: existing.id,
-				creationRequestId: existing.creationRequestId,
+				setupRevision: setupRevision + 1,
 				name: payload.name?.trim() ?? existing.name,
 				prompt: payload.prompt?.trim() ?? existing.prompt,
 				apiConfig: scheduledTaskProfileSchema.optional().parse(payload.apiConfig ?? existing.apiConfig),
@@ -380,33 +421,43 @@ export class ScheduledTaskService implements vscode.Disposable {
 					...payload.permissions,
 				}),
 				updatedAt: now,
-				nextRunAt: rescheduled ? getNextRunAt(schedule, now - 1) : existing.nextRunAt,
+				nextRunAt: rescheduled
+					? getNextRunAt(schedule, now - 1)
+					: nextRunAtAfterEnablement(existing, payload.enabled, now),
 			}
 		})
 		await this.broadcast()
+		return updated
 	}
 
 	async deleteTask(taskId: string): Promise<void> {
+		await this.initialize()
+		this.assertOpen()
 		await this.store.deleteTask(taskId)
 		await this.broadcast()
 	}
 
 	async pauseTask(taskId: string): Promise<void> {
+		await this.initialize()
+		this.assertOpen()
 		await this.store.updateTask(taskId, (task) => ({ ...task, enabled: false, updatedAt: Date.now() }))
 		await this.broadcast()
 	}
 
 	async resumeTask(taskId: string): Promise<void> {
-		await this.store.updateTask(taskId, (task) => ({
-			...task,
-			enabled: true,
-			updatedAt: Date.now(),
-			nextRunAt: getNextRunAt(task.schedule, Date.now() - 1),
-		}))
+		await this.initialize()
+		this.assertOpen()
+		await this.store.updateTask(taskId, (task) => {
+			if (task.enabled) return task
+			const now = Date.now()
+			return { ...task, enabled: true, updatedAt: now, nextRunAt: nextRunAtAfterEnablement(task, true, now) }
+		})
 		await this.broadcast()
 	}
 
 	async duplicateTask(taskId: string): Promise<void> {
+		await this.initialize()
+		this.assertOpen()
 		await this.store.refresh()
 		const task = this.requireTask(taskId)
 		await this.createTask({
@@ -424,12 +475,14 @@ export class ScheduledTaskService implements vscode.Disposable {
 	}
 
 	async runNow(taskId: string): Promise<void> {
-		if (this.disposed) throw new Error("Scheduled task service is disposed")
+		await this.initialize()
+		this.assertOpen()
 		await this.store.refresh()
 		await this.recoverInterruptedRuns()
 		if (this.disposed) return
 		const task = this.requireTask(taskId)
 		if (!task.workspace) throw new Error("Assign this legacy schedule to the open workspace before running it")
+		await this.retryPendingRunCompletions(taskId)
 		await this.enqueueRun(task, Date.now(), "manual")
 	}
 
@@ -459,18 +512,22 @@ export class ScheduledTaskService implements vscode.Disposable {
 		if (!this.disposed && (await this.store.refresh())) await this.broadcast()
 	}
 
+	private async retryPendingRunCompletions(taskId?: string): Promise<void> {
+		for (const pending of this.pendingRunCompletions.values()) {
+			if (this.disposed) return
+			if (taskId === undefined || pending.run.taskId === taskId) await this.finishRun(pending.task, pending.run)
+		}
+	}
+
 	private async tick(): Promise<void> {
 		try {
 			if (this.disposed) return
-			for (const pending of this.pendingRunCompletions.values()) {
-				if (this.disposed) return
-				await this.finishRun(pending.task, pending.run)
-			}
+			await this.retryPendingRunCompletions()
 			await this.refreshState()
 			await this.recoverInterruptedRuns()
 			if (this.disposed) return
 			const now = Date.now()
-			for (const task of this.store.getState().tasks) {
+			for (const task of this.store.getTasks()) {
 				if (this.disposed) return
 				if (task.workspace && task.enabled && task.nextRunAt !== undefined && task.nextRunAt <= now) {
 					try {
@@ -514,11 +571,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 			const nextRunAt =
 				trigger === "manual"
 					? current.nextRunAt
-					: hasActiveRun
-						? isRecurringSchedule(current.schedule)
-							? getNextRunAt(current.schedule, Date.now())
-							: undefined
-						: getNextRunAt(current.schedule, scheduledFor)
+					: getNextRunAt(current.schedule, Math.max(scheduledFor, Date.now()))
 			return {
 				task: {
 					...current,
@@ -587,14 +640,20 @@ export class ScheduledTaskService implements vscode.Disposable {
 	private async drainQueue(): Promise<void> {
 		try {
 			while (!this.disposed && this.queue.length > 0) {
-				const { task, run } = this.queue.shift()!
+				const claim = this.queue.shift()!
+				const { task, run, approvedCommand } = claim
 				try {
-					await this.startRun(task, run)
+					if (approvedCommand) await this.startCommandRun(task, run, approvedCommand, true)
+					else await this.startRun(task, run)
 				} catch (error) {
 					this.outputChannel.appendLine(
 						`[ScheduledTaskService] Run ${run.id} failed before admission: ${error instanceof Error ? error.message : String(error)}`,
 					)
-					if (this.disposed) throw error
+					if (this.disposed) {
+						if (run.execution?.type !== "command") throw error
+						await this.cancelUnstartedRun(claim)
+						continue
+					}
 					await this.finishRun(task, {
 						...run,
 						status: "failed",
@@ -634,12 +693,9 @@ export class ScheduledTaskService implements vscode.Disposable {
 			autoApproval,
 			mode: task.mode,
 		}
-		const projected =
-			execution.type === "command"
-				? await this.projectCommandRunStatus(startedRun)
-				: await this.store.projectRunStatus(startedRun)
-		if (!projected) return
+		if (!(await this.projectOpenWorkspaceRunStatus(startedRun))) return
 		await this.broadcast()
+		this.requireOpenRunWorkspace(startedRun)
 		// Informational toasts settle on dismissal; admission must not wait for them.
 		void this.notifyBeforeRun(task, startedRun).catch((error) => {
 			this.outputChannel.appendLine(
@@ -669,6 +725,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 				throw new Error(t("scheduledTasks:profileUnavailable", { name: selectedProfile.data.name }))
 			}
 			const { name, id: _id, ...apiConfiguration } = profile
+			this.requireOpenRunWorkspace(startedRun)
 			const prompt = await this.buildPrompt(task)
 			if (autoApproval.deniedCommands?.length) {
 				throw new Error(
@@ -676,11 +733,12 @@ export class ScheduledTaskService implements vscode.Disposable {
 				)
 			}
 			if (this.disposed) throw new Error("Scheduled task service stopped before admission")
+			const workspacePath = this.requireOpenRunWorkspace(startedRun)
 			alphaTask = await this.provider.createTask(prompt, undefined, undefined, {
 				preserveExisting: true,
 				background: true,
 				startTask: false,
-				workspacePath: task.workspace,
+				workspacePath,
 				taskMode: task.mode,
 				taskApprovalMode: migrateApprovalMode(autoApproval),
 				taskApiConfigName: name,
@@ -690,9 +748,11 @@ export class ScheduledTaskService implements vscode.Disposable {
 			const activeTask = { alphaTask, task, run: startedRun, started: false }
 			this.activeAlphaTasks.set(alphaTask.taskId, activeTask)
 			if (this.disposed) throw new Error("Scheduled task service stopped before admission")
+			this.requireOpenRunWorkspace(startedRun)
 			await alphaTask.prepareReasoningForAdmission()
 			if (this.disposed) throw new Error("Scheduled task service stopped before admission")
 			const reasoningState = await readReasoningState(alphaTask)
+			this.requireOpenRunWorkspace(startedRun)
 			await this.store.upsertRun({
 				...startedRun,
 				alphaTaskId: alphaTask.taskId,
@@ -700,11 +760,18 @@ export class ScheduledTaskService implements vscode.Disposable {
 				reasoningState,
 			})
 			if (this.disposed) throw new Error("Scheduled task service stopped before launch")
+			this.requireOpenRunWorkspace(startedRun)
 			activeTask.started = true
 			alphaTask.start()
 			taskStarted = true
 			await this.broadcast()
 		} catch (error) {
+			const message =
+				!taskStarted && !isOpenWorkspace(startedRun.workspace)
+					? t("scheduledTasks:workspaceInvalid")
+					: error instanceof Error
+						? error.message
+						: String(error)
 			const activeTask = alphaTask && this.activeAlphaTasks.get(alphaTask.taskId)
 			if (activeTask && !taskStarted) {
 				await this.closeAlphaTask(activeTask)
@@ -713,7 +780,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 				...startedRun,
 				status: "failed",
 				finishedAt: Date.now(),
-				error: error instanceof Error ? error.message : String(error),
+				error: message,
 			}
 			await this.finishRun(task, failedRun, this.disposed)
 		}
@@ -722,36 +789,34 @@ export class ScheduledTaskService implements vscode.Disposable {
 	private async startCommandRun(
 		task: ScheduledTask,
 		run: ScheduledTaskRun,
-		execution: Extract<ScheduledTaskExecution, { type: "command" }>,
+		execution: ScheduledCommand,
+		approved = false,
 	): Promise<void> {
-		if (!execution.command.trim()) {
-			await this.finishRun(task, {
-				...run,
-				status: "failed",
-				finishedAt: Date.now(),
-				error: "Command execution requires a command.",
-			})
+		if (this.disposed) return this.cancelUnstartedRun({ task, run })
+		if (!execution.command.trim()) throw new Error("Command execution requires a command.")
+		const activeRun: ScheduledTaskRun = approved ? { ...run, status: "running" } : run
+		if (approved) {
+			if (!(await this.projectOpenWorkspaceRunStatus(activeRun, "waiting_for_approval"))) return
+			await this.broadcast()
+			if (this.disposed) return this.cancelUnstartedRun({ task, run: activeRun })
+		}
+		// Recheck current deny rules at admission even when a user accepted the command earlier.
+		const decision = await this.checkCommandApproval(task, execution.command)
+		if (this.disposed) return this.cancelUnstartedRun({ task, run: activeRun })
+		if (approved || decision === "approve") {
+			await this.executeCommandRun(task, activeRun, execution)
 			return
 		}
-		try {
-			if ((await this.checkCommandApproval(task, execution.command)) !== "approve") {
-				const waitingRun: ScheduledTaskRun = { ...run, status: "waiting_for_approval" }
-				if (!(await this.projectCommandRunStatus(waitingRun))) return
-				await this.broadcast()
-				// Keep the scheduler queue moving while the user considers this run.
-				void this.awaitCommandApproval(task, waitingRun, execution)
-				return
-			}
-		} catch (error) {
-			await this.finishRun(task, {
-				...run,
-				status: "failed",
-				finishedAt: Date.now(),
-				error: error instanceof Error ? error.message : String(error),
-			})
-			return
-		}
-		await this.executeCommandRun(task, run, execution)
+		const waitingRun: ScheduledTaskRun = { ...run, status: "waiting_for_approval" }
+		if (!(await this.projectOpenWorkspaceRunStatus(waitingRun))) return
+		await this.broadcast()
+		const claim = { task, run: waitingRun }
+		if (this.disposed) return this.cancelUnstartedRun(claim)
+		// An open native modal must neither hold the queue nor delay shutdown.
+		this.waitingCommandApprovals.set(run.id, claim)
+		void this.awaitCommandApproval(claim, execution).catch((error) => {
+			this.outputChannel.appendLine(`[ScheduledTaskService] Command approval ${run.id} failed: ${String(error)}`)
+		})
 	}
 
 	private async checkCommandApproval(task: ScheduledTask, command: string) {
@@ -769,54 +834,32 @@ export class ScheduledTaskService implements vscode.Disposable {
 		return approval.decision
 	}
 
-	private requireOpenCommandWorkspace(run: ScheduledTaskRun): string {
+	private requireOpenRunWorkspace(run: ScheduledTaskRun): string {
 		const workspace = run.workspace
-		if (
-			!workspace ||
-			!vscode.workspace.workspaceFolders?.some((folder) => arePathsEqual(folder.uri.fsPath, workspace))
-		) {
+		if (!isOpenWorkspace(workspace)) {
 			throw new Error(t("scheduledTasks:workspaceInvalid"))
 		}
 		return workspace
 	}
 
-	private async projectCommandRunStatus(run: ScheduledTaskRun, expectedStatus?: ScheduledTaskRun["status"]) {
-		this.requireOpenCommandWorkspace(run)
+	private async projectOpenWorkspaceRunStatus(run: ScheduledTaskRun, expectedStatus?: ScheduledTaskRun["status"]) {
+		this.requireOpenRunWorkspace(run)
 		const projected = await this.store.projectRunStatus(run, expectedStatus)
-		this.requireOpenCommandWorkspace(run)
+		this.requireOpenRunWorkspace(run)
 		return projected
 	}
 
-	private async awaitCommandApproval(
-		task: ScheduledTask,
-		run: ScheduledTaskRun,
-		execution: Extract<ScheduledTaskExecution, { type: "command" }>,
-	): Promise<void> {
+	private async awaitCommandApproval(claim: ScheduledRunClaim, execution: ScheduledCommand): Promise<void> {
+		const { task, run } = claim
+		let response: string | undefined
 		try {
-			const response = await vscode.window.showWarningMessage(
+			response = await vscode.window.showWarningMessage(
 				`Scheduled task “${task.name}” wants to run:\n${execution.command}`,
 				{ modal: true },
 				"Run once",
 			)
-			if (this.disposed) return
-			this.requireOpenCommandWorkspace(run)
-			if (response !== "Run once") {
-				await this.finishRun(task, {
-					...run,
-					status: "canceled",
-					finishedAt: Date.now(),
-					summary: "Command was not approved.",
-				})
-				return
-			}
-			const resumedRun: ScheduledTaskRun = { ...run, status: "running" }
-			if (!(await this.projectCommandRunStatus(resumedRun, "waiting_for_approval"))) return
-			await this.broadcast()
-			// Run once grants the reviewed command, subject to current explicit deny rules.
-			await this.checkCommandApproval(task, execution.command)
-			await this.executeCommandRun(task, resumedRun, execution)
 		} catch (error) {
-			if (!this.disposed) {
+			if (!this.disposed && this.waitingCommandApprovals.delete(run.id)) {
 				await this.finishRun(task, {
 					...run,
 					status: "failed",
@@ -824,16 +867,28 @@ export class ScheduledTaskService implements vscode.Disposable {
 					error: error instanceof Error ? error.message : String(error),
 				})
 			}
+			return
 		}
+		if (this.disposed || !this.waitingCommandApprovals.delete(run.id)) return
+		if (response !== "Run once") {
+			await this.finishRun(task, {
+				...run,
+				status: "canceled",
+				finishedAt: Date.now(),
+				summary: "Command was not approved.",
+			})
+			return
+		}
+		this.queue.push({ ...claim, approvedCommand: execution })
+		await this.processQueue()
 	}
 
 	private async executeCommandRun(
 		task: ScheduledTask,
 		run: ScheduledTaskRun,
-		execution: Extract<ScheduledTaskExecution, { type: "command" }>,
+		execution: ScheduledCommand,
 	): Promise<void> {
-		if (this.disposed) return
-		const cwd = this.requireOpenCommandWorkspace(run)
+		const cwd = this.requireOpenRunWorkspace(run)
 		const controller = new AbortController()
 		this.commandControllers.add(controller)
 		let complete!: () => void
@@ -909,11 +964,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 
 	private async discoverSkills(workspace?: string): Promise<SkillsManager> {
 		const cwd = workspace || this.provider.cwd
-		if (
-			!cwd ||
-			!path.isAbsolute(cwd) ||
-			!vscode.workspace.workspaceFolders?.some((folder) => arePathsEqual(folder.uri.fsPath, cwd))
-		) {
+		if (!isOpenWorkspace(cwd) || !path.isAbsolute(cwd)) {
 			throw new Error(t("scheduledTasks:workspaceInvalid"))
 		}
 		// One-shot discovery uses the existing catalog rules without adding file watchers.
@@ -957,7 +1008,8 @@ export class ScheduledTaskService implements vscode.Disposable {
 		summary: string,
 	): Promise<void> {
 		const active = this.activeAlphaTasks.get(alphaTaskId)
-		if (!active) return
+		// Closing a provisional task can emit TaskAborted. Admission owns that result.
+		if (!active?.started) return
 		await this.finishRun(active.task, { ...active.run, alphaTaskId, status, summary, finishedAt: Date.now() })
 	}
 
@@ -1019,29 +1071,27 @@ export class ScheduledTaskService implements vscode.Disposable {
 	}
 
 	private async recoverInterruptedRuns(): Promise<void> {
-		for (const run of this.store.getState().runs) {
+		for (const run of this.store.getActiveRuns()) {
 			if (this.disposed) return
-			if (ACTIVE_RUN_STATUSES.has(run.status)) {
-				if (run.ownerId === this.ownerId) continue
-				if (run.ownerId && (await this.store.isOwnerLive(run.ownerId))) continue
-				if (this.disposed) return
-				const task = this.store.getTask(run.taskId)
-				if (!task) {
-					continue
-				}
-				await this.finishRun(task, {
-					...run,
-					status: "failed",
-					finishedAt: Date.now(),
-					error: "Run was interrupted before the extension restarted.",
-				})
+			if (run.ownerId === this.ownerId) continue
+			if (run.ownerId && (await this.store.isOwnerLive(run.ownerId))) continue
+			if (this.disposed) return
+			const task = this.store.getTask(run.taskId)
+			if (!task) {
+				continue
 			}
+			await this.finishRun(task, {
+				...run,
+				status: "failed",
+				finishedAt: Date.now(),
+				error: "Run was interrupted before the extension restarted.",
+			})
 		}
 	}
 
 	private async detectMissedRuns(): Promise<void> {
 		const now = Date.now()
-		for (const task of this.store.getState().tasks) {
+		for (const task of this.store.getTasks()) {
 			if (this.disposed) return
 			if (
 				!task.workspace ||
@@ -1112,23 +1162,19 @@ export class ScheduledTaskService implements vscode.Disposable {
 	}
 
 	private async notifyRunFinished(task: ScheduledTask, run: ScheduledTaskRun): Promise<void> {
-		if (task.notificationPreference === "never" || task.notificationPreference === "before_run") {
+		const preference = task.notificationPreference
+		if (preference !== "on_failure" && preference !== "on_completion") {
 			return
 		}
 		const failed = run.status === "failed"
 		const completed = run.status === "succeeded" || run.status === "skipped"
-		if (task.notificationPreference === "on_failure" && !failed) {
-			return
-		}
-		if (task.notificationPreference === "on_completion" && !completed && !failed) {
-			return
-		}
+		if (!failed && (preference === "on_failure" || !completed)) return
 
 		const verb = run.status === "succeeded" ? "completed" : run.status
-		const choice =
-			failed || task.notificationPreference === "approval_required"
-				? await vscode.window.showWarningMessage(`Scheduled task "${task.name}" ${verb}.`, "Review")
-				: await vscode.window.showInformationMessage(`Scheduled task "${task.name}" ${verb}.`, "Review")
+		const message = `Scheduled task "${task.name}" ${verb}.`
+		const choice = failed
+			? await vscode.window.showWarningMessage(message, "Review")
+			: await vscode.window.showInformationMessage(message, "Review")
 		if (choice === "Review") {
 			await this.openScheduledTask(task.id, run.id)
 		}
@@ -1159,18 +1205,18 @@ export class ScheduledTaskService implements vscode.Disposable {
 	}
 
 	private async broadcast(): Promise<void> {
+		if (this.stateListeners.size === 0) return
 		const state = this.store.getState()
-		try {
-			await this.provider.postMessageToWebview({
-				type: "scheduledTasksUpdated",
-				scheduledTaskState: state,
-				scheduledTasks: state.tasks,
-				scheduledTaskRuns: state.runs,
-			})
-		} catch (error) {
-			this.outputChannel.appendLine(
-				`[ScheduledTaskService] Could not update scheduled task view: ${String(error)}`,
-			)
-		}
+		await Promise.all(
+			[...this.stateListeners].map(async (listener) => {
+				try {
+					await listener(state)
+				} catch (error) {
+					this.outputChannel.appendLine(
+						`[ScheduledTaskService] Could not update scheduled task view: ${String(error)}`,
+					)
+				}
+			}),
+		)
 	}
 }

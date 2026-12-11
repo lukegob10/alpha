@@ -123,6 +123,7 @@ describe("Task request preflight latency", () => {
 			expect(provider.getState).toHaveBeenCalledExactlyOnceWith({
 				includeTaskHistory: false,
 				includeScheduledTasks: false,
+				modeWorkspacePath: task.cwd,
 			})
 			expect(dispatchTimes).toEqual([0])
 			expect(records).toEqual([])

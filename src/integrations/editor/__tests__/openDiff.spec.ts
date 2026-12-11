@@ -46,11 +46,11 @@ describe("openDiff", () => {
 		expect(options).toEqual({ preserveFocus: false, preview: false })
 	})
 
-	it("opens a multi-file change set with vscode.changes", async () => {
+	it("opens captured snapshots from the multi-file diff and label URIs", async () => {
 		await openDiff({
 			files: [
-				{ path: "src/one.ts", originalContent: "one\n", finalContent: "ONE\n" },
-				{ path: "src/two.ts", originalContent: "two\n", finalContent: "TWO\n" },
+				{ path: "src/one.ts", originalContent: "one\r\n", finalContent: "ONE π\r\n" },
+				{ path: "src\\two words.ts", originalContent: "two\n", finalContent: "" },
 			],
 		})
 
@@ -58,10 +58,22 @@ describe("openDiff", () => {
 		const [command, title, changes] = executeCommand.mock.calls[0]!
 		expect(command).toBe("vscode.changes")
 		expect(title).toBe("Alpha Diff")
-		expect(changes).toHaveLength(2)
-		expect(changes[0][0].value).toBe("alpha-diff:/src/one.ts")
-		expect(changes[0][1].query).toBe(Buffer.from("one\n", "utf8").toString("base64"))
-		expect(changes[0][2].query).toBe(Buffer.from("ONE\n", "utf8").toString("base64"))
+		expect(
+			changes.map((uris: { value: string; query: string }[]) =>
+				uris.map(({ value, query }) => [value, Buffer.from(query, "base64").toString("utf8")]),
+			),
+		).toEqual([
+			[
+				["alpha-diff:/src/one.ts", "ONE π\r\n"],
+				["alpha-diff:/conversation/0/src/one.ts", "one\r\n"],
+				["alpha-diff:/conversation/0/src/one.ts", "ONE π\r\n"],
+			],
+			[
+				["alpha-diff:/src/two%20words.ts", ""],
+				["alpha-diff:/conversation/1/src/two%20words.ts", "two\n"],
+				["alpha-diff:/conversation/1/src/two%20words.ts", ""],
+			],
+		])
 	})
 	it("opens saved patches as read-only virtual documents without inventing snapshots", async () => {
 		await openDiff({ title: "Alpha Diff: legacy.ts", patch: { path: "../legacy.ts", content: "-old\n+new" } })

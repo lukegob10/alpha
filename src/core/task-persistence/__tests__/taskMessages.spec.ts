@@ -83,6 +83,7 @@ describe("taskMessages.readTaskMessages", () => {
 		'[{"ts":1,"type":"unknown"}]',
 		'[{"ts":1,"type":"say","text":42}]',
 		'[{"ts":1,"type":"say","partial":"true"}]',
+		'[{"ts":1,"type":"say","subagentGroup":{}}]',
 		'[{"ts":1,"type":"say","text":"Saved answer"},null]',
 	])("rejects malformed rows during strict reopen without replacing bytes: %s", async (contents) => {
 		const taskId = "strict-invalid-row"
@@ -107,6 +108,27 @@ describe("taskMessages.readTaskMessages", () => {
 			{ ts: 1, type: "say", say: "legacy_message", text: "Saved answer", futureMetadata: { value: "keep" } },
 			{ ts: 2, type: "ask", ask: "future_confirmation", partial: false, legacyMetadata: ["keep"] },
 			{ ts: 3, type: "say" },
+			{
+				ts: 4,
+				type: "say",
+				subagentGroup: {
+					groupId: "group",
+					parentTaskId: taskId,
+					status: "running",
+					createdAt: 1,
+					agents: [
+						{
+							taskId: "child",
+							nickname: "Ada",
+							role: "explore",
+							objective: "Review",
+							status: "running",
+							usage: { durationMs: 5 },
+						},
+					],
+					futureMetadata: { keep: true },
+				},
+			},
 		]
 		const contents = JSON.stringify(messages)
 		await fs.writeFile(filePath, contents, "utf8")

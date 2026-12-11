@@ -2650,20 +2650,19 @@ describe("Task context recovery admission", () => {
 	})
 
 	it.each([
-		["manual", "vertex"],
-		["automatic", "vertex"],
-		["forced", "openai"],
-	] as const)("uses the task catalog for %s compaction on %s", async (trigger, apiProvider) => {
+		["manual", true],
+		["automatic", true],
+		["forced", false],
+	] as const)("uses the adapter allow-list for %s compaction (%s)", async (trigger, supportsAllowedFunctionNames) => {
 		const { task, api, history } = harness()
-		task.apiConfiguration = { apiProvider }
-		Reflect.set(task, "effectiveApiConfiguration", { ...task.apiConfiguration })
+		Object.assign(api, { supportsAllowedFunctionNames })
 		const tools = [
 			{
 				type: "function" as const,
 				function: { name: "read_file", description: "Visible task tool", parameters: { type: "object" } },
 			},
 		]
-		const allowedFunctionNames = apiProvider === "openai" ? undefined : ["read_file"]
+		const allowedFunctionNames = supportsAllowedFunctionNames ? ["read_file"] : undefined
 		vi.mocked(buildNativeToolsArrayWithRestrictions).mockResolvedValue({
 			tools,
 			allowedFunctionNames,
@@ -2691,7 +2690,10 @@ describe("Task context recovery admission", () => {
 		})
 
 		if (trigger === "manual") await runRecovery(task, trigger)
-		else await expect(runRecovery(task, trigger)).rejects.toMatchObject({ name: "ContextRecoveryExhaustedError" })
+		else
+			await expect(runRecovery(task, trigger)).rejects.toMatchObject({
+				name: "ContextRecoveryExhaustedError",
+			})
 
 		const promptCall = vi.mocked(Reflect.get(task, "getSystemPrompt"))
 		expect(promptCall.mock.calls[0][0]).toEqual(expect.anything())
@@ -2708,7 +2710,7 @@ describe("Task context recovery admission", () => {
 			expect.objectContaining({
 				catalogCache: Reflect.get(task, "toolCatalogCache"),
 				discoveryHistory: history,
-				includeAllToolsWithRestrictions: apiProvider !== "openai",
+				includeAllToolsWithRestrictions: supportsAllowedFunctionNames,
 			}),
 		)
 		const options =

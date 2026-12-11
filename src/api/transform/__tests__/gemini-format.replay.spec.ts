@@ -32,7 +32,7 @@ describe("Gemini canonical response replay", () => {
 		expect(convertAnthropicMessageToGemini(message, { modelId })).toEqual([{ role: "model", parts }])
 	})
 
-	it("preserves parallel function signatures and restores original IDs for results", () => {
+	it("preserves parallel function signatures and pairs success and error results with their original IDs", () => {
 		const parts = [
 			{ text: "Inspecting" },
 			{
@@ -52,7 +52,7 @@ describe("Gemini canonical response replay", () => {
 					role: "user",
 					content: [
 						{ type: "tool_result", tool_use_id: "call_one", content: "one" },
-						{ type: "tool_result", tool_use_id: "call_two", content: "two" },
+						{ type: "tool_result", tool_use_id: "call_two", content: "File unavailable", is_error: true },
 					],
 				},
 			],
@@ -71,7 +71,7 @@ describe("Gemini canonical response replay", () => {
 				functionResponse: {
 					id: "call.two",
 					name: "read_file",
-					response: { name: "read_file", content: "two" },
+					response: { name: "read_file", error: "File unavailable" },
 				},
 			},
 		])

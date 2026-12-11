@@ -338,6 +338,8 @@ async function main() {
 			"workers/sanitizeDocument.ts",
 			"workers/validateImage.ts",
 			"workers/searchCommandOutput.ts",
+			"workers/formatPatchPreview.ts",
+			"workers/modeShareYaml.ts",
 		],
 		outdir: "dist/workers",
 	}

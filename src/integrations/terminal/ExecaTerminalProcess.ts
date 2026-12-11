@@ -1,6 +1,8 @@
 import { execa, ExecaError } from "execa"
 import process from "process"
 import { captureRejectionSymbol } from "node:events"
+import type { CommandToolResult } from "@alpha-code/types"
+import { t } from "../../i18n"
 
 import type { AlphaTerminal, DirectTerminalCommand, ExitCodeDetails } from "./types"
 import { BaseTerminal } from "./BaseTerminal"
@@ -10,6 +12,8 @@ import { getDescendantPids, terminateProcessTree } from "../../utils/processTree
 
 const PID_UPDATE_TIMEOUT_MS = 1_000
 const MAX_PENDING_LINE_OBSERVERS = 16
+// Codex 68015075 bounds local post-exit collection at 50 ms. Alpha keeps draining into the owned archive.
+const POST_EXIT_DRAIN_MS = 50
 
 // These declarations must precede executable statements. Keep their script text intact.
 const POWERSHELL_SCRIPT_DECLARATION =
@@ -25,6 +29,7 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 	private handleListenerRejection?: (error: unknown) => void
 	private readonly pendingLineObservers = new Set<Promise<void>>()
 	private commandSubmitted = false
+	public pendingOutputLeaderExit?: CommandToolResult["leader_exit"]
 
 	public get hasSubmittedCommand(): boolean {
 		return this.commandSubmitted
@@ -58,6 +63,7 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 		let removeOutputFailureListener: (() => void) | undefined
 		let exitDetails: ExitCodeDetails = { exitCode: undefined }
 		let physicalProcessSettled = false
+		let postExitTimer: NodeJS.Timeout | undefined
 		const stopAfterOutputFailure = (error: unknown): Promise<void> => {
 			if (outputFailureTermination) return outputFailureTermination
 			this.outputArchiveInterrupted = true
@@ -133,9 +139,24 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 				processSettlement = Promise.allSettled([this.subprocess]).then(([outcome]) => outcome)
 				const outputStream = this.subprocess.all
 				if (outputStream) {
+					const child = this.subprocess
+					const onLeaderExit = (code: number | null, signal: NodeJS.Signals | null) => {
+						if (outputStream.readableEnded || outputStream.destroyed) return
+						const leaderExit = code !== null ? { exit_code: code } : signal ? { signal } : undefined
+						if (!leaderExit) return
+						postExitTimer = setTimeout(() => {
+							if (outputStream.readableEnded || outputStream.destroyed || processFailure) return
+							this.pendingOutputLeaderExit = leaderExit
+							this.emit("leader_exited_with_open_output")
+						}, POST_EXIT_DRAIN_MS)
+					}
+					child.once?.("exit", onLeaderExit)
 					const onOutputError = (error: unknown) => void stopAfterOutputFailure(error)
 					outputStream.once("error", onOutputError)
-					removeOutputFailureListener = () => outputStream.removeListener("error", onOutputError)
+					removeOutputFailureListener = () => {
+						outputStream.removeListener("error", onOutputError)
+						child.removeListener?.("exit", onLeaderExit)
+					}
 				}
 
 				this.pid = this.subprocess.pid
@@ -146,7 +167,10 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 					this.pidUpdatePromise = new Promise<void>((resolve) => {
 						setTimeout(() => {
 							// Stop can still need the sampled descendant after the shell exits.
-							if (physicalProcessSettled && !this.abortPromise) {
+							if (
+								(physicalProcessSettled && !this.abortPromise) ||
+								this.hasExitedLeaderWithOpenOutput()
+							) {
 								resolve()
 								return
 							}
@@ -180,10 +204,6 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 				this.terminal.setActiveStream(stream, this.pid)
 
 				for await (const line of stream) {
-					if (this.aborted) {
-						break
-					}
-
 					try {
 						await this.appendOutput(line)
 
@@ -243,6 +263,8 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 		}
 
 		physicalProcessSettled = true
+		clearTimeout(postExitTimer)
+		this.pendingOutputLeaderExit = undefined
 		await outputFailureTermination
 		this.subprocess = undefined
 		let failureReported = false
@@ -313,6 +335,9 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 	}
 
 	public override abort(): Promise<void> {
+		if (this.hasExitedLeaderWithOpenOutput()) {
+			return Promise.reject(new Error(t("tools:commandSession.unconfirmedStop")))
+		}
 		this.aborted = true
 		this.cancelOutputWriter()
 		return this.startTermination()
@@ -323,6 +348,7 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 		const subprocess = this.subprocess
 		if (!subprocess || !this.terminal.running || this.terminal.process !== this)
 			throw new Error("Command is no longer running")
+		if (this.hasExitedLeaderWithOpenOutput()) throw new Error(t("tools:commandSession.unconfirmedStop"))
 		if (process.platform === "win32") {
 			// Node cannot deliver console Ctrl-C to a detached pipe process on Windows.
 			// Use the existing owned-tree stop, retaining the actual exit evidence.
@@ -337,6 +363,9 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 		for (const root of roots) {
 			for (const descendant of await getDescendantPids(root)) targets.add(descendant)
 		}
+		if (this.hasExitedLeaderWithOpenOutput()) throw new Error(t("tools:commandSession.unconfirmedStop"))
+		if (this.subprocess !== subprocess || subprocess.exitCode != null || subprocess.signalCode != null)
+			throw new Error("Command is no longer running")
 		for (const pid of [...targets].reverse()) {
 			try {
 				if (!process.kill(pid, "SIGINT")) throw new Error("process.kill returned false")
@@ -356,18 +385,32 @@ export class ExecaTerminalProcess extends BaseTerminalProcess {
 		return abortPromise
 	}
 
+	private hasExitedLeaderWithOpenOutput(): boolean {
+		const child = this.subprocess
+		return (
+			!!child?.all &&
+			!child.all.readableEnded &&
+			!child.all.destroyed &&
+			(child.exitCode != null || child.signalCode != null)
+		)
+	}
+
 	private async terminateProcessTree(): Promise<void> {
 		const subprocess = this.subprocess
 		if (!subprocess) return
-		await this.pidUpdatePromise
+		if (this.pidUpdatePromise) await this.pidUpdatePromise
+		if (subprocess.exitCode != null || subprocess.signalCode != null) {
+			// A sampled PID is not a process handle. After launcher exit it cannot prove descendant ownership.
+			if (this.hasExitedLeaderWithOpenOutput()) throw new Error(t("tools:commandSession.unconfirmedStop"))
+			return
+		}
 		const roots = [this.pid, subprocess.pid].filter(
 			(pid, index, values): pid is number => typeof pid === "number" && pid > 0 && values.indexOf(pid) === index,
 		)
-		await terminateProcessTree(roots, { allowMissingWindowsRoots: true })
-	}
-
-	public override hasUnretrievedOutput() {
-		return this.lastRetrievedIndex < this.fullOutput.length
+		await terminateProcessTree(roots, {
+			// taskkill may race a natural exit. Evaluate pipe ownership when the missing root is reported.
+			allowMissingWindowsRoots: () => !subprocess.all || subprocess.all.readableEnded || subprocess.all.destroyed,
+		})
 	}
 
 	protected override getUnretrievedOutputRange(

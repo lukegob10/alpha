@@ -18,11 +18,6 @@ export function assertSupportedApiProvider(provider: unknown): void {
 	throw new Error(`Unsupported API provider: ${String(provider)}`)
 }
 
-/** These transports retain historical tool schemas and restrict calls separately. */
-export function supportsFunctionCallingRestrictions(provider: ProviderSettings["apiProvider"]): boolean {
-	return provider === "vertex" || provider === "gemini"
-}
-
 /** Extend provider settings with handler-specific toggles. */
 export type ApiHandlerOptions = Omit<ProviderSettings, "apiProvider"> & {
 	/**
@@ -58,45 +53,12 @@ export const shouldUseReasoningEffort = ({
 	// Explicit off switch
 	if (settings?.enableReasoningEffort === false) return false
 
-	// Selected effort from settings or model default
-	const selectedEffort = (settings?.reasoningEffort ?? (model as any).reasoningEffort) as
-		| "disable"
-		| "none"
-		| "minimal"
-		| "low"
-		| "medium"
-		| "high"
-		| "xhigh"
-		| "max"
-		| undefined
+	const selectedEffort = settings?.reasoningEffort ?? model.reasoningEffort
+	if (!selectedEffort || selectedEffort === "disable") return false
 
-	// "disable" explicitly omits reasoning
-	if (selectedEffort === "disable") return false
-
-	const cap = model.supportsReasoningEffort as unknown
-
-	// Capability array: use only if selected is included (treat "none"/"minimal" as valid)
-	if (Array.isArray(cap)) {
-		return !!selectedEffort && (cap as ReadonlyArray<string>).includes(selectedEffort as string)
-	}
-
-	// Boolean capability: true → require a selected effort
-	if (model.supportsReasoningEffort === true) {
-		return !!selectedEffort
-	}
-
-	// Not explicitly supported: only allow when the model itself defines a default effort
-	// Ignore settings-only selections when capability is absent/false
-	const modelDefaultEffort = (model as any).reasoningEffort as
-		| "none"
-		| "minimal"
-		| "low"
-		| "medium"
-		| "high"
-		| "xhigh"
-		| "max"
-		| undefined
-	return !!modelDefaultEffort
+	const capability = model.supportsReasoningEffort
+	if (Array.isArray(capability)) return capability.includes(selectedEffort)
+	return capability === true || !!model.reasoningEffort
 }
 
 export const DEFAULT_HYBRID_REASONING_MODEL_MAX_TOKENS = 16_384

@@ -1,7 +1,7 @@
 import type { ModelInfo, ProviderSettings } from "@alpha-code/types"
 import * as vscode from "vscode"
 
-import type { ApiHandler } from "../../../api"
+import { buildApiHandler, type ApiHandler } from "../../../api"
 import { FakeAIHandler } from "../../../api/providers/fake-ai"
 import * as requestTimeout from "../../../api/providers/utils/timeout-config"
 import type { ApiStream, ApiStreamChunk } from "../../../api/transform/stream"
@@ -12,9 +12,39 @@ import { getEffectiveApiHistory, summarizeConversation } from "../../condense"
 import { manageContext, willManageContext } from "../../context-management"
 import type { ApiMessage } from "../../task-persistence/apiMessages"
 import { createTaskToolSurface } from "../../tools/TaskToolSurface"
-import { ToolRegistry } from "../../tools/ToolRegistry"
+import { ToolRegistry, type ToolDescriptor } from "../../tools/ToolRegistry"
 import { buildNativeToolsArrayWithRestrictions } from "../build-tools"
 import { Task } from "../Task"
+
+const { submitGemini, submitAnthropic, submitPartner } = vi.hoisted(() => ({
+	submitGemini: vi.fn(),
+	submitAnthropic: vi.fn(),
+	submitPartner: vi.fn(),
+}))
+vi.mock("@google/genai", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@google/genai")>()),
+	GoogleGenAI: class {
+		models = { generateContent: submitGemini }
+	},
+}))
+vi.mock("@anthropic-ai/vertex-sdk", () => ({
+	AnthropicVertex: class {
+		messages = { create: submitAnthropic }
+	},
+}))
+vi.mock("google-auth-library", () => ({
+	GoogleAuth: class {
+		async getAccessToken() {
+			return "fixture-access-token"
+		}
+	},
+}))
+vi.mock("openai", async (importOriginal) => ({
+	...(await importOriginal<typeof import("openai")>()),
+	default: class {
+		chat = { completions: { create: submitPartner } }
+	},
+}))
 
 vi.mock("../build-tools", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../build-tools")>()),
@@ -26,18 +56,22 @@ vi.mock("../../context-management", async (importOriginal) => ({
 	willManageContext: vi.fn(() => false),
 }))
 
-function surface(name: string) {
-	const registry = new ToolRegistry({ includeBuiltIns: false })
-	registry.register({
+function descriptor(name: string, sideEffects: ToolDescriptor["capabilities"]["sideEffects"] = "none"): ToolDescriptor {
+	return {
 		name,
 		aliases: [],
 		schema: {
 			type: "function",
 			function: { name, description: `${name} schema`, parameters: { type: "object", properties: {} } },
 		},
-		capabilities: { concurrency: "serial", sideEffects: "none", controlFlow: false, requiresApproval: false },
+		capabilities: { concurrency: "serial", sideEffects, controlFlow: false, requiresApproval: false },
 		execute: vi.fn(async () => {}),
-	})
+	}
+}
+
+function surface(name: string) {
+	const registry = new ToolRegistry({ includeBuiltIns: false })
+	registry.register(descriptor(name))
 	return createTaskToolSurface({ registry, applyProfile: false })
 }
 
@@ -156,6 +190,87 @@ function deferred<T = void>() {
 	})
 	return { promise, resolve }
 }
+
+describe("Vertex task tool visibility", () => {
+	it.each([
+		["claude-sonnet-5", "claude-sonnet-5"],
+		["partner-model", "partner-model"],
+		[" GEMINI-3.7-FLASH ", "gemini-3.7-flash"],
+	] as const)("submits the Plan catalog using the selected %s transport", async (apiModelId, wireModelId) => {
+		const { task, live } = harness()
+		live.mode = "architect"
+		const configuration = {
+			apiProvider: "vertex",
+			apiModelId,
+			projectId: "fixture-project",
+			location: "us-central1",
+			vertexStreamingEnabled: false,
+		} satisfies ProviderSettings
+		Object.assign(task, { api: buildApiHandler(configuration), apiConfiguration: configuration })
+		Reflect.set(task, "effectiveApiConfiguration", configuration)
+		const [read, write] = [descriptor("read_file"), descriptor("write_to_file", "workspace")]
+		vi.mocked(buildNativeToolsArrayWithRestrictions).mockImplementationOnce(async (options) => {
+			const registry = new ToolRegistry({ includeBuiltIns: false })
+			registry.register(read)
+			registry.register(write)
+			const surface = createTaskToolSurface({
+				registry,
+				mode: options.mode,
+				includeAllToolsWithRestrictions: options.includeAllToolsWithRestrictions,
+			})
+			expect(surface.isCallable("write_to_file")).toBe(false)
+			return {
+				surface,
+				tools: [...surface.schemas],
+				...(surface.includeAllToolsWithRestrictions
+					? { allowedFunctionNames: [...surface.allowedFunctionNames] }
+					: {}),
+			}
+		})
+		submitAnthropic.mockResolvedValue({
+			content: [{ type: "text", text: "answer" }],
+			stop_reason: "end_turn",
+			usage: { input_tokens: 1, output_tokens: 1 },
+		})
+		submitPartner.mockResolvedValue({ choices: [{ message: { content: "answer" }, finish_reason: "stop" }] })
+		submitGemini.mockResolvedValue({
+			candidates: [{ content: { parts: [{ text: "answer" }] }, finishReason: "STOP" }],
+		})
+
+		for await (const _chunk of task.attemptApiRequest(0, {
+			skipProviderRateLimit: true,
+			ownerHandlesRetry: true,
+		})) {
+			// Consume the response so each adapter finishes its request.
+		}
+
+		switch (wireModelId) {
+			case "claude-sonnet-5":
+				expect(submitAnthropic.mock.lastCall?.[0]).toMatchObject({
+					model: wireModelId,
+					tools: [{ name: "read_file" }],
+				})
+				break
+			case "partner-model":
+				expect(submitPartner.mock.lastCall?.[0]).toMatchObject({
+					model: wireModelId,
+					tools: [{ function: { name: "read_file" } }],
+				})
+				break
+			case "gemini-3.7-flash":
+				expect(submitGemini.mock.lastCall?.[0]).toMatchObject({
+					model: wireModelId,
+					config: {
+						tools: [{ functionDeclarations: [{ name: "read_file" }, { name: "write_to_file" }] }],
+						toolConfig: {
+							functionCallingConfig: { mode: "VALIDATED", allowedFunctionNames: ["read_file"] },
+						},
+					},
+				})
+				break
+		}
+	})
+})
 
 describe("request stream steering", () => {
 	it.each([undefined, 10_000])(

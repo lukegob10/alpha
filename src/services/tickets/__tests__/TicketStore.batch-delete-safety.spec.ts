@@ -61,20 +61,20 @@ describe("TicketStore batch deletion safety", () => {
 			await store.create({ name: "Third" }),
 		]
 		const files = await Promise.all(tickets.map((ticket) => store.markdownPath(ticket.id)))
-		const actualUnlink = fs.unlink
+		const actualRename = fs.rename
 		let deleted: string | undefined
-		const unlink = vi.spyOn(fs, "unlink").mockImplementation(async (file) => {
+		const rename = vi.spyOn(fs, "rename").mockImplementation(async (file, target) => {
 			if (String(file).endsWith(".md")) {
 				if (deleted) throw Object.assign(new Error("Interrupted filesystem deletion"), { code: "EIO" })
-				await actualUnlink(file)
+				await actualRename(file, target)
 				deleted = String(file)
 				return
 			}
-			await actualUnlink(file)
+			await actualRename(file, target)
 		})
 		await expect(store.deleteMany(selection(tickets))).rejects.toThrow("Interrupted filesystem deletion")
 		expect(deleted).toBeDefined()
-		unlink.mockRestore()
+		rename.mockRestore()
 		const remaining = files.filter((file) => file !== deleted)
 		await fs.appendFile(remaining[1], "## External notes\nPreserve the updated recovery target.\n")
 		const before = await Promise.all(remaining.map((file) => fs.readFile(file, "utf8")))
@@ -99,10 +99,10 @@ describe("TicketStore batch deletion safety", () => {
 			.replace(/^id: .+$/m, `id: ${newId}`)
 			.replace(/^reference: .+\r?\n/m, "")
 			.replace(/^name: .+$/m, "name: Newly added external child")
-		const actualUnlink = fs.unlink
+		const actualRename = fs.rename
 		let inserted = false
-		vi.spyOn(fs, "unlink").mockImplementation(async (file) => {
-			await actualUnlink(file)
+		vi.spyOn(fs, "rename").mockImplementation(async (file, target) => {
+			await actualRename(file, target)
 			if (String(file) === childFile) {
 				await fs.writeFile(newFile, newMarkdown)
 				inserted = true
@@ -134,9 +134,9 @@ describe("TicketStore batch deletion safety", () => {
 		await fs.utimes(outsideFile, preservedTime, preservedTime)
 		const outsideStat = await fs.stat(outsideFile)
 		expect(outsideAfter.length).toBe(outsideBefore.length)
-		const actualUnlink = fs.unlink
-		vi.spyOn(fs, "unlink").mockImplementation(async (file) => {
-			await actualUnlink(file)
+		const actualRename = fs.rename
+		vi.spyOn(fs, "rename").mockImplementation(async (file, target) => {
+			await actualRename(file, target)
 			if (String(file) === childFile) {
 				await fs.writeFile(outsideFile, outsideAfter)
 				await fs.utimes(outsideFile, outsideStat.atime, outsideStat.mtime)

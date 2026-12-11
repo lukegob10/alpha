@@ -10,9 +10,11 @@ import {
 
 import type { ApiInstructionFragment } from "../index"
 import { normalizeToolHistory, toToolArgumentsString } from "../transform/tool-history"
+import { getOpenAiImageUrl } from "../transform/openai-format"
 import { getLifecycleHookDeveloperContext } from "../transform/lifecycle-hook-context"
 import { getNativeOpenAiModelCapabilities } from "./utils/openai-model-capabilities"
 import { t } from "../../i18n"
+import { OPENAI_CALL_ID_MAX_LENGTH, truncateOpenAiCallId } from "../../utils/tool-id"
 
 const APPLY_PATCH_DESCRIPTION =
 	"The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
@@ -112,6 +114,11 @@ export function buildOpenAiResponsesInput(
 
 	const instructionCount = input.length
 	const callNames = new Map<string, string>()
+	const overlengthItems: Array<{ call_id: string }> = []
+	const appendToolItem = (item: OpenAI.Responses.ResponseInputItem & { call_id: string }) => {
+		input.push(item)
+		if (item.call_id.length > OPENAI_CALL_ID_MAX_LENGTH) overlengthItems.push(item)
+	}
 	for (const candidate of normalizeToolHistory(messages)) {
 		if (!isRecord(candidate)) continue
 		const scope = isRecord(candidate.provider_state_scope) ? candidate.provider_state_scope : undefined
@@ -176,7 +183,7 @@ export function buildOpenAiResponsesInput(
 					flushUserContent()
 					const toolName = callNames.get(block.tool_use_id)
 					const { output, imageContent } = toolResultContent(block.content)
-					input.push(
+					appendToolItem(
 						toolName === "apply_patch" && freeformApplyPatch
 							? { type: "custom_tool_call_output", call_id: block.tool_use_id, output }
 							: { type: "function_call_output", call_id: block.tool_use_id, output },
@@ -270,9 +277,9 @@ export function buildOpenAiResponsesInput(
 					input: patch,
 					...nativeMetadata,
 				}
-				input.push(nativeCall)
+				appendToolItem(nativeCall)
 			} else {
-				input.push({
+				appendToolItem({
 					type: "function_call",
 					call_id: block.id,
 					name: block.name,
@@ -284,6 +291,35 @@ export function buildOpenAiResponsesInput(
 		flushAssistantText()
 	}
 
+	if (overlengthItems.length) {
+		// Reserve every in-range ID first, including later calls and opaque native checkpoint items.
+		// Only new wire objects are rewritten. The saved transcript retains its original IDs.
+		const reserved = new Set<string>()
+		for (const item of input) {
+			if (
+				"call_id" in item &&
+				typeof item.call_id === "string" &&
+				item.call_id.length <= OPENAI_CALL_ID_MAX_LENGTH
+			)
+				reserved.add(item.call_id)
+		}
+		const aliases = new Map<string, string>()
+		for (const item of overlengthItems) {
+			const original = item.call_id
+			let alias = aliases.get(original)
+			if (alias === undefined) {
+				const preferred = truncateOpenAiCallId(original)
+				alias = preferred
+				for (let attempt = 1; reserved.has(alias); attempt++) {
+					const suffix = `_${attempt}`
+					alias = preferred.slice(0, OPENAI_CALL_ID_MAX_LENGTH - suffix.length) + suffix
+				}
+				aliases.set(original, alias)
+				reserved.add(alias)
+			}
+			item.call_id = alias
+		}
+	}
 	return input
 }
 
@@ -293,14 +329,20 @@ interface ResponsesReplayOptions {
 	modelId?: string
 }
 
-function replayProviderItem(value: unknown, options: ResponsesReplayOptions): ProviderResponseItem | undefined {
+type OpenAiResponseItem = Extract<ProviderResponseItem, { protocol: "openai-responses" }>
+
+function replayProviderItem(value: unknown, options: ResponsesReplayOptions): OpenAiResponseItem | undefined {
 	const source = snapshotProviderResponseItem(value)
-	return source && source.providerId === options.providerId && source.modelId === options.modelId ? source : undefined
+	return source?.protocol === "openai-responses" &&
+		source.providerId === options.providerId &&
+		source.modelId === options.modelId
+		? source
+		: undefined
 }
 
 function replayMessageContent(
 	content: string | Array<OpenAI.Responses.ResponseOutputText | OpenAI.Responses.ResponseOutputRefusal>,
-	source: ProviderResponseItem,
+	source: OpenAiResponseItem,
 ): { content: Array<OpenAI.Responses.ResponseOutputText | OpenAI.Responses.ResponseOutputRefusal> } | undefined {
 	if (!source.content) return undefined
 	const text =
@@ -480,16 +522,6 @@ function toolResultContent(content: unknown): {
 }
 
 function toInputImage(source: unknown): OpenAI.Responses.ResponseInputImage | undefined {
-	if (!isRecord(source)) return undefined
-	if (source.type === "base64" && typeof source.media_type === "string" && typeof source.data === "string") {
-		return {
-			type: "input_image",
-			image_url: `data:${source.media_type};base64,${source.data}`,
-			detail: "auto",
-		}
-	}
-	if (source.type === "url" && typeof source.url === "string") {
-		return { type: "input_image", image_url: source.url, detail: "auto" }
-	}
-	return undefined
+	const url = getOpenAiImageUrl(source)
+	return url === undefined ? undefined : { type: "input_image", image_url: url, detail: "auto" }
 }

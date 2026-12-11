@@ -19,7 +19,6 @@ vi.mock("../../environment/getEnvironmentDetails", async (importOriginal) => ({
 	captureEnvironmentDetails: vi.fn(),
 }))
 
-type Content = Anthropic.Messages.ContentBlockParam[]
 const providerBoundary = new Error("fixture: accepted inputs reached the provider boundary")
 const command = { command: process.execPath }
 
@@ -56,12 +55,6 @@ function fixture() {
 		getStepApprovalMode: vi.fn(() => "ask"),
 		isCurrentApiConversationHistoryOwner: vi.fn(() => true),
 		completionHookTranscriptPath: vi.fn(async () => null),
-		mergePendingToolResultsIntoUserContent: vi.fn((content: Content) => content),
-		includeQueuedToolReplyContent: vi.fn((content: Content) => content),
-		stageApiUserMessage: vi.fn((message: ApiMessage) => {
-			history.push(message)
-			return message
-		}),
 		addToApiConversationHistory: vi.fn(
 			async (message: ApiMessage, _reasoning: unknown, onPersisted?: () => void) => {
 				history.push(message)
@@ -96,6 +89,39 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("steering before a provider request", () => {
+	it("keeps each queued tool reply and the subsequent steering input once in the submitted history", async () => {
+		const { task, queue, history } = fixture()
+		vi.mocked(readCompletionHookConfig).mockReturnValue({ stop: [], subagentStop: [] })
+		const results: Anthropic.ToolResultBlockParam[] = []
+		for (const id of ["first", "second"]) {
+			const reply = queue.addMessage("The same guidance", [], id)!
+			queue.claimMessage(reply.id)
+			task.retainQueuedMessageToolReply(id, reply)
+			results.push({ type: "tool_result", tool_use_id: id, content: "Command completed" })
+		}
+		history.push({
+			role: "assistant",
+			content: results.map((result) => ({
+				type: "tool_use",
+				id: result.tool_use_id,
+				name: "exec_command",
+				input: {},
+			})),
+		})
+		Object.assign(task, { isTaskLoopActive: true })
+		await task.steerUserMessageDurably("Continue with the new scope", [], "steer")
+		await expect(task.runAgentRequests(results)).rejects.toBe(providerBoundary)
+		const feedback = { type: "text", text: "<user_message>\nThe same guidance\n</user_message>" }
+		expect(history.slice(1)).toMatchObject([
+			{ content: [...results, feedback, feedback], queued_message_ids: ["first", "second"] },
+			{
+				content: [{ type: "text", text: "<user_message>\nContinue with the new scope\n</user_message>" }],
+				queued_message_ids: ["steer"],
+			},
+		])
+		expect(queue.hasUnconsumedInput()).toBe(false)
+	})
+
 	it("delivers queued steering that arrives after the original input commits, before provider admission", async () => {
 		const { task, queue, history } = fixture()
 		vi.mocked(readCompletionHookConfig).mockReturnValue({ stop: [], subagentStop: [] })

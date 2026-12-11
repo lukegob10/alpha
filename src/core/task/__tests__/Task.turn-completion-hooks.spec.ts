@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AgentLifecycleEvent, AgentLifecycleSnapshot } from "@alpha-code/types"
 
 import { createAgentResponse, type AgentResponseItem } from "../../agent/AgentResponse"
-import { AsyncLifecycleHooks } from "../../agent/AsyncLifecycleHooks"
+import { AsyncLifecycleHooks, PendingAsyncHookContextError } from "../../agent/AsyncLifecycleHooks"
 import { readCompletionHookConfig, runCompletionHooks, type CompletionHookTarget } from "../../agent/CompletionHooks"
 import type { AgentLifecycleEventInput } from "../../agent/lifecycle/AgentLifecycleJournal"
 import { createAgentLifecycleSnapshot, reduceAgentLifecycleEvent } from "../../agent/lifecycle/reducer"
@@ -155,6 +155,33 @@ describe("completion hooks inside the canonical turn", () => {
 			expect(task.isCompleted()).toBe(true)
 		},
 	)
+
+	it("continues the legacy child when hook feedback supersedes its text handoff", async () => {
+		const { task, events, provider } = fixture()
+		const handoff = vi.fn().mockRejectedValueOnce(new PendingAsyncHookContextError()).mockResolvedValue(undefined)
+		Object.assign(provider, {
+			getTaskWithId: vi.fn(async () => ({ historyItem: { status: "active" } })),
+			reopenParentFromDelegation: handoff,
+		})
+		Object.assign(task, { parentTaskId: "parent", retractCompletionResult: vi.fn(async () => undefined) })
+		vi.mocked(runCompletionHooks).mockResolvedValue({ warnings: [] })
+		vi.mocked(task.runAgentRequests).mockResolvedValueOnce({
+			status: "completed",
+			response: createAgentResponse([{ type: "text", text: "Initial answer." }]),
+		})
+
+		await task["initiateTaskLoop"]([{ type: "text", text: "Finish the child." }])
+
+		expect(task.runAgentRequests).toHaveBeenCalledTimes(2)
+		expect(vi.mocked(task.runAgentRequests).mock.calls[1][0]).toEqual([])
+		expect(task.retractCompletionResult).toHaveBeenCalledOnce()
+		expect(handoff.mock.calls.map(([input]) => input.completionResultSummary)).toEqual([
+			"Initial answer.",
+			"Candidate answer.",
+		])
+		expect(task.ask).not.toHaveBeenCalled()
+		expect(events.filter(({ type }) => type === "turn_terminal")).toHaveLength(1)
+	})
 
 	it("journals a completed turn when a terminal tool settles the provider follow-up", async () => {
 		const { task, events } = fixture()

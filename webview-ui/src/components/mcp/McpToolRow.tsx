@@ -11,12 +11,25 @@ type McpToolRowProps = {
 	tool: McpTool
 	serverName?: string
 	serverSource?: "global" | "project"
+	projectPath?: string
 	alwaysAllowMcp?: boolean
 	isInChatContext?: boolean
 }
 
-const McpToolRow = ({ tool, serverName, serverSource, alwaysAllowMcp, isInChatContext = false }: McpToolRowProps) => {
+const McpToolRow = ({
+	tool,
+	serverName,
+	serverSource,
+	projectPath,
+	alwaysAllowMcp,
+	isInChatContext = false,
+}: McpToolRowProps) => {
 	const { t } = useAppTranslation()
+	const target = {
+		serverName,
+		source: serverSource ?? "global",
+		...(serverSource === "project" ? { projectPath } : {}),
+	}
 	const isToolEnabled = tool.enabledForPrompt ?? true
 	const inputSchema = tool.inputSchema
 	const properties =
@@ -46,8 +59,7 @@ const McpToolRow = ({ tool, serverName, serverSource, alwaysAllowMcp, isInChatCo
 		if (!serverName) return
 		vscode.postMessage({
 			type: "toggleToolAlwaysAllow",
-			serverName,
-			source: serverSource || "global",
+			...target,
 			toolName: tool.name,
 			alwaysAllow: !tool.alwaysAllow,
 		})
@@ -57,8 +69,7 @@ const McpToolRow = ({ tool, serverName, serverSource, alwaysAllowMcp, isInChatCo
 		if (!serverName) return
 		vscode.postMessage({
 			type: "toggleToolEnabledForPrompt",
-			serverName,
-			source: serverSource || "global",
+			...target,
 			toolName: tool.name,
 			isEnabled: !isToolEnabled,
 		})
@@ -118,7 +129,7 @@ const McpToolRow = ({ tool, serverName, serverSource, alwaysAllowMcp, isInChatCo
 				</div>
 
 				{/* Controls section */}
-				{serverName && (
+				{serverName && (serverSource !== "project" || projectPath) && (
 					<div className="flex items-center gap-2 flex-shrink-0">
 						{/* Always Allow checkbox - only show when tool is enabled */}
 						{alwaysAllowMcp && isToolEnabled && (

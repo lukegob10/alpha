@@ -1,5 +1,5 @@
 import React, { StrictMode } from "react"
-import { cleanup, render, screen } from "@testing-library/react"
+import { act, cleanup, render, screen } from "@testing-library/react"
 
 import type { ExtensionMessage, WebviewMessage } from "@alpha-code/types"
 import type { ExtensionStateContextType } from "@src/context/ExtensionStateContext"
@@ -19,8 +19,9 @@ vi.mock("@src/components/chat/ChatView", async () => {
 	const React = await import("react")
 	const { useShellState } = await import("@src/context/ExtensionStateContext")
 	return {
-		default: React.forwardRef(function StartupChat() {
+		default: React.forwardRef(function StartupChat(_props, ref) {
 			const state = useShellState()
+			React.useImperativeHandle(ref, () => ({}), [])
 			captureStartupState(state)
 			return <div data-testid="startup-chat">{state.customInstructions}</div>
 		}),
@@ -77,5 +78,31 @@ describe("App startup", () => {
 		render(app)
 		expect(launches).toBe(2)
 		expect(screen.getByTestId("startup-chat")).toHaveTextContent("Hydrated on launch 2")
+	})
+
+	it.each([false, true])("decides a worktree request after composer hydration (onboarding: %s)", (onboarding) => {
+		vi.mocked(vscode.postMessage).mockReset()
+		const requestId = crypto.randomUUID()
+		render(<AppWithProviders />)
+		act(() => {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "requestWorktreeDraft", requestId } }))
+		})
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "worktreeDraftDecision" }))
+
+		act(() => {
+			const state: ExtensionMessage = {
+				type: "state",
+				state: {
+					apiConfiguration: onboarding ? {} : { apiProvider: "openai", openAiModelId: "fixture-model" },
+				},
+			}
+			window.dispatchEvent(new MessageEvent("message", { data: state }))
+		})
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "worktreeDraftDecision",
+			requestId,
+			accepted: !onboarding,
+		})
+		expect(vscode.postMessage).not.toHaveBeenCalledWith({ type: "startBlankTask" })
 	})
 })

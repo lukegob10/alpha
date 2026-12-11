@@ -20,6 +20,7 @@ interface NavigationFixtureTask {
 }
 
 interface NavigationFixtureHost extends HistoryFixtureHost {
+	closeTask(taskId: string): Promise<void>
 	getLiveTask(taskId: string): NavigationFixtureTask | undefined
 	getCurrentTask(): { taskId: string } | undefined
 	getTaskWithId(taskId: string): Promise<{ historyItem: HistoryItem }>
@@ -184,7 +185,7 @@ suite("Inline Chats rendered history", function () {
 				timeout: 10_000,
 			})
 			await task.waitForTermination()
-			await api.clearCurrentTask()
+			await provider.closeTask(taskId)
 			assert.equal(provider.getLiveTask(taskId), undefined, "Cold reopen must begin without an in-memory Task")
 			await uiFixtureBarrier("navigation-reopen-ready", { version: vscode.version, taskId })
 
@@ -197,12 +198,28 @@ suite("Inline Chats rendered history", function () {
 					type: "say",
 					say: "text",
 					ts: Math.max(Date.now(), reopenedTask.alphaMessages.at(-1)?.ts ?? 0) + 1,
-					text: "```mermaid\ngraph TD\n    ready[Alpha lazy diagram ready] --> verified[Verified]\n```",
+					text: [
+						"```mermaid",
+						'%%{init: {"flowchart": {"diagramPadding": 1000}}}%%',
+						"graph TD",
+						"    ready[Alpha lazy diagram ready] --> verified[Verified]",
+						"```",
+					].join("\n"),
 					partial: false,
 				},
 			])
 			await provider.postStateToWebview()
 			await uiFixtureBarrier("diagram-ready", { version: vscode.version, taskId })
+			const diagramTab = vscode.window.tabGroups.activeTabGroup.activeTab
+			assert.ok(diagramTab?.input instanceof vscode.TabInputCustom)
+			assert.equal(diagramTab.input.viewType, "imagePreview.previewEditor")
+			const diagramUri = diagramTab.input.uri
+			assert.match(
+				Buffer.from(await vscode.workspace.fs.readFile(diagramUri)).toString(),
+				/Alpha lazy diagram ready/,
+			)
+			await vscode.window.tabGroups.close(diagramTab)
+			await vscode.workspace.fs.delete(diagramUri)
 
 			await reopenedTask.overwriteAlphaMessages([
 				...reopenedTask.alphaMessages,

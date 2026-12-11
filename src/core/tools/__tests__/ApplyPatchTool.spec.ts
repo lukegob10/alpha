@@ -7,10 +7,27 @@ import type { ToolApprovalRequest } from "@alpha-code/types"
 import { fileExistsAtPath } from "../../../utils/fs"
 import type { Task } from "../../task/Task"
 import { ApplyPatchTool } from "../ApplyPatchTool"
+import { removeApprovedFile } from "../conditionalFileRemoval"
 import { DiffViewProvider } from "../../../integrations/editor/DiffViewProvider"
 import { getNativeTools } from "../../prompts/tools/native-tools"
 import { ToolRegistry } from "../ToolRegistry"
 import { ToolScheduler } from "../../agent/ToolScheduler"
+import { formatPatchPreview } from "../helpers/formatPatchPreview"
+
+vi.mock("../conditionalFileRemoval", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../conditionalFileRemoval")>()
+	return { ...actual, removeApprovedFile: vi.fn(actual.removeApprovedFile) }
+})
+
+vi.mock("../helpers/formatPatchPreview", async () => {
+	const { createPatchPreview } = await import("../../diff/stats")
+	return {
+		formatPatchPreview: vi.fn(async (request, signal: AbortSignal) => {
+			signal.throwIfAborted()
+			return createPatchPreview({ ...request, filename: request.filename.toPosix() })
+		}),
+	}
+})
 
 vi.mock("../../../i18n", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../../../i18n")>()
@@ -33,12 +50,22 @@ vi.mock("../../../i18n", async (importOriginal) => {
 })
 
 vi.mock("fs/promises", () => {
-	const readFile = vi.fn()
-	const mkdir = vi.fn()
-	const writeFile = vi.fn()
-	const unlink = vi.fn()
-	const lstat = vi.fn()
-	return { readFile, mkdir, writeFile, unlink, lstat, default: { readFile, mkdir, writeFile, unlink, lstat } }
+	const stat = vi.fn().mockResolvedValue({ ino: 0n })
+	const realpath = vi.fn(async (filePath: string) => filePath)
+	const mocked = {
+		readFile: vi.fn(),
+		mkdir: vi.fn(),
+		mkdtemp: vi.fn(),
+		rename: vi.fn(),
+		link: vi.fn(),
+		rmdir: vi.fn(),
+		writeFile: vi.fn(),
+		unlink: vi.fn(),
+		lstat: vi.fn(),
+		stat,
+		realpath,
+	}
+	return { ...mocked, default: mocked }
 })
 
 vi.mock("../../../utils/fs", () => ({
@@ -131,7 +158,96 @@ function createCallbacks(): any {
 	}
 }
 
+describe("patch preview admission", () => {
+	function deferred<T>() {
+		let resolve!: (value: T) => void
+		const promise = new Promise<T>((settle) => {
+			resolve = settle
+		})
+		return { promise, resolve }
+	}
+
+	it.each([1, 2])("does not request approval or write after cancelling a %i-file preview", async (fileCount) => {
+		const task = createTask()
+		const callbacks = createCallbacks()
+		const controller = new AbortController()
+		callbacks.signal = controller.signal
+		mockedFileExists.mockResolvedValue(false)
+		const started = deferred<AbortSignal>()
+		const preview = deferred<Awaited<ReturnType<typeof formatPatchPreview>>>()
+		vi.mocked(formatPatchPreview).mockImplementationOnce(async (_request, signal) => {
+			started.resolve(signal)
+			return preview.promise
+		})
+		const hunks = Array.from({ length: fileCount }, (_, index) => `*** Add File: new-${index}.txt\n+new content\n`)
+		const execution = new ApplyPatchTool().execute(
+			{ patch: `*** Begin Patch\n${hunks.join("")}*** End Patch` },
+			task,
+			callbacks,
+		)
+		expect(await started.promise).toBe(controller.signal)
+		controller.abort()
+		// A result already in flight cannot reopen approval after cancellation.
+		preview.resolve({ diff: "+new content\n", diffStats: { added: 1, removed: 0 } })
+		await execution
+		expect(callbacks.askApproval).not.toHaveBeenCalled()
+		expect(task.diffViewProvider.saveDirectly).not.toHaveBeenCalled()
+		expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "cancelled" })
+	})
+
+	it("formats each batch item once and includes its actual bytes in the approval", async () => {
+		const task = createTask()
+		const callbacks = createCallbacks()
+		mockedFileExists.mockResolvedValue(true)
+		mockedFs.readFile.mockResolvedValue("old\r\n")
+		vi.mocked(formatPatchPreview).mockClear()
+		const patch = [
+			"*** Begin Patch",
+			"*** Update File: first.txt",
+			"@@",
+			"-old",
+			"+first",
+			"*** Update File: second.txt",
+			"@@",
+			"-old",
+			"+second",
+			"*** End Patch",
+		].join("\n")
+		await new ApplyPatchTool().execute({ patch }, task, callbacks)
+		expect(callbacks.askApproval).toHaveBeenCalledOnce()
+		expect(JSON.parse(callbacks.askApproval.mock.calls[0][1]).batchDiffs).toMatchObject([
+			{
+				path: "first.txt",
+				originalContent: "old\r\n",
+				finalContent: "first\r\n",
+				diffStats: { added: 1, removed: 1 },
+			},
+			{
+				path: "second.txt",
+				originalContent: "old\r\n",
+				finalContent: "second\r\n",
+				diffStats: { added: 1, removed: 1 },
+			},
+		])
+		expect(formatPatchPreview).toHaveBeenCalledTimes(2)
+		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledTimes(2)
+	})
+})
+
 describe("ApplyPatchTool", () => {
+	it("rejects a patch with no file operations before approval", async () => {
+		const task = createTask()
+		const callbacks = createCallbacks()
+		await new ApplyPatchTool().execute({ patch: "*** Begin Patch\n*** End Patch" }, task, callbacks)
+		expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
+		expect(callbacks.pushToolResult).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining("No file operations found in patch."),
+		)
+		expect(task.recordToolError).toHaveBeenCalledWith("apply_patch")
+		expect(callbacks.askApproval).not.toHaveBeenCalled()
+		expect(task.diffViewProvider.saveDirectly).not.toHaveBeenCalled()
+	})
+
 	it.each(["*** Begin Patch", "*** Begin Patch ***"])(
 		"rejects a bare patch command before approval (%s)",
 		async (begin) => {
@@ -285,10 +401,16 @@ describe("ApplyPatchTool", () => {
 		const [request, reviewMessage] = requestToolApproval.mock.calls[0]!
 		expect(request.description!.length).toBeLessThan(100_000)
 		expect(JSON.parse(reviewMessage!)).toMatchObject({ originalContent: original, finalContent: final })
-		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith("example.ts", final, false, true, 0, {
-			exists: true,
-			content: original,
-		})
+		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith(
+			"example.ts",
+			final,
+			false,
+			true,
+			0,
+			{ exists: true, content: original },
+			expect.any(Function),
+			expect.any(AbortSignal),
+		)
 	})
 
 	it.each([false, undefined])(
@@ -320,6 +442,7 @@ describe("ApplyPatchTool", () => {
 				0,
 				{ exists: false },
 				expect.any(Function),
+				undefined,
 			)
 			expect(task.diffViewProvider.saveChanges).not.toHaveBeenCalled()
 			expect(task.diffViewProvider.open).not.toHaveBeenCalled()
@@ -413,6 +536,48 @@ describe("ApplyPatchTool", () => {
 			expect(callbacks.setResultMetadata).toHaveBeenCalledWith({ status: "success" })
 			expect(openPreview).not.toHaveBeenCalled()
 			expect(savePreview).not.toHaveBeenCalled()
+		},
+	)
+
+	it.each([
+		{ operation: "add", patch: "*** Add File: source.txt\n+new\n" },
+		{ operation: "update", patch: "*** Update File: source.txt\n@@\n-old\n+new\n" },
+		{
+			operation: "move",
+			patch: "*** Update File: source.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n",
+		},
+	])(
+		"blocks a patch $operation when its write target becomes protected during validation",
+		async ({ operation, patch }) => {
+			const task = createTask(() => true, legacyWriteSettings(undefined, false))
+			task.diffViewProvider = new DiffViewProvider(task.cwd, task)
+			const callbacks = createCallbacks()
+			let approved = false
+			const writeTarget = operation === "move" ? "moved.txt" : "source.txt"
+			mockedFileExists.mockResolvedValue(operation !== "add")
+			mockedFs.readFile.mockImplementation(async (filePath) => {
+				const name = path.basename(String(filePath))
+				if (approved && name === writeTarget) {
+					vi.mocked(task.alphaProtectedController!.isWriteProtected).mockImplementation(
+						(candidate) => candidate === writeTarget,
+					)
+				}
+				if (operation !== "add" && name === "source.txt") return "old\n"
+				throw Object.assign(new Error("missing"), { code: "ENOENT" })
+			})
+			callbacks.askApproval.mockImplementation(async () => {
+				approved = true
+				return true
+			})
+
+			await new ApplyPatchTool().execute({ patch: `*** Begin Patch\n${patch}*** End Patch` }, task, callbacks)
+
+			expect(callbacks.askApproval).toHaveBeenCalledExactlyOnceWith("tool", expect.any(String), undefined, false)
+			expect(mockedFs.writeFile).not.toHaveBeenCalled()
+			expect(mockedFs.unlink).not.toHaveBeenCalled()
+			expect(task.didEditFile).toBe(false)
+			expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
+			expect(callbacks.pushToolResult).toHaveBeenCalledWith(expect.stringContaining("Write protection changed"))
 		},
 	)
 
@@ -596,6 +761,13 @@ describe("ApplyPatchTool", () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks()
+		vi.mocked(removeApprovedFile).mockImplementation(
+			async (file, _stat, _content, assertAllowed, _reason, onRemoved) => {
+				assertAllowed()
+				await mockedFs.unlink(file)
+				onRemoved?.()
+			},
+		)
 		;(vscode.workspace as any).textDocuments = []
 		;(vscode.workspace as any).openTextDocument = vi.fn().mockResolvedValue({ isDirty: false })
 		;(vscode.window as any).showTextDocument = vi.fn().mockResolvedValue(undefined)
@@ -661,9 +833,16 @@ describe("ApplyPatchTool", () => {
 
 		await new ApplyPatchTool().execute({ patch }, task, callbacks as any)
 
-		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith("new.txt", "new content\n", false, true, 0, {
-			exists: false,
-		})
+		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith(
+			"new.txt",
+			"new content\n",
+			false,
+			true,
+			0,
+			{ exists: false },
+			expect.any(Function),
+			undefined,
+		)
 		expect(task.diffViewProvider.open).not.toHaveBeenCalled()
 	})
 
@@ -681,10 +860,16 @@ describe("ApplyPatchTool", () => {
 
 		await new ApplyPatchTool().execute({ patch }, task, callbacks as any)
 
-		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith("source.txt", "new\r\n", false, true, 0, {
-			exists: true,
-			content: rawBaseline,
-		})
+		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith(
+			"source.txt",
+			"new\r\n",
+			false,
+			true,
+			0,
+			{ exists: true, content: rawBaseline },
+			expect.any(Function),
+			undefined,
+		)
 		expect(task.diffViewProvider.open).not.toHaveBeenCalled()
 	})
 
@@ -723,10 +908,16 @@ describe("ApplyPatchTool", () => {
 
 		await new ApplyPatchTool().execute({ patch }, task, callbacks as any)
 
-		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith("same.txt", "new\n", false, true, 0, {
-			exists: true,
-			content: "old\n",
-		})
+		expect(task.diffViewProvider.saveDirectly).toHaveBeenCalledWith(
+			"same.txt",
+			"new\n",
+			false,
+			true,
+			0,
+			{ exists: true, content: "old\n" },
+			expect.any(Function),
+			undefined,
+		)
 		expect(mockedFs.unlink).not.toHaveBeenCalled()
 		expect(JSON.parse(callbacks.pushToolResult.mock.calls[0][0]).files).toMatchObject([
 			{ path: "same.txt", status: "applied", result: "write complete" },
@@ -823,6 +1014,7 @@ describe("ApplyPatchTool", () => {
 			0,
 			{ exists: true, content: "destination\n" },
 			expect.any(Function),
+			undefined,
 		)
 	})
 
@@ -1181,13 +1373,14 @@ describe("ApplyPatchTool", () => {
 	)
 
 	it.each([
-		{ legacySetting: undefined, revokeAt: "destination save" },
-		{ legacySetting: false, revokeAt: "destination save" },
-		{ legacySetting: undefined, revokeAt: "source validation" },
-		{ legacySetting: false, revokeAt: "source validation" },
+		{ legacySetting: undefined, revokeAt: "destination save", policy: "ignored" },
+		{ legacySetting: false, revokeAt: "destination save", policy: "ignored" },
+		{ legacySetting: undefined, revokeAt: "source validation", policy: "ignored" },
+		{ legacySetting: false, revokeAt: "source validation", policy: "ignored" },
+		{ legacySetting: undefined, revokeAt: "source validation", policy: "protected" },
 	])(
-		"preserves an ignored move source after $revokeAt (legacy setting: $legacySetting)",
-		async ({ legacySetting, revokeAt }) => {
+		"preserves a newly $policy move source after $revokeAt (legacy setting: $legacySetting)",
+		async ({ legacySetting, revokeAt, policy }) => {
 			const files = new Map([["source.txt", "old\n"]])
 			mockedFs.readFile.mockImplementation(async (filePath) => {
 				const content = files.get(path.basename(String(filePath)))
@@ -1199,9 +1392,15 @@ describe("ApplyPatchTool", () => {
 			})
 			const task = createTask(() => true, legacyWriteSettings(legacySetting))
 			const revokeSourceAccess = () => {
-				vi.mocked(task.alphaIgnoreController!.validateAccess).mockImplementation(
-					(filePath) => filePath !== "source.txt",
-				)
+				if (policy === "protected") {
+					vi.mocked(task.alphaProtectedController!.isWriteProtected).mockImplementation(
+						(filePath) => filePath === "source.txt",
+					)
+				} else {
+					vi.mocked(task.alphaIgnoreController!.validateAccess).mockImplementation(
+						(filePath) => filePath !== "source.txt",
+					)
+				}
 			}
 			const saveDestination = async () => {
 				files.set("moved.txt", "new\n")
@@ -1230,7 +1429,13 @@ describe("ApplyPatchTool", () => {
 			expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
 			expect(callbacks.pushToolResult).toHaveBeenCalledOnce()
 			expect(JSON.parse(callbacks.pushToolResult.mock.calls[0][0]).files).toMatchObject([
-				{ path: "source.txt", status: "applied", reason: expect.stringContaining(".alphaignore") },
+				{
+					path: "source.txt",
+					status: "applied",
+					reason: expect.stringContaining(
+						policy === "protected" ? "Write protection changed" : ".alphaignore",
+					),
+				},
 			])
 		},
 	)
@@ -1286,12 +1491,20 @@ describe("ApplyPatchTool deletion protection", () => {
 
 	beforeAll(async () => {
 		realFs = await vi.importActual<typeof fs>("fs/promises")
+		const removal = await vi.importActual<typeof import("../conditionalFileRemoval")>("../conditionalFileRemoval")
+		vi.mocked(removeApprovedFile).mockImplementation(removal.removeApprovedFile)
 	})
 
 	beforeEach(async () => {
 		vi.clearAllMocks()
 		mockedFs.readFile.mockImplementation(realFs.readFile)
+		mockedFs.stat.mockImplementation(realFs.stat)
+		mockedFs.realpath.mockImplementation(realFs.realpath)
 		mockedFs.unlink.mockImplementation(realFs.unlink)
+		mockedFs.mkdtemp.mockImplementation(realFs.mkdtemp)
+		mockedFs.rename.mockImplementation(realFs.rename)
+		mockedFs.link.mockImplementation(realFs.link)
+		mockedFs.rmdir.mockImplementation(realFs.rmdir)
 		mockedFs.lstat.mockImplementation(realFs.lstat)
 		mockedFileExists.mockImplementation(async (filePath) => {
 			try {
@@ -1305,6 +1518,7 @@ describe("ApplyPatchTool deletion protection", () => {
 		target = path.join(directory, "target.txt")
 		await realFs.writeFile(target, "approved content\n")
 		;(vscode.workspace as any).textDocuments = []
+		Object.assign(vscode.languages, { getDiagnostics: vi.fn(() => []) })
 		task = Object.assign(createTask(), { cwd: directory })
 		task.diffViewProvider = new DiffViewProvider(directory, task)
 		vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
@@ -1365,6 +1579,104 @@ describe("ApplyPatchTool deletion protection", () => {
 		return document
 	}
 
+	it.each([
+		{ collision: "later source", firstMove: "nested/../target.txt", secondMove: "" },
+		{ collision: "earlier source", firstMove: "", secondMove: "nested/../first.txt" },
+		{ collision: "shared destination", firstMove: "out.txt", secondMove: "nested/../out.txt" },
+	])("rejects a move overlapping a $collision before changing either file", async ({ firstMove, secondMove }) => {
+		const first = path.join(directory, "first.txt")
+		await realFs.writeFile(first, "first\n")
+		mockedFs.writeFile.mockImplementation(realFs.writeFile)
+		const patch = [
+			"*** Begin Patch",
+			"*** Update File: first.txt",
+			...(firstMove ? [`*** Move to: ${firstMove}`] : []),
+			"@@",
+			"-first",
+			"+updated first",
+			"*** Update File: target.txt",
+			...(secondMove ? [`*** Move to: ${secondMove}`] : []),
+			"@@",
+			"-approved content",
+			"+updated target",
+			"*** End Patch",
+		].join("\n")
+
+		await new ApplyPatchTool().execute({ patch }, task, callbacks)
+
+		expect((await realFs.readdir(directory)).sort()).toEqual(["first.txt", "target.txt"])
+		expect(await realFs.readFile(first, "utf8")).toBe("first\n")
+		expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+		expect(callbacks.askApproval).not.toHaveBeenCalled()
+		expect(callbacks.handleError).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ message: expect.stringContaining("Multiple operations target") }),
+		)
+	})
+
+	it.each(["existing file", "new destination"] as const)(
+		"preserves an %s addressed twice through a directory alias",
+		async (targetKind) => {
+			const folder = path.join(directory, "folder")
+			await realFs.mkdir(folder)
+			await realFs.symlink(
+				folder,
+				path.join(directory, "alias"),
+				process.platform === "win32" ? "junction" : "dir",
+			)
+			const file = path.join(folder, "document.txt")
+			mockedFs.writeFile.mockImplementation(realFs.writeFile)
+			let operations: string
+			if (targetKind === "existing file") {
+				await realFs.writeFile(file, "original\n")
+				operations = "*** Update File: folder/document.txt\n*** Move to: alias/document.txt\n@@\n original"
+			} else {
+				operations =
+					"*** Update File: target.txt\n*** Move to: alias/document.txt\n@@\n approved content\n*** Add File: folder/document.txt\n+new"
+			}
+			await new ApplyPatchTool().execute(
+				{ patch: `*** Begin Patch\n${operations}\n*** End Patch` },
+				task,
+				callbacks,
+			)
+
+			if (targetKind === "existing file") expect(await realFs.readFile(file, "utf8")).toBe("original\n")
+			else await expect(realFs.access(file)).rejects.toMatchObject({ code: "ENOENT" })
+			expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+			expect(callbacks.askApproval).not.toHaveBeenCalled()
+			expect(mockedFs.unlink).not.toHaveBeenCalled()
+		},
+	)
+
+	it("rejects separate hunks for hard links to the same file", async () => {
+		const alias = path.join(directory, "second-name.txt")
+		await realFs.link(target, alias)
+		const patch =
+			"*** Begin Patch\n*** Update File: second-name.txt\n@@\n-approved content\n+changed\n*** Delete File: target.txt\n*** End Patch"
+		await new ApplyPatchTool().execute({ patch }, task, callbacks)
+		expect(callbacks.askApproval).not.toHaveBeenCalled()
+		expect(callbacks.handleError).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ message: expect.stringContaining("Multiple operations target") }),
+		)
+		expect(await realFs.readFile(alias, "utf8")).toBe("approved content\n")
+		expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+	})
+
+	it("rejects a missing destination under a dangling directory link before saving earlier changes", async () => {
+		const missing = path.join(directory, "missing")
+		await realFs.symlink(missing, path.join(directory, "alias"), process.platform === "win32" ? "junction" : "dir")
+		const patch =
+			"*** Begin Patch\n*** Update File: target.txt\n@@\n-approved content\n+changed\n*** Add File: alias/new.txt\n+new\n*** End Patch"
+		await new ApplyPatchTool().execute({ patch }, task, callbacks)
+		expect(callbacks.askApproval).not.toHaveBeenCalled()
+		expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+		expect(callbacks.handleError).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ message: expect.stringContaining("unresolved path") }),
+		)
+	})
+
 	it("preserves committed CRLF/BOM bytes and an external edit to file two through the real save guard", async () => {
 		const first = path.join(directory, "first.txt")
 		const third = path.join(directory, "third.txt")
@@ -1399,6 +1711,36 @@ describe("ApplyPatchTool deletion protection", () => {
 		])
 	})
 
+	it.each(["delete", "move"] as const)(
+		"preserves an editor replacement at the %s removal boundary",
+		async (operation) => {
+			mockedFs.writeFile.mockImplementation(realFs.writeFile)
+			const save = path.join(directory, "save.tmp")
+			await realFs.writeFile(save, "newer editor save\n")
+			const replaceBeforeRemoval = async (source: Parameters<typeof fs.unlink>[0]) => {
+				if (String(source) === target) await realFs.rename(save, target)
+			}
+			mockedFs.unlink.mockImplementation(async (source) => {
+				await replaceBeforeRemoval(source)
+				await realFs.unlink(source)
+			})
+			mockedFs.rename.mockImplementation(async (source, destination) => {
+				await replaceBeforeRemoval(source)
+				await realFs.rename(source, destination)
+			})
+			const operationPatch =
+				operation === "delete"
+					? patch
+					: "*** Begin Patch\n*** Update File: target.txt\n*** Move to: moved.txt\n@@\n-approved content\n+moved\n*** End Patch"
+			await new ApplyPatchTool().execute({ patch: operationPatch }, task, callbacks)
+			expect(await realFs.readFile(target, "utf8")).toBe("newer editor save\n")
+			if (operation === "move")
+				expect(await realFs.readFile(path.join(directory, "moved.txt"), "utf8")).toBe("moved\n")
+			expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
+			expect(task.didEditFile).toBe(operation === "move")
+		},
+	)
+
 	it("deletes an unchanged file only after approval and preserves the protected approval flag", async () => {
 		vi.mocked(task.alphaProtectedController!.isWriteProtected).mockReturnValue(true)
 		const approve = await waitForApproval()
@@ -1414,6 +1756,67 @@ describe("ApplyPatchTool deletion protection", () => {
 		expect(task.recordToolUsage).toHaveBeenCalledExactlyOnceWith("apply_patch")
 	})
 
+	it("leaves an editor save installed after capture at the original path", async () => {
+		mockedFs.rename.mockImplementation(async (source, destination) => {
+			await realFs.rename(source, destination)
+			if (String(source) === target) await realFs.writeFile(target, "later save\n")
+		})
+		await new ApplyPatchTool().execute({ patch }, task, callbacks)
+		expect(await realFs.readFile(target, "utf8")).toBe("later save\n")
+		expect(await realFs.readdir(directory)).toEqual(["target.txt"])
+		expect(task.didEditFile).toBe(true)
+	})
+
+	it.runIf(process.platform === "win32")("preserves a replacement junction when it cannot be restored", async () => {
+		const alternate = path.join(directory, "alternate")
+		await realFs.mkdir(alternate)
+		let captured: string | undefined
+		mockedFs.rename.mockImplementation(async (source, destination) => {
+			if (String(source) === target) {
+				await realFs.unlink(target)
+				await realFs.symlink(alternate, target, "junction")
+				captured = String(destination)
+			}
+			await realFs.rename(source, destination)
+		})
+		await new ApplyPatchTool().execute({ patch }, task, callbacks)
+		expect(captured).toBeDefined()
+		expect((await realFs.lstat(captured!)).isSymbolicLink()).toBe(true)
+		expect(await realFs.realpath(captured!)).toBe(await realFs.realpath(alternate))
+		expect(mockedFs.link).not.toHaveBeenCalled()
+		expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
+	})
+
+	it.each([false, true])(
+		"restores cancellation after capture without replacing a newer file (recreated: %s)",
+		async (recreated) => {
+			const controller = new AbortController()
+			callbacks.signal = controller.signal
+			let capturedPath: string | undefined
+			mockedFs.rename.mockImplementation(async (source, destination) => {
+				await realFs.rename(source, destination)
+				if (String(source) !== target) return
+				capturedPath = String(destination)
+				if (recreated) await realFs.writeFile(target, "another editor save\n")
+				controller.abort()
+			})
+			await new ApplyPatchTool().execute({ patch }, task, callbacks)
+			expect(capturedPath).toBeDefined()
+			expect(task.didEditFile).toBe(false)
+			if (recreated) {
+				expect(await realFs.readFile(target, "utf8")).toBe("another editor save\n")
+				expect(await realFs.readFile(capturedPath!, "utf8")).toBe("approved content\n")
+				expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
+				const [result] = JSON.parse(callbacks.pushToolResult.mock.calls[0][0]).files
+				expect(JSON.parse(result.reason).error).toContain(capturedPath)
+			} else {
+				expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+				expect(await realFs.readdir(directory)).toEqual(["target.txt"])
+				expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "cancelled" })
+			}
+		},
+	)
+
 	it("preserves a file ignored while deletion approval is pending", async () => {
 		const approve = await waitForApproval()
 		vi.mocked(task.alphaIgnoreController!.validateAccess).mockReturnValue(false)
@@ -1425,19 +1828,28 @@ describe("ApplyPatchTool deletion protection", () => {
 		expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
 	})
 
-	it("preserves a file ignored during the final deletion validation", async () => {
-		const approve = await waitForApproval()
-		mockedFs.lstat.mockImplementationOnce(async (...args: Parameters<typeof fs.lstat>) => {
-			const stat = await realFs.lstat(...args)
-			vi.mocked(task.alphaIgnoreController!.validateAccess).mockReturnValue(false)
-			return stat
-		})
-		await approve()
+	it.each(["ignored", "protected"])(
+		"preserves a file made %s during the final deletion validation",
+		async (policy) => {
+			const approve = await waitForApproval()
+			mockedFs.lstat.mockImplementationOnce(async (...args: Parameters<typeof fs.lstat>) => {
+				const stat = await realFs.lstat(...args)
+				if (policy === "protected") {
+					vi.mocked(task.alphaProtectedController!.isWriteProtected).mockReturnValue(true)
+				} else {
+					vi.mocked(task.alphaIgnoreController!.validateAccess).mockReturnValue(false)
+				}
+				return stat
+			})
+			await approve()
 
-		expectNoDeletion()
-		expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
-		expect(callbacks.pushToolResult).toHaveBeenCalledWith(expect.stringContaining(".alphaignore"))
-	})
+			expectNoDeletion()
+			expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+			expect(callbacks.pushToolResult).toHaveBeenCalledWith(
+				expect.stringContaining(policy === "protected" ? "Write protection changed" : ".alphaignore"),
+			)
+		},
+	)
 
 	it("reports a missing file without requesting approval", async () => {
 		await realFs.unlink(target)
@@ -1485,7 +1897,7 @@ describe("ApplyPatchTool deletion protection", () => {
 		)
 		await realFs.writeFile(target, "user edited the later target\n")
 		await approve()
-		expect(mockedFs.unlink).toHaveBeenCalledExactlyOnceWith(first)
+		await expect(realFs.access(first)).rejects.toMatchObject({ code: "ENOENT" })
 		expect(await realFs.readFile(target, "utf8")).toBe("user edited the later target\n")
 		expect(callbacks.askApproval).toHaveBeenCalledOnce()
 		expect(callbacks.pushToolResult).toHaveBeenCalledExactlyOnceWith(
@@ -1545,7 +1957,7 @@ describe("ApplyPatchTool deletion protection", () => {
 			reasoning: "",
 			toolCalls: [call],
 		})
-		expect(mockedFs.unlink).toHaveBeenCalledExactlyOnceWith(first)
+		await expect(realFs.access(first)).rejects.toMatchObject({ code: "ENOENT" })
 		expect(await realFs.readFile(target, "utf8")).toBe("user edited during first approval\n")
 		expect(outcome.results[0].status).toBe("error")
 		expect(published).toEqual([
@@ -1612,7 +2024,7 @@ describe("ApplyPatchTool deletion protection", () => {
 		const approve = await waitForApproval()
 		mockedFs.unlink.mockRejectedValueOnce(Object.assign(new Error("file is locked"), { code: "EPERM" }))
 		await approve()
-		expect(mockedFs.unlink).toHaveBeenCalledExactlyOnceWith(target)
+		expect(await realFs.readdir(directory)).toEqual(["target.txt"])
 		expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
 		expect(task.didEditFile).toBe(false)
 		expect(task.recordToolUsage).not.toHaveBeenCalled()

@@ -127,8 +127,8 @@ export const AutoApproveSettings = ({
 
 	const applyMode = (next: ApprovalMode, acknowledged = approvalModeBypassAcknowledged === true) => {
 		const settings = settingsForApprovalMode(next, {
-			alwaysAllowWriteProtected: next === "auto" ? alwaysAllowWriteProtected === true : undefined,
-			alwaysAllowMcp: next !== "bypass" ? alwaysAllowMcp === true : undefined,
+			alwaysAllowWriteProtected,
+			alwaysAllowMcp,
 			approvalModeBypassAcknowledged: next === "bypass" ? true : acknowledged,
 		})
 		for (const [field, value] of Object.entries(settings)) {

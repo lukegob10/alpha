@@ -82,16 +82,14 @@ describe("useEscapeKey", () => {
 	})
 
 	it("should remove event listener on unmount", () => {
-		const addEventListenerSpy = vi.spyOn(window, "addEventListener")
-		const removeEventListenerSpy = vi.spyOn(window, "removeEventListener")
-
 		const { unmount } = renderHook(() => useEscapeKey(true, mockOnEscape))
-
-		expect(addEventListenerSpy).toHaveBeenCalledWith("keydown", expect.any(Function))
+		window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
+		expect(mockOnEscape).toHaveBeenCalledTimes(1)
 
 		unmount()
 
-		expect(removeEventListenerSpy).toHaveBeenCalledWith("keydown", expect.any(Function))
+		window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
+		expect(mockOnEscape).toHaveBeenCalledTimes(1)
 	})
 
 	it("should always add event listener regardless of isOpen state", () => {

@@ -5,7 +5,12 @@ import { createServer } from "node:http"
 import * as os from "node:os"
 import * as path from "node:path"
 import * as vscode from "vscode"
-import { alphaMessageSchema, type AlphaMessage } from "@alpha-code/types"
+import {
+	alphaMessageSchema,
+	type AlphaMessage,
+	type TaskApprovalModeUpdate,
+	type TaskApprovalModeUpdateResult,
+} from "@alpha-code/types"
 import { withAutomatedBrowserApprovals } from "./host-browser-approvals"
 import { createCompletionReviewAcknowledger, withBoundedFixtureCleanup } from "./proportional-context-support"
 import { waitFor } from "./utils"
@@ -25,10 +30,7 @@ interface ApprovalTask {
 
 interface ApprovalModeHostProvider {
 	getLiveTask(taskId: string): ApprovalTask | undefined
-	updateTaskApprovalMode(update: { requestId: string; taskId: string; approvalMode: "ask" | "auto" | "bypass" }): {
-		status: "applied" | "targetUnavailable" | "rejected"
-		approvalMode?: string
-	}
+	updateTaskApprovalMode(update: TaskApprovalModeUpdate): Promise<TaskApprovalModeUpdateResult>
 }
 
 interface Observation {
@@ -134,7 +136,7 @@ async function runScriptedApproval(options: {
 	mode?: "code" | "architect"
 	requestText?: string
 	calls: Observation["calls"]
-	onAsk?: (task: ApprovalTask, ask: AlphaMessage, provider: ApprovalModeHostProvider) => void
+	onAsk?: (task: ApprovalTask, ask: AlphaMessage, provider: ApprovalModeHostProvider) => void | Promise<void>
 }): Promise<{
 	asks: string[]
 	workspace: string
@@ -174,6 +176,7 @@ async function runScriptedApproval(options: {
 				fakeAi: scripted,
 				mode: options.mode ?? "code",
 				approvalMode: options.approvalMode,
+				alwaysAllowWriteProtected: false,
 				subagentDelegationPolicy: "explicit-only",
 				deniedCommands: ["rm"],
 				terminalShellIntegrationDisabled: true,
@@ -191,7 +194,7 @@ async function runScriptedApproval(options: {
 				if (ask && !ask.partial && !handled.has(ask.ts)) {
 					handled.add(ask.ts)
 					asks.push(ask.ask ?? "")
-					options.onAsk?.(task!, ask, provider)
+					await options.onAsk?.(task!, ask, provider)
 				}
 				acknowledgeCompletion(task)
 				return task?.didComplete === true
@@ -482,60 +485,48 @@ suite("Ask / Auto / Full Access in the extension host", function () {
 		assert.equal((await fs.readFile(path.join(workspace, relativeFile), "utf8")).replaceAll("\r\n", "\n"), "ask\n")
 	})
 
-	test("a task approval change resolves the pending Ask and applies to the next step", async () => {
-		const firstFile = "src/approval-pending-ask-" + Date.now() + ".txt"
-		const nextFile = "src/approval-next-step-" + Date.now() + ".txt"
-		let changedMode = false
-		const { asks, workspace } = await runScriptedApproval({
-			approvalMode: "ask",
-			calls: [
-				{
+	for (const [initialMode, nextMode] of [
+		["ask", "auto"],
+		["ask", "bypass"],
+		["auto", "bypass"],
+	] as const) {
+		test(`switching from ${initialMode} to ${nextMode} resolves the pending write and applies to the next step`, async () => {
+			const folder = nextMode === "bypass" ? ".vscode" : "src"
+			const timestamp = Date.now()
+			const files = [
+				{ path: `${folder}/approval-pending-${timestamp}.txt`, content: "approved while pending" },
+				{ path: `${folder}/approval-next-step-${timestamp}.txt`, content: "approved on the next step" },
+			]
+			let changedMode = false
+			const { asks, workspace } = await runScriptedApproval({
+				approvalMode: initialMode,
+				calls: files.map(({ path, content }) => ({
 					name: "apply_patch",
-					arguments: {
-						patch:
-							"*** Begin Patch\n*** Add File: " +
-							firstFile +
-							"\n+approved-after-mode-change\n*** End Patch",
-					},
-				},
-				{
-					name: "apply_patch",
-					arguments: {
-						patch: "*** Begin Patch\n*** Add File: " + nextFile + "\n+auto-next-step\n*** End Patch",
-					},
-				},
-			],
-			onAsk: (task, ask, provider) => {
-				if (ask.ask !== "tool") return
-				if (!changedMode) {
-					const result = provider.updateTaskApprovalMode({
-						requestId: "pending-ask-to-auto",
+					arguments: { patch: `*** Begin Patch\n*** Add File: ${path}\n+${content}\n*** End Patch` },
+				})),
+				onAsk: async (task, ask, provider) => {
+					if (ask.ask !== "tool") return
+					assert.equal(changedMode, false, "The next write should proceed automatically")
+					if (nextMode === "bypass") assert.equal(ask.isProtected, true)
+					const update = {
+						requestId: `pending-${initialMode}-to-${nextMode}`,
 						taskId: task.taskId,
-						approvalMode: "auto",
-					})
-					assert.deepEqual(result, {
-						requestId: "pending-ask-to-auto",
-						taskId: task.taskId,
-						status: "applied",
-						approvalMode: "auto",
-					})
+						approvalMode: nextMode,
+					}
+					assert.deepEqual(await provider.updateTaskApprovalMode(update), { ...update, status: "applied" })
 					changedMode = true
-					return
-				}
-				task.denyAsk()
-			},
+				},
+			})
+			assert.equal(changedMode, true)
+			assert.equal(asks.filter((ask) => ask === "tool").length, 1)
+			for (const file of files) {
+				assert.equal(
+					(await fs.readFile(path.join(workspace, file.path), "utf8")).replaceAll("\r\n", "\n"),
+					`${file.content}\n`,
+				)
+			}
 		})
-		assert.equal(changedMode, true)
-		assert.equal(asks.filter((ask) => ask === "tool").length, 1)
-		assert.equal(
-			(await fs.readFile(path.join(workspace, firstFile), "utf8")).replaceAll("\r\n", "\n"),
-			"approved-after-mode-change\n",
-		)
-		assert.equal(
-			(await fs.readFile(path.join(workspace, nextFile), "utf8")).replaceAll("\r\n", "\n"),
-			"auto-next-step\n",
-		)
-	})
+	}
 
 	for (const approvalMode of ["auto", "bypass"] as const) {
 		test(`${approvalMode} authorizes an explicit-only sub-agent without a spawn dialog`, async () => {

@@ -8,6 +8,7 @@ import { promisify } from "util"
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { createWorktreeGitEnvironment } from "../git-environment.js"
 import { ManagedSubagentWorktreeService } from "../managed-subagent-worktree.js"
 
 const execFileAsync = promisify(execFile)
@@ -428,9 +429,31 @@ describe("Managed workers in folders without Git", () => {
 				await expect(service.deleteArtifact(longStorage, parent.id)).rejects.toThrow("registered worktrees")
 				const child = await service.capture(longStorage, nested.artifact.id, true)
 				expect(child.status).toBe("pending_review")
+				expect(child.worktreePath).toBeUndefined()
 				expect(await fs.realpath(child.sourceGitCommonDir!)).toBe(
 					await fs.realpath(outer.artifact.privateGitDir!),
 				)
+				const childMetadata = path.join(longStorage, "subagent-change-sets", child.id, "metadata.json")
+				const originalMetadata = await fs.readFile(childMetadata)
+				try {
+					for (const corrupted of [
+						originalMetadata.subarray(0, -1),
+						Buffer.from(JSON.stringify({ ...child, sourceGitCommonDir: false })),
+					]) {
+						await fs.writeFile(childMetadata, corrupted)
+						await expect(service.deleteArtifact(longStorage, parent.id)).rejects.toThrow("unreadable metadata")
+						await expect(fs.readFile(childMetadata)).resolves.toEqual(corrupted)
+					}
+				} finally {
+					await fs.writeFile(childMetadata, originalMetadata)
+				}
+				await expect(service.load(longStorage, child.id)).resolves.toMatchObject({ status: "pending_review" })
+				const { stdout } = await execFileAsync(
+					"git",
+					["--git-dir", child.sourceGitCommonDir!, "cat-file", "-t", child.resultCommit!],
+					{ cwd: root, env: createWorktreeGitEnvironment(), windowsHide: true },
+				)
+				expect(stdout.trim()).toBe("commit")
 				await expect(service.deleteArtifact(longStorage, parent.id)).rejects.toThrow(
 					"retained by another proposal",
 				)

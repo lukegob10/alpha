@@ -118,6 +118,111 @@ describe("CustomModesManager mutation integrity", () => {
 		])
 	})
 
+	it("requires a native workspace before writing project modes", async () => {
+		vi.mocked(getWorkspacePath).mockReturnValue("")
+		const atomicWrite = vi.spyOn(fileWrites, "atomicWriteText").mockResolvedValue(undefined)
+		const manager = createManager()
+
+		await expect(manager.updateCustomMode("project-mode", newMode("project-mode", "project"))).rejects.toThrow(
+			"customModes.errors.noWorkspaceForProject",
+		)
+		expect(atomicWrite).not.toHaveBeenCalled()
+	})
+
+	it("loads the project modes for the current workspace even while another workspace's modes are cached", async () => {
+		const sibling = path.join(directory, "sibling")
+		await fs.mkdir(sibling)
+		await fs.writeFile(path.join(directory, ".alphamodes"), yaml.stringify({ customModes: [newMode("first")] }))
+		await fs.writeFile(path.join(sibling, ".alphamodes"), yaml.stringify({ customModes: [newMode("second")] }))
+		const manager = createManager()
+
+		await expect(manager.getCustomModes()).resolves.toEqual([newMode("first", "project")])
+		vi.mocked(getWorkspacePath).mockReturnValue(sibling)
+		await expect(manager.getCustomModes()).resolves.toEqual([newMode("second", "project")])
+	})
+
+	it("keeps a multi-mode import and its rules in the original workspace after focus changes", async () => {
+		const sibling = path.join(directory, "sibling")
+		await fs.mkdir(sibling)
+		const firstWrite = deferred()
+		const releaseFirst = deferred()
+		const atomicWrite = fileWrites.atomicWriteText
+		vi.spyOn(fileWrites, "atomicWriteText").mockImplementationOnce(async (...args) => {
+			firstWrite.resolve()
+			await releaseFirst.promise
+			await atomicWrite(...args)
+		})
+		const imported = createManager().importModeWithRules(
+			yaml.stringify({
+				customModes: ["first", "second"].map((slug) => ({
+					...newMode(slug),
+					rulesFiles: [{ relativePath: "rule.md", content: slug }],
+				})),
+			}),
+		)
+		await firstWrite.promise
+		vi.mocked(getWorkspacePath).mockReturnValue(sibling)
+		releaseFirst.resolve()
+		await expect(imported).resolves.toMatchObject({ success: true })
+
+		expect(yaml.parse(await fs.readFile(path.join(directory, ".alphamodes"), "utf-8")).customModes).toEqual([
+			newMode("first", "project"),
+			newMode("second", "project"),
+		])
+		await expect(fs.readFile(path.join(directory, ".alpha", "rules-second", "rule.md"), "utf-8")).resolves.toBe(
+			"second",
+		)
+		expect(await fs.readdir(sibling)).toEqual([])
+	})
+
+	it("deletes only the selected project mode and its rules when focus changes during the write", async () => {
+		const sibling = path.join(directory, "sibling")
+		await fs.mkdir(sibling)
+		const writeRules = async (root: string, content: string) => {
+			const folder = path.join(root, ".alpha", "rules-shared")
+			await fs.mkdir(folder, { recursive: true })
+			const file = path.join(folder, "rule.md")
+			await fs.writeFile(file, content)
+			return file
+		}
+		const originalRule = await writeRules(directory, "First project")
+		const siblingRule = await writeRules(sibling, "Second project")
+		const originalModes = path.join(directory, ".alphamodes")
+		const siblingModes = path.join(sibling, ".alphamodes")
+		const project = yaml.stringify({ customModes: [newMode("shared", "project")] })
+		const global = yaml.stringify({ customModes: [newMode("shared")] })
+		await fs.writeFile(originalModes, project)
+		await fs.writeFile(siblingModes, project)
+		await fs.writeFile(settingsPath, global)
+		const atomicWrite = fileWrites.atomicWriteText
+		vi.spyOn(fileWrites, "atomicWriteText").mockImplementationOnce(async (...args) => {
+			vi.mocked(getWorkspacePath).mockReturnValue(sibling)
+			await atomicWrite(...args)
+		})
+
+		await createManager().deleteCustomMode("shared")
+
+		expect(yaml.parse(await fs.readFile(originalModes, "utf-8")).customModes).toEqual([])
+		await expect(fs.stat(originalRule)).rejects.toMatchObject({ code: "ENOENT" })
+		await expect(fs.readFile(siblingModes, "utf-8")).resolves.toBe(project)
+		await expect(fs.readFile(siblingRule, "utf-8")).resolves.toBe("Second project")
+		await expect(fs.readFile(settingsPath, "utf-8")).resolves.toBe(global)
+	})
+
+	it("preserves the global mode if its selected project override has disappeared", async () => {
+		const projectModes = path.join(directory, ".alphamodes")
+		const global = yaml.stringify({ customModes: [newMode("shared")] })
+		await fs.writeFile(projectModes, yaml.stringify({ customModes: [newMode("shared", "project")] }))
+		await fs.writeFile(settingsPath, global)
+		const manager = createManager()
+		await manager.getCustomModes()
+		await fs.unlink(projectModes)
+
+		await expect(manager.deleteCustomMode("shared")).resolves.toBe(false)
+		await expect(fs.stat(projectModes)).rejects.toMatchObject({ code: "ENOENT" })
+		await expect(fs.readFile(settingsPath, "utf-8")).resolves.toBe(global)
+	})
+
 	it.each([
 		["null rule entry", [null]],
 		["non-array rules", { relativePath: "new.md", content: "Replacement rule" }],

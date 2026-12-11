@@ -3,7 +3,16 @@ import { initializeNetworkProxy, getProxyConfig, isProxyEnabled, isDebugMode } f
 
 // Mock global-agent
 vi.mock("global-agent", () => ({
-	bootstrap: vi.fn(),
+	createGlobalProxyAgent: () => ({ HTTP_PROXY: null, HTTPS_PROXY: null, NO_PROXY: null }),
+}))
+
+vi.mock("undici", () => ({
+	getGlobalDispatcher: () => ({}),
+	setGlobalDispatcher: vi.fn(),
+	fetch: vi.fn(),
+	ProxyAgent: class {
+		async destroy() {}
+	},
 }))
 
 // Mock vscode
@@ -22,10 +31,11 @@ vi.mock("vscode", () => ({
 describe("networkProxy", () => {
 	let mockOutputChannel: vscode.OutputChannel
 	let mockConfig: { get: import("vitest").Mock }
+	const contexts: vscode.ExtensionContext[] = []
 
 	// Helper to create mock context with configurable extensionMode
 	function createMockContext(mode: vscode.ExtensionMode = vscode.ExtensionMode.Production): vscode.ExtensionContext {
-		return {
+		const context = {
 			extensionMode: mode,
 			subscriptions: [],
 			extensionPath: "/test/path",
@@ -58,16 +68,18 @@ describe("networkProxy", () => {
 			extension: {} as vscode.Extension<unknown>,
 			languageModelAccessInformation: {} as vscode.LanguageModelAccessInformation,
 		} as unknown as vscode.ExtensionContext
+		contexts.push(context)
+		return context
 	}
 
 	beforeEach(() => {
 		vi.clearAllMocks()
 
 		// Reset environment variables
-		delete process.env.GLOBAL_AGENT_HTTP_PROXY
-		delete process.env.GLOBAL_AGENT_HTTPS_PROXY
-		delete process.env.GLOBAL_AGENT_NO_PROXY
-		delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
+		vi.stubEnv("GLOBAL_AGENT_HTTP_PROXY", undefined)
+		vi.stubEnv("GLOBAL_AGENT_HTTPS_PROXY", undefined)
+		vi.stubEnv("GLOBAL_AGENT_NO_PROXY", undefined)
+		vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", undefined)
 
 		mockConfig = {
 			get: vi.fn().mockReturnValue(""),
@@ -89,6 +101,13 @@ describe("networkProxy", () => {
 		} as unknown as vscode.OutputChannel
 	})
 
+	afterEach(async () => {
+		await Promise.all(
+			contexts.splice(0).flatMap(({ subscriptions }) => subscriptions.map((item) => item.dispose())),
+		)
+		vi.unstubAllEnvs()
+	})
+
 	describe("initializeNetworkProxy", () => {
 		it("should initialize without proxy when debugProxy.enabled is false", () => {
 			mockConfig.get.mockImplementation((key: string) => {
@@ -104,7 +123,7 @@ describe("networkProxy", () => {
 			expect(process.env.GLOBAL_AGENT_HTTPS_PROXY).toBeUndefined()
 		})
 
-		it("should configure proxy environment variables when debugProxy.enabled is true", () => {
+		it("preserves inherited proxy environment when debug routing is enabled", async () => {
 			mockConfig.get.mockImplementation((key: string) => {
 				if (key === "debugProxy.enabled") return true
 				if (key === "debugProxy.serverUrl") return "http://localhost:8080"
@@ -113,10 +132,11 @@ describe("networkProxy", () => {
 			// Proxy is only applied in debug mode.
 			const context = createMockContext(vscode.ExtensionMode.Development)
 
-			void initializeNetworkProxy(context, mockOutputChannel)
+			vi.stubEnv("GLOBAL_AGENT_HTTP_PROXY", "http://independent:4040")
+			await initializeNetworkProxy(context, mockOutputChannel)
 
-			expect(process.env.GLOBAL_AGENT_HTTP_PROXY).toBe("http://localhost:8080")
-			expect(process.env.GLOBAL_AGENT_HTTPS_PROXY).toBe("http://localhost:8080")
+			expect(process.env.GLOBAL_AGENT_HTTP_PROXY).toBe("http://independent:4040")
+			expect(process.env.GLOBAL_AGENT_HTTPS_PROXY).toBeUndefined()
 		})
 
 		it("should not modify TLS settings in debug mode by default", () => {
@@ -183,10 +203,11 @@ describe("networkProxy", () => {
 	})
 
 	describe("getProxyConfig", () => {
-		it("should return default config before initialization", () => {
+		it("should return default config before initialization", async () => {
 			// Reset the module to clear internal state
 			vi.resetModules()
 
+			const { getProxyConfig } = await import("../networkProxy")
 			const config = getProxyConfig()
 
 			expect(config.enabled).toBe(false)
@@ -284,11 +305,9 @@ describe("networkProxy", () => {
 			expect(isDebugMode()).toBe(true)
 		})
 
-		// Note: This test is skipped because module state persists across tests.
-		// In a real scenario, isDebugMode() returns false before any initialization.
-		// The actual behavior is verified in integration testing.
-		it.skip("should return false before initialization", () => {
-			// This would require full module isolation which isn't practical here
+		it("should return false before initialization", async () => {
+			vi.resetModules()
+			const { isDebugMode } = await import("../networkProxy")
 			expect(isDebugMode()).toBe(false)
 		})
 	})

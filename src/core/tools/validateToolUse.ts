@@ -57,6 +57,7 @@ const PLAN_MODE_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
 	"list_archived_threads",
 	"read_thread",
 	"wait_threads",
+	"create_thread",
 ])
 
 /**

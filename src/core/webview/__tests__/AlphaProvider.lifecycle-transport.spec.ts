@@ -10,6 +10,7 @@ import {
 } from "@alpha-code/types"
 
 import type { Task } from "../../task/Task"
+import { createAgentLifecycleSnapshot, reduceAgentLifecycleEvent } from "../../agent/lifecycle/reducer"
 import { AgentLifecycleProjector } from "../AgentLifecycleProjection"
 import { AlphaProvider } from "../AlphaProvider"
 import { TaskSessionRegistry } from "../TaskSessionRegistry"
@@ -352,7 +353,11 @@ describe("compact webview lifecycle transport", () => {
 			const append = vi.fn(async () => {
 				journalStarted.resolve()
 				await commitJournal.promise
-				return { event, replayed: false }
+				const snapshot = reduceAgentLifecycleEvent(
+					createAgentLifecycleSnapshot({ taskId: event.taskId, runId: event.runId, turnId: event.turnId }),
+					event,
+				)
+				return { event, snapshot, sequence: event.sequence, snapshotWritten: true, replayed: false }
 			})
 			Object.assign(provider, { getAgentLifecycleJournal: async () => ({ append }) })
 			const receipt = vi.fn()

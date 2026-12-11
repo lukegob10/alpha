@@ -77,7 +77,7 @@ import {
 } from "./settingsSave"
 
 export interface SettingsViewRef {
-	checkUnsaveChanges: (then: () => void) => void
+	checkUnsaveChanges: (then: () => void, cancel?: () => void) => void
 }
 
 export const sectionNames = settingsSectionNames
@@ -203,7 +203,7 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 		requestedSettingsState.current = true
 		requestSettingsRefresh()
 	}, [requestSettingsRefresh])
-	const confirmDialogHandler = useRef<() => void>()
+	const confirmDialogHandler = useRef<{ proceed: () => void; cancel?: () => void }>()
 	const discardDialogOpenerRef = useRef<HTMLElement | null>(null)
 	const [cachedState, setCachedState] = useState<SettingsCachedState>(() => getSettingsEditState(extensionState))
 	const savedState = useRef(cachedState)
@@ -350,6 +350,8 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 			pendingProfileSave.current = undefined
 			setProfileSaving(false)
 			if (getSettingsSaveStatus(progress) !== "success") return
+			// A refresh requested before this Save can still describe the old edit baseline.
+			pendingSettingsRefresh.current = undefined
 			setProfileSaveError(undefined)
 			// Compare in the state queue so edits queued before this response also retain dirty state.
 			setCachedState((state) => {
@@ -743,9 +745,10 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 	}
 
 	const checkUnsaveChanges = useCallback(
-		(then: () => void) => {
+		(then: () => void, cancel?: () => void) => {
 			if (isChangeDetected) {
-				confirmDialogHandler.current = then
+				confirmDialogHandler.current?.cancel?.()
+				confirmDialogHandler.current = { proceed: then, cancel }
 				setDiscardDialogShow(true)
 			} else {
 				then()
@@ -758,6 +761,8 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 
 	const onConfirmDialogResult = useCallback(
 		(confirm: boolean) => {
+			const pending = confirmDialogHandler.current
+			confirmDialogHandler.current = undefined
 			if (confirm) {
 				// Discard changes: Reset state and flag
 				const knownSameProfileName =
@@ -790,9 +795,10 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 				savedProjection.current = extensionState
 				setCachedState(nextState)
 				setChangeDetected(false) // Reset change flag
-				confirmDialogHandler.current?.() // Execute the pending navigation
+				pending?.proceed()
+			} else {
+				pending?.cancel?.()
 			}
-			// If confirm is false (Cancel), do nothing, dialog closes automatically
 		},
 		[
 			extensionState,
@@ -947,10 +953,14 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 									isProfileNameAwaitingRefresh
 								)
 									return
+								const profile = effectiveApiConfigMeta?.find((entry) => entry.name === configName)
+								if (!profile) return
+								const { id, name } = profile
 								checkUnsaveChanges(() =>
 									vscode.postMessage({
 										type: "deleteApiConfiguration",
-										text: configName,
+										text: name,
+										apiConfigurationDeleteId: id,
 									}),
 								)
 							}}
@@ -1203,7 +1213,12 @@ const SettingsView = forwardRef<SettingsViewRef, SettingsViewProps>(({ onDone, t
 					{t("settings:sections.about")}
 				</Button>
 			</div>
-			<AlertDialog open={isDiscardDialogShow} onOpenChange={setDiscardDialogShow}>
+			<AlertDialog
+				open={isDiscardDialogShow}
+				onOpenChange={(open) => {
+					setDiscardDialogShow(open)
+					if (!open) onConfirmDialogResult(false)
+				}}>
 				<AlertDialogContent
 					className="settings-discard-dialog max-h-[calc(100%-1rem)] min-w-0 overflow-y-auto"
 					onOpenAutoFocus={() => {

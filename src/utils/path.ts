@@ -111,21 +111,23 @@ export const toRelativePath = (filePath: string, cwd: string) => {
 	return filePath.endsWith("/") ? relativePath + "/" : relativePath
 }
 
+export function getNativeWorkspaceFolder(): vscode.WorkspaceFolder | undefined {
+	const resource = vscode.window.activeTextEditor?.document.uri
+	const folder = resource && vscode.workspace.getWorkspaceFolder(resource)
+	// Remote workspace extension hosts receive their disk roots as file URIs too.
+	if (folder?.uri.scheme === "file") return folder
+	return vscode.workspace.workspaceFolders?.find(({ uri }) => uri.scheme === "file")
+}
+
 export const getWorkspacePath = (defaultCwdPath = "") => {
-	const cwdPath = vscode.workspace.workspaceFolders?.map((folder) => folder.uri.fsPath).at(0) || defaultCwdPath
-	const currentFileUri = vscode.window.activeTextEditor?.document.uri
-	if (currentFileUri) {
-		const workspaceFolder = vscode.workspace.getWorkspaceFolder(currentFileUri)
-		return workspaceFolder?.uri.fsPath || cwdPath
-	}
-	return cwdPath
+	return getNativeWorkspaceFolder()?.uri.fsPath || defaultCwdPath
 }
 
 export const getWorkspacePathForContext = (contextPath?: string): string => {
 	// If context path provided, find its workspace
 	if (contextPath) {
 		const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(contextPath))
-		if (workspaceFolder) {
+		if (workspaceFolder?.uri.scheme === "file") {
 			return workspaceFolder.uri.fsPath
 		}
 		// Debug logging when falling back

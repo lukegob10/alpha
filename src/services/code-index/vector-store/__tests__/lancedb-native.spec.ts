@@ -13,6 +13,44 @@ describe("native LanceDB hybrid index", () => {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-retrieval-"))
 	})
 
+	it("keeps each workspace's rows when another workspace rebuilds or deletes its index in the same directory", async () => {
+		const firstRoot = path.join(directory, "first")
+		const secondRoot = path.join(directory, "second")
+		const sharedDirectory = path.join(directory, "shared")
+		await Promise.all([fs.mkdir(firstRoot), fs.mkdir(secondRoot)])
+		const first = new LanceDbVectorStore(firstRoot, sharedDirectory, 3)
+		const second = new LanceDbVectorStore(secondRoot, path.join("..", "shared"), 3)
+		await first.initialize()
+		await first.upsertPoints([
+			{
+				id: "first-row",
+				vector: [1, 0, 0],
+				payload: { filePath: "a.ts", codeChunk: "a", startLine: 1, endLine: 1 },
+			},
+		])
+		expect(await second.getCacheIdentity()).not.toBe(await first.getCacheIdentity())
+		expect(await second.initialize()).toBe(true)
+		expect(await second.getPointsByFilePath("a.ts")).toEqual([])
+		await second.clearCollection()
+		await second.deleteCollection()
+
+		const reopened = new LanceDbVectorStore(firstRoot, sharedDirectory, 3)
+		expect(await reopened.initialize()).toBe(false)
+		expect((await reopened.getPointsByFilePath("a.ts")).map((point) => point.id)).toEqual(["first-row"])
+	})
+
+	it("leaves the old unowned table in a custom directory intact", async () => {
+		const sharedDirectory = path.join(directory, "custom")
+		await fs.mkdir(sharedDirectory)
+		const connection = await lancedb.connect(sharedDirectory)
+		await connection.createTable("code_blocks", [{ oldIndexEntry: "retained" }])
+		const store = new LanceDbVectorStore(directory, sharedDirectory, 3)
+		expect(await store.initialize()).toBe(true)
+		await store.deleteCollection()
+		const previous = await connection.openTable("code_blocks")
+		expect(await previous.countRows()).toBe(1)
+	})
+
 	it("measures projected retrieval against the previous full-row query at 3072 dimensions", async () => {
 		const dimensions = 3072
 		const store = new LanceDbVectorStore(directory, "index", dimensions, "fixture")
@@ -30,7 +68,8 @@ describe("native LanceDB hybrid index", () => {
 			})),
 		)
 		const connection = await lancedb.connect(path.join(directory, "index"))
-		const table = await connection.openTable("code_blocks")
+		const [tableName] = await connection.tableNames()
+		const table = await connection.openTable(tableName)
 		const vector = [1, 1, ...new Array(dimensions - 2).fill(0)]
 		const samples = []
 		for (let sample = 0; sample < 5; sample++) {

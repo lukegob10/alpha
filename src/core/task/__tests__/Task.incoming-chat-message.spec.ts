@@ -215,6 +215,7 @@ describe("incoming chat presentation", () => {
 		expect(say).not.toHaveBeenCalled()
 		await task["presentSteeringInput"]({ text: "Human steering", images: [], inputOrigin: "human" })
 		expect(say).toHaveBeenCalledWith("user_feedback", "Human steering", [], undefined, undefined, undefined, {
+			feedbackSource: "steer",
 			queuedMessageIds: undefined,
 		})
 	})

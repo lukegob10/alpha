@@ -39,9 +39,11 @@ type ExportOptions = {
 	contextProxy: ContextProxy
 }
 type ImportWithProviderOptions = ImportOptions & {
+	runConfigurationWrite?: <T>(operation: () => Promise<T>) => Promise<T>
 	provider: {
 		settingsImportedAt?: number
 		postStateToWebview: () => Promise<void>
+		log?: (message: string) => void
 	}
 }
 
@@ -154,6 +156,15 @@ export async function importSettingsFromPath(
 		for (const name of Object.keys(rawProviderProfiles.retainedApiConfigs ?? {}))
 			delete providerProfiles.apiConfigs[name]
 
+		const legacyRateLimit = globalSettings.rateLimitSeconds
+		if (!providerProfiles.migrations?.rateLimitSecondsMigrated && legacyRateLimit !== undefined) {
+			// Move the file's legacy global limit before the active profile replaces its settings projection.
+			for (const config of Object.values(providerProfiles.apiConfigs)) {
+				config.rateLimitSeconds ??= legacyRateLimit
+			}
+			providerProfiles.migrations = { ...providerProfiles.migrations, rateLimitSecondsMigrated: true }
+		}
+
 		// OpenAI Compatible settings are now correctly stored in codebaseIndexConfig
 		// They will be imported automatically with the config - no special handling needed
 
@@ -227,12 +238,20 @@ export async function importSettingsFromPath(
  * @param options - Import options containing managers and proxy
  * @returns Promise resolving to import result
  */
-export const importSettings = async ({ providerSettingsManager, contextProxy, customModesManager }: ImportOptions) => {
+export const importSettings = async (
+	options: ImportOptions,
+	importFile = (filePath: string) => importSettingsFromPath(filePath, options),
+) => {
 	// Use the last export path as a sensible default, falling back to Downloads
-	const defaultUri = resolveDefaultSaveUri(contextProxy, "lastSettingsExportPath", "alpha-code-settings.json", {
-		useWorkspace: false,
-		fallbackDir: path.join(os.homedir(), "Downloads"),
-	})
+	const defaultUri = resolveDefaultSaveUri(
+		options.contextProxy,
+		"lastSettingsExportPath",
+		"alpha-code-settings.json",
+		{
+			useWorkspace: false,
+			fallbackDir: path.join(os.homedir(), "Downloads"),
+		},
+	)
 
 	const uris = await vscode.window.showOpenDialog({
 		filters: { JSON: ["json"] },
@@ -240,15 +259,12 @@ export const importSettings = async ({ providerSettingsManager, contextProxy, cu
 		defaultUri,
 	})
 
-	if (!uris) {
+	const uri = uris?.[0]
+	if (!uri) {
 		return { success: false, error: "User cancelled file selection" }
 	}
 
-	return importSettingsFromPath(uris[0].fsPath, {
-		providerSettingsManager,
-		contextProxy,
-		customModesManager,
-	})
+	return importFile(uri.fsPath)
 }
 
 /**
@@ -269,44 +285,27 @@ export const importSettingsFromFile = async (
 }
 
 export const exportSettings = async ({ providerSettingsManager, contextProxy }: ExportOptions) => {
-	const defaultUri = await resolveDefaultSaveUri(contextProxy, "lastSettingsExportPath", "alpha-code-settings.json", {
-		useWorkspace: false,
-		fallbackDir: path.join(os.homedir(), "Downloads"),
-	})
+	let uri: vscode.Uri | undefined
+	try {
+		const defaultUri = resolveDefaultSaveUri(contextProxy, "lastSettingsExportPath", "alpha-code-settings.json", {
+			useWorkspace: false,
+			fallbackDir: path.join(os.homedir(), "Downloads"),
+		})
+		uri = await vscode.window.showSaveDialog({ filters: { JSON: ["json"] }, defaultUri })
+		if (!uri) return
 
-	const uri = await vscode.window.showSaveDialog({
-		filters: { JSON: ["json"] },
-		defaultUri,
-	})
-
-	if (!uri) {
+		const providerProfiles = await providerSettingsManager.export()
+		const globalSettings = await contextProxy.export()
+		await safeWriteJson(uri.fsPath, { providerProfiles, globalSettings }, { atomicReplace: true })
+	} catch {
+		void vscode.window.showErrorMessage(t("common:errors.settings_export_failed"))
 		return
 	}
 
-	await saveLastExportPath(contextProxy, "lastSettingsExportPath", uri)
-
-	try {
-		const providerProfiles = await providerSettingsManager.export()
-		const globalSettings = await contextProxy.export()
-
-		// It's okay if there are no global settings, but if there are no
-		// provider profile configured then don't export. If we wanted to
-		// support this case then the `importSettings` function would need to
-		// be updated to handle the case where there are no provider profiles.
-		if (typeof providerProfiles === "undefined") {
-			return
-		}
-
-		// OpenAI Compatible settings are now correctly stored in codebaseIndexConfig
-		// No workaround needed - they will be exported automatically with the config
-
-		const dirname = path.dirname(uri.fsPath)
-		await fs.mkdir(dirname, { recursive: true })
-		await safeWriteJson(uri.fsPath, { providerProfiles, globalSettings })
-	} catch (e) {
-		console.error("Failed to export settings:", e)
-		// Don't re-throw - the UI will handle showing error messages
-	}
+	await saveLastExportPath(contextProxy, "lastSettingsExportPath", uri).catch(() => {
+		console.warn("Could not remember the settings export destination")
+	})
+	void vscode.window.showInformationMessage(t("common:info.settings_exported"))
 }
 
 /**
@@ -316,51 +315,66 @@ export const exportSettings = async ({ providerSettingsManager, contextProxy }: 
  * @returns Promise that resolves when import is complete
  */
 export const importSettingsWithFeedback = async (
-	{ providerSettingsManager, contextProxy, customModesManager, provider }: ImportWithProviderOptions,
+	{ runConfigurationWrite, provider, ...options }: ImportWithProviderOptions,
 	filePath?: string,
 ) => {
-	let result
+	const notify = async (show: () => Thenable<unknown>) => {
+		try {
+			await show()
+		} catch {
+			provider.log?.("[SettingsImport] notification_failed")
+		}
+	}
+	const showImportError = (error: string) =>
+		void notify(() => vscode.window.showErrorMessage(t("common:errors.settings_import_failed", { error })))
 
 	if (filePath) {
-		// Validate file path and check if file exists
 		try {
-			// Check if file exists and is readable
 			await fs.access(filePath, fs.constants.F_OK | fs.constants.R_OK)
-			result = await importSettingsFromPath(filePath, {
-				providerSettingsManager,
-				contextProxy,
-				customModesManager,
-			})
 		} catch (error) {
-			result = {
-				success: false,
-				error: `Cannot access file at path "${filePath}": ${error instanceof Error ? error.message : "Unknown error"}`,
-			}
-		}
-	} else {
-		result = await importSettings({ providerSettingsManager, contextProxy, customModesManager })
-	}
-
-	if (result.success) {
-		provider.settingsImportedAt = Date.now()
-		await provider.postStateToWebview()
-
-		// Show warnings if any profiles had issues but were still imported (with modifications)
-		if (result.warnings && result.warnings.length > 0) {
-			// Log full details to the console for debugging
-			console.warn("Settings import completed with warnings:", result.warnings)
-
-			// Show a short summary in the toast notification
-			const count = result.warnings.length
-			const summary =
-				count === 1 ? `1 profile had issues during import.` : `${count} profiles had issues during import.`
-			await vscode.window.showWarningMessage(
-				`${t("common:info.settings_imported")} ${summary} See Developer Tools console for details.`,
+			showImportError(
+				`Cannot access file at path "${filePath}": ${error instanceof Error ? error.message : "Unknown error"}`,
 			)
-		} else {
-			await vscode.window.showInformationMessage(t("common:info.settings_imported"))
+			return
 		}
-	} else if (result.error) {
-		await vscode.window.showErrorMessage(t("common:errors.settings_import_failed", { error: result.error }))
 	}
+
+	let stateRefreshFailed = false
+	const importFile = (selectedPath: string) => {
+		const operation = async () => {
+			const result = await importSettingsFromPath(selectedPath, options)
+			if (result.success) {
+				provider.settingsImportedAt = Date.now()
+				try {
+					await provider.postStateToWebview()
+				} catch {
+					stateRefreshFailed = true
+					provider.log?.("[SettingsImport] state_publication_failed")
+				}
+			}
+			return result
+		}
+		return runConfigurationWrite ? runConfigurationWrite(operation) : operation()
+	}
+	// The picker can wait for the user while other views continue to save profiles.
+	const result = filePath ? await importFile(filePath) : await importSettings(options, importFile)
+	if (!result.success) {
+		if (result.error) showImportError(result.error)
+		return
+	}
+
+	const warnings: string[] = []
+	if (result.warnings?.length) {
+		console.warn("Settings import completed with warnings:", result.warnings)
+
+		const count = result.warnings.length
+		const summary =
+			count === 1 ? `1 profile had issues during import.` : `${count} profiles had issues during import.`
+		warnings.push(`${summary} See Developer Tools console for details.`)
+	}
+	if (stateRefreshFailed) warnings.push(t("common:info.settings_import_view_refresh_failed"))
+	const message = [t("common:info.settings_imported"), ...warnings].join(" ")
+	void notify(() =>
+		warnings.length ? vscode.window.showWarningMessage(message) : vscode.window.showInformationMessage(message),
+	)
 }

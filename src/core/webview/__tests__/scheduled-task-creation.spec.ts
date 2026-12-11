@@ -8,10 +8,11 @@ import type { CreateScheduledTaskPayload, ExtensionMessage } from "@alpha-code/t
 import type { AlphaProvider } from "../AlphaProvider"
 import { webviewMessageHandler } from "../webviewMessageHandler"
 import { ScheduledTaskService } from "../../../services/scheduled-tasks/ScheduledTaskService"
+import { ScheduledTaskStore } from "../../../services/scheduled-tasks/ScheduledTaskStore"
 
 vi.mock("../../../utils/storage", () => ({ getStorageBasePath: (base: string) => base }))
 
-describe("scheduled task creation acknowledgement", () => {
+describe("scheduled task save acknowledgements", () => {
 	let directory: string
 	let service: ScheduledTaskService
 	let provider: AlphaProvider
@@ -32,6 +33,7 @@ describe("scheduled task creation acknowledgement", () => {
 			provider,
 			{ appendLine: vi.fn() } as unknown as vscode.OutputChannel,
 		)
+		service.subscribeToState((state) => postMessage({ type: "scheduledTasksUpdated", scheduledTaskState: state }))
 		await service.initialize()
 		postMessage.mockClear()
 		payload = {
@@ -119,5 +121,44 @@ describe("scheduled task creation acknowledgement", () => {
 		await webviewMessageHandler(provider, { type: "createScheduledTask", scheduledTask: legacy })
 		expect(service.getState().tasks).toHaveLength(1)
 		expect(results()).toEqual([])
+	})
+
+	it("rejects an older setup edit and preserves the newer command and approval after reload", async () => {
+		const task = await service.createTask(payload)
+		await service.pauseTask(task.id)
+		postMessage.mockClear()
+		const firstRequestId = "b5b82d17-3f59-4ba9-883c-b9a865cd1234"
+		const staleRequestId = "c5b82d17-3f59-4ba9-883c-b9a865cd1234"
+		await webviewMessageHandler(provider, {
+			type: "updateScheduledTask",
+			scheduledTaskId: task.id,
+			scheduledTaskEditRequest: { requestId: firstRequestId, setupRevision: 0 },
+			scheduledTaskUpdate: {
+				execution: { type: "command", command: "echo review" },
+				autoApproval: { approvalMode: "ask" },
+			},
+		})
+		await webviewMessageHandler(provider, {
+			type: "updateScheduledTask",
+			scheduledTaskId: task.id,
+			scheduledTaskEditRequest: { requestId: staleRequestId, setupRevision: 0 },
+			scheduledTaskUpdate: {
+				execution: { type: "command", command: "echo stale" },
+				autoApproval: { approvalMode: "bypass" },
+			},
+		})
+		const reloaded = new ScheduledTaskStore(directory)
+		await reloaded.initialize()
+		const saved = reloaded.getTask(task.id)
+		expect(saved).toMatchObject({
+			setupRevision: 1,
+			enabled: false,
+			execution: { type: "command", command: "echo review" },
+			autoApproval: { approvalMode: "ask" },
+		})
+		expect(postMessage.mock.calls.map(([message]) => message.scheduledTaskEditResult).filter(Boolean)).toEqual([
+			{ requestId: firstRequestId, status: "success", task: saved },
+			{ requestId: staleRequestId, status: "error", error: "conflict" },
+		])
 	})
 })

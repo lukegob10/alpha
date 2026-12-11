@@ -12,6 +12,11 @@ export function maybeRemoveImageBlocks(messages: ApiMessage[], apiHandler: ApiHa
 		let { content } = message
 		if (Array.isArray(content)) {
 			if (!supportsImages) {
+				// Replacing media with fallback text cannot establish a matching text-only hook.
+				if (message.hook_prompt && content.some((part) => part.type === "image")) {
+					const { hook_prompt: _provenance, ...remaining } = message
+					message = remaining
+				}
 				// Convert image blocks to text descriptions.
 				content = content.map((block) => {
 					if (block.type === "image") {

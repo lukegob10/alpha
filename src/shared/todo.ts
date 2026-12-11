@@ -1,25 +1,26 @@
-import { AlphaMessage } from "@alpha-code/types"
+import { type AlphaMessage, type TodoItem, todoItemSchema } from "@alpha-code/types"
 
-export function getLatestTodo(alphaMessages: AlphaMessage[]) {
-	const todos = alphaMessages
-		.filter(
-			(msg) =>
-				(msg.type === "ask" && msg.ask === "tool") || (msg.type === "say" && msg.say === "user_edit_todos"),
-		)
-		.map((msg) => {
-			try {
-				return JSON.parse(msg.text ?? "{}")
-			} catch {
-				return null
-			}
-		})
-		.filter((item) => item && item.tool === "updateTodoList" && Array.isArray(item.todos))
-		.map((item) => item.todos)
-		.pop()
+const checklistSchema = todoItemSchema.array()
 
-	if (todos) {
-		return todos
-	} else {
-		return []
+export function getLatestTodo(alphaMessages: readonly AlphaMessage[]): TodoItem[] {
+	for (let index = alphaMessages.length - 1; index >= 0; index--) {
+		const msg = alphaMessages[index]
+		const isCandidate =
+			(msg.type === "ask" && msg.ask === "tool") || (msg.type === "say" && msg.say === "user_edit_todos")
+		if (!msg.text || !isCandidate) continue
+
+		let payload: unknown
+		try {
+			payload = JSON.parse(msg.text)
+		} catch {
+			continue
+		}
+		if (!payload || typeof payload !== "object" || !("tool" in payload) || payload.tool !== "updateTodoList")
+			continue
+		if ("todos" in payload) {
+			const parsed = checklistSchema.safeParse(payload.todos)
+			if (parsed.success) return parsed.data
+		}
 	}
+	return []
 }

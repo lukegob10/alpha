@@ -58,6 +58,15 @@ export class InternalTaskCancellationError extends Error {
 	}
 }
 
+/** Shutdown interrupts every active turn in the tree, including turns owned by a nested parent. */
+export class HostShutdownInterruption extends InternalTaskCancellationError {
+	readonly lifecycleReason = "host_shutdown"
+
+	constructor() {
+		super("interrupted", "Extension host shut down")
+	}
+}
+
 /** A runner failed before it created an addressable child task or durable history entry. */
 export class InternalTaskNeverLaunchedError extends Error {
 	constructor(message: string, options?: ErrorOptions) {
@@ -127,9 +136,10 @@ export class BoundedDelegationManager {
 		envelope: InternalTaskEnvelope,
 		parentSignal?: AbortSignal,
 		onStarted?: () => void,
+		onRegistered?: (signal: AbortSignal) => void,
 	): Promise<InternalTaskResult> {
 		if (this.activeRuns.has(envelope.id)) throw new Error(`Internal task is already running: ${envelope.id}`)
-		const completion = this.execute(envelope, parentSignal, onStarted)
+		const completion = this.execute(envelope, parentSignal, onStarted, onRegistered)
 		this.completions.set(envelope.id, completion)
 		try {
 			return await completion
@@ -147,18 +157,24 @@ export class BoundedDelegationManager {
 		envelope: InternalTaskEnvelope,
 		parentSignal?: AbortSignal,
 		onStarted?: () => void,
+		onRegistered?: (signal: AbortSignal) => void,
 	): Promise<InternalTaskResult> {
 		const rootKey = envelope.rootTaskId ?? envelope.parentTaskId
 		const controller = new AbortController()
 		const run = { controller, completionAccepted: false }
 		this.activeRuns.set(envelope.id, run)
-		const cancelFromParent = () =>
+		const cancelFromParent = () => {
+			if (parentSignal?.reason instanceof HostShutdownInterruption) {
+				if (!run.completionAccepted) controller.abort(parentSignal.reason)
+				return
+			}
 			controller.abort(
 				new InternalTaskCancellationError(
 					"parent_cancelled",
 					cancellationMessage(parentSignal?.reason, "Parent task cancelled"),
 				),
 			)
+		}
 		let parentListenerAttached = false
 		if (parentSignal?.aborted) {
 			cancelFromParent()
@@ -170,6 +186,8 @@ export class BoundedDelegationManager {
 		let acquired = false
 		const started = Date.now()
 		try {
+			// Observers capture the same signal for pre-aborted, queued, and running work.
+			onRegistered?.(controller.signal)
 			controller.signal.throwIfAborted()
 			// Capture admission policy once. Cleanup for another run must not invoke
 			// a caller's resolver again or replace a queued run's frozen limit.

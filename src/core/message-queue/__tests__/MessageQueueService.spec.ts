@@ -63,6 +63,29 @@ describe("MessageQueueService", () => {
 		expect(store.read()).toEqual([waiting])
 	})
 
+	it("isolates queued input from changes to the messages published to observers", async () => {
+		const store = memoryPersistence()
+		const queue = new MessageQueueService(store.persistence)
+		await queue.addMessageDurably("first", ["first-image"], "first")
+		await queue.addMessageDurably("second", ["second-image"], "second")
+		queue.claimMessage("first")
+
+		const [delivering, waiting] = queue.visibleMessages
+		delivering!.images!.pop()
+		waiting!.text = "notification preview"
+		waiting!.images!.push("preview-image")
+
+		await queue.flush()
+		expect(store.read()).toMatchObject([
+			{ id: "first", text: "first", images: ["first-image"] },
+			{ id: "second", text: "second", images: ["second-image"] },
+		])
+		expect(queue.visibleMessages).toMatchObject([
+			{ id: "first", images: ["first-image"], deliveryState: "delivering" },
+			{ id: "second", text: "second", images: ["second-image"] },
+		])
+	})
+
 	it("restores ordinary queue controls when a selected input is released", async () => {
 		const queue = new MessageQueueService()
 		const selected = queue.addMessage("input with no special wording")!
@@ -325,6 +348,39 @@ describe("MessageQueueService", () => {
 		expect(queue.getMessage("edit")).toMatchObject({ text: "original" })
 		expect(queue.getMessage("edit")?.images).toBeUndefined()
 		expect(store.read()[0]?.text).toBe("original")
+	})
+
+	it("keeps FIFO selection behind an unresolved edit while later input remains addressable by ID", async () => {
+		const store = memoryPersistence()
+		const queue = new MessageQueueService(store.persistence)
+		const first = (await queue.addMessageDurably("First instruction", [], "first"))!
+		const second = (await queue.addMessageDurably("Second instruction", [], "second"))!
+		let release!: () => void
+		const held = new Promise<void>((resolve) => (release = resolve))
+		let entered!: () => void
+		const saving = new Promise<void>((resolve) => (entered = resolve))
+		const save = store.persistence.save
+		store.persistence.save = vi.fn(async (messages) => {
+			entered()
+			await held
+			await save(messages)
+		})
+
+		const editing = queue.updateMessageDurably(first.id, "Edited first instruction")
+		try {
+			await saving
+			expect(queue.messages).toEqual([])
+			expect(queue.dequeueMessage()).toBeUndefined()
+			expect(queue.visibleMessages).toEqual([second])
+			expect(queue.getMessage(second.id)).toBe(second)
+			expect(queue.claimMessage(second.id)).toBe(second)
+			queue.releaseMessage(second.id, 1)
+		} finally {
+			release()
+			await editing
+		}
+		expect(queue.dequeueMessage()).toMatchObject({ id: first.id, text: "Edited first instruction" })
+		expect(queue.dequeueMessage()).toBe(second)
 	})
 
 	it("serializes edits of the same identity and retries after the preceding edit rolls back", async () => {

@@ -28,13 +28,25 @@
 		"invalidAction": "The ChatGPT account action is invalid. Reopen settings and try again.",
 		"unavailable": "ChatGPT sign-in is unavailable. Reload the extension and try again.",
 		"failed": "The ChatGPT account action failed. Check your connection and sign in again.",
+		"signOutAccountChanged": "The active ChatGPT account changed. Review the displayed account before signing out.",
 		"revocationUnconfirmed": "Signed out of Alpha Code. Remote sign-out could not be confirmed. Disconnect Alpha Code in ChatGPT Settings to end the remote session."
 	},
 	"diagnostics": {
 		"noTask": "Open an Alpha chat before exporting its diagnostics."
 	},
+	"memory": {
+		"resetFailed": "Could not reset Alpha memories. Save or close any unsaved memory documents before trying again."
+	},
 	"ticketTools": {
 		"deleteBatchSummary": "{{count}} tickets ({{references}})"
+	},
+	"ticketCreation": {
+		"conflict": "Ticket {{reference}} already uses this draft ID. Open the saved ticket to make changes."
+	},
+	"ticketNavigation": {
+		"undelivered": "Alpha Tickets could not open the selected ticket. Try opening it again.",
+		"timeout": "Alpha Tickets did not respond to the open request. Try opening the ticket again.",
+		"unavailableProjects": "Alpha Tickets could not load ticket storage for {{projects}}."
 	},
 	"ticketTransfer": {
 		"busy": "Another ticket transfer is in progress.",
@@ -211,6 +223,7 @@
 		"custom_storage_path_unusable": "Custom storage path \"{{path}}\" is unusable, will use default path",
 		"cannot_access_path": "Cannot access path {{path}}: {{error}}",
 		"settings_import_failed": "Settings import failed: {{error}}.",
+		"settings_export_failed": "Settings export failed. Check that your settings are readable and the destination is writable, then try again.",
 		"mistake_limit_guidance": "This may indicate a failure in the model's thought process or inability to use a tool properly, which can be mitigated with some user guidance (e.g. \"Try breaking down the task into smaller steps\").",
 		"violated_organization_allowlist": "Failed to run task: the current profile isn't compatible with your organization settings",
 		"condense_failed": "Failed to condense context",
@@ -236,6 +249,7 @@
 		"command_output_bookkeeping_incomplete": "Task remains incomplete because completed command output could not be finalized.",
 		"command_output_archive_interrupted": "Output artifact was interrupted and is incomplete.",
 		"command_terminal_closed": "The command terminal closed before the command exit was reported. Its outcome is unknown.",
+		"command_terminal_closed_before_submission": "The terminal closed before the command was submitted.",
 		"command_terminal_closed_output": "The command terminal closed before its output could be finalized.",
 		"command_shell_integration_unavailable_before_submission": "VS Code shell integration became unavailable before the command was submitted.",
 		"command_shell_integration_timeout": "VS Code shell integration timed out after {{seconds}}s before the command started. Check terminal.integrated.shellIntegration.enabled and confirm the configured shell can start. Commands without interactive input can use tty=false.",
@@ -322,6 +336,8 @@
 		"custom_storage_path_set": "Custom storage path set: {{path}}",
 		"default_storage_path": "Reverted to using default storage path",
 		"settings_imported": "Settings imported successfully.",
+		"settings_import_view_refresh_failed": "Alpha could not refresh this view.",
+		"settings_exported": "Settings exported successfully.",
 		"auto_import_success": "Alpha settings automatically imported from {{filename}}",
 		"share_link_copied": "Share link copied to clipboard",
 		"organization_share_link_copied": "Organization share link copied to clipboard!",
@@ -343,6 +359,7 @@
 		"learn_more": "Learn More"
 	},
 	"tasks": {
+		"history_export_read_failed": "Couldn't export this chat because its saved conversation is unavailable or unreadable.",
 		"fork_title": "Fork of {{title}}",
 		"fork_invalid": "Choose a chat and use a name of up to 96 characters.",
 		"fork_empty": "Finish a reply before forking this chat.",
@@ -390,6 +407,9 @@
 			"duplicateImportMode": "The import contains more than one mode with the slug {{slug}}.",
 			"linkedRulePath": "Cannot export rules from a linked path at {{path}}.",
 			"ruleExportLimit": "The rules directory exceeds the size or depth limit for a mode export.",
+			"shareCodecBusy": "Alpha is processing other mode files. Try again shortly.",
+			"shareCodecTimeout": "Processing the mode file timed out.",
+			"shareCodecUnavailable": "Alpha could not process the mode file. Try again.",
 			"rulesCleanupFailed": "Mode deleted successfully, but failed to delete rules folder at {{rulesFolderPath}}. You may need to delete it manually."
 		},
 		"scope": {

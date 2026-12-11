@@ -281,7 +281,7 @@ async function dispatch(
 	params: unknown,
 	task: Task,
 	provider: CrossTaskOrchestrationProvider,
-	signal?: AbortSignal,
+	{ signal, stepMode }: Pick<ToolCallbacks, "signal" | "stepMode">,
 ): Promise<unknown> {
 	switch (name) {
 		case "list_threads": {
@@ -321,6 +321,7 @@ async function dispatch(
 				model: args.model,
 				reasoningEffort: args.reasoning_effort,
 				notifyOnCompletion: false,
+				...(stepMode === undefined ? {} : { sourceStepMode: stepMode }),
 			})
 			return { threadId: created.task_id }
 		}
@@ -386,7 +387,7 @@ export class ThreadOrchestrationTool<TName extends ThreadToolName> extends BaseT
 				// stable after this point and must preserve the operation's handle.
 				serializeReceipt(mutationReceipt(this.name, parsed), callbacks.getRemainingOutputChars?.())
 			}
-			const result = await dispatch(this.name, parsed, task, provider, callbacks.signal)
+			const result = await dispatch(this.name, parsed, task, provider, callbacks)
 			if (!mutationTools.has(this.name)) callbacks.signal?.throwIfAborted()
 			finish("success", result)
 		} catch (error) {

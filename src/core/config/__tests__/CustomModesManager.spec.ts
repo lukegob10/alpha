@@ -20,7 +20,19 @@ vi.mock("vscode", () => ({
 	workspace: {
 		workspaceFolders: [],
 		onDidSaveTextDocument: vi.fn(),
+		onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
 		createFileSystemWatcher: vi.fn(),
+	},
+	RelativePattern: class {
+		constructor(
+			readonly base: vscode.WorkspaceFolder,
+			readonly pattern: string,
+		) {}
+	},
+	Disposable: {
+		from: (...disposables: vscode.Disposable[]) => ({
+			dispose: () => disposables.forEach((disposable) => disposable.dispose()),
+		}),
 	},
 	window: {
 		showErrorMessage: vi.fn(),
@@ -63,7 +75,7 @@ describe("CustomModesManager", () => {
 	let manager: CustomModesManager
 	let mockContext: vscode.ExtensionContext
 	let mockOnUpdate: Mock
-	let mockWorkspaceFolders: { uri: { fsPath: string } }[]
+	let mockWorkspaceFolders: { uri: { fsPath: string; scheme: string } }[]
 
 	// Use path.sep to ensure correct path separators for the current platform
 	const mockStoragePath = `${path.sep}mock${path.sep}settings`
@@ -86,7 +98,7 @@ describe("CustomModesManager", () => {
 		} as unknown as vscode.ExtensionContext
 
 		// mockWorkspacePath is now defined at the top level
-		mockWorkspaceFolders = [{ uri: { fsPath: mockWorkspacePath } }]
+		mockWorkspaceFolders = [{ uri: { fsPath: mockWorkspacePath, scheme: "file" } }]
 		;(vscode.workspace as any).workspaceFolders = mockWorkspaceFolders
 		;(vscode.workspace.onDidSaveTextDocument as Mock).mockReturnValue({ dispose: vi.fn() })
 		;(getWorkspacePath as Mock).mockReturnValue(mockWorkspacePath)

@@ -146,6 +146,8 @@ describe("ApplyDiffTool", () => {
 			false,
 			0,
 			{ exists: true, content: "old\n" },
+			undefined,
+			undefined,
 		)
 	})
 
@@ -202,6 +204,8 @@ describe("ApplyDiffTool", () => {
 				false,
 				0,
 				{ exists: true, content: "old\n" },
+				undefined,
+				undefined,
 			)
 			expect(task.diffViewProvider.saveChanges).not.toHaveBeenCalled()
 			expect(task.diffViewProvider.reset).toHaveBeenCalledOnce()
@@ -256,6 +260,8 @@ describe("ApplyDiffTool", () => {
 				false,
 				0,
 				{ exists: true, content: "old\nkeep\n" },
+				undefined,
+				expect.any(AbortSignal),
 			)
 			expect(task.diffViewProvider.saveChanges).not.toHaveBeenCalled()
 			expect(task.diffViewProvider.open).not.toHaveBeenCalled()
@@ -322,6 +328,8 @@ describe("ApplyDiffTool", () => {
 			false,
 			0,
 			{ exists: true, content: "old\n" },
+			undefined,
+			undefined,
 		)
 		expect(mockedFs.readFile).toHaveBeenCalledOnce()
 		expect(callbacks.handleError).toHaveBeenCalledWith("applying diff", staleError)
@@ -431,6 +439,8 @@ describe("ApplyDiffTool", () => {
 			false,
 			0,
 			{ exists: true, content: rawBaseline },
+			undefined,
+			undefined,
 		)
 		expect(task.diffViewProvider.open).not.toHaveBeenCalled()
 	})

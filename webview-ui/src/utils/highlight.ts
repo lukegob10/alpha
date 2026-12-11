@@ -26,48 +26,28 @@ function escapeHtml(text: string): string {
 
 export function highlightFzfMatch(
 	text: string,
-	positions: number[],
+	positions: readonly number[],
 	highlightClassName: string = "history-item-highlight",
 ) {
-	if (!positions.length) return text
+	if (!positions.length) return escapeHtml(text)
 
-	const parts: { text: string; highlight: boolean }[] = []
-	let lastIndex = 0
-
-	// Sort positions to ensure we process them in order
-	positions.sort((a, b) => a - b)
-
-	positions.forEach((pos) => {
-		// Add non-highlighted text before this position
-		if (pos > lastIndex) {
-			parts.push({
-				text: text.substring(lastIndex, pos),
-				highlight: false,
-			})
-		}
-
-		// Add highlighted character
-		parts.push({
-			text: text[pos],
-			highlight: true,
-		})
-
-		lastIndex = pos + 1
-	})
-
-	// Add any remaining text
-	if (lastIndex < text.length) {
-		parts.push({
-			text: text.substring(lastIndex),
-			highlight: false,
-		})
+	const ranges: { start: number; end: number }[] = []
+	for (const position of [...positions].sort((a, b) => a - b)) {
+		// Fzf can match either UTF-16 unit of a supplementary character.
+		const start = (text.codePointAt(position - 1) ?? 0) > 0xffff ? position - 1 : position
+		const end = position + ((text.codePointAt(position) ?? 0) > 0xffff ? 2 : 1)
+		const previous = ranges.at(-1)
+		if (previous && start <= previous.end) previous.end = Math.max(previous.end, end)
+		else ranges.push({ start, end })
 	}
 
-	// Build final string
-	return parts
-		.map((part) => {
-			const escapedText = escapeHtml(part.text)
-			return part.highlight ? `<span class="${highlightClassName}">${escapedText}</span>` : escapedText
-		})
-		.join("")
+	const parts: string[] = []
+	let offset = 0
+	for (const { start, end } of ranges) {
+		parts.push(escapeHtml(text.slice(offset, start)))
+		parts.push(`<span class="${highlightClassName}">${escapeHtml(text.slice(start, end))}</span>`)
+		offset = end
+	}
+	parts.push(escapeHtml(text.slice(offset)))
+	return parts.join("")
 }

@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { taskReasoningPreferenceSchema, type TaskReasoningState } from "./task-reasoning.js"
 import type { ChatGptAuthStatus } from "./chatgpt-auth.js"
+import { approvalModeSchema } from "./approval-mode.js"
 
 const chatGptAccountIdSchema = z.string().min(1).max(256)
 export const chatGptAuthActionSchema = z
@@ -12,7 +13,11 @@ export const chatGptAuthActionSchema = z
 			newAccount: z.boolean().optional(),
 		}),
 		z.object({ type: z.literal("chatGptCancelSignIn") }),
-		z.object({ type: z.literal("chatGptSignOut") }),
+		z.object({
+			type: z.literal("chatGptSignOut"),
+			accountId: chatGptAccountIdSchema,
+			requestId: z.string().min(1).max(128),
+		}),
 		z.object({ type: z.literal("chatGptSelectAccount"), accountId: chatGptAccountIdSchema }),
 	])
 	.refine((action) => action.type !== "chatGptSignIn" || !action.newAccount || action.accountId === undefined)
@@ -35,6 +40,18 @@ export interface TaskReasoningResponse {
 	state?: TaskReasoningProjection
 	error?: "invalid" | "unavailable" | "saveFailed"
 }
+
+export const openAiModelDiscoveryRequestIdSchema = z.string().min(1).max(128)
+export const openAiModelDiscoveryConnectionSchema = z.object({
+	baseUrl: z.string().min(1),
+	apiKey: z.string().min(1),
+	openAiHeaders: z.record(z.string(), z.string()).optional(),
+})
+export const openAiModelDiscoveryResultSchema = z.discriminatedUnion("status", [
+	z.object({ status: z.literal("success"), models: z.array(z.string()) }),
+	z.object({ status: z.literal("error") }),
+])
+export type OpenAiModelDiscoveryResult = z.infer<typeof openAiModelDiscoveryResultSchema>
 
 import type { GlobalSettings, AlphaCodeSettings } from "./global-settings.js"
 import type { ProviderSettings, ProviderSettingsEntry } from "./provider-settings.js"
@@ -70,6 +87,8 @@ import type {
 	CreateScheduledTaskPayload,
 	ScheduledTask,
 	ScheduledTaskCreationResult,
+	ScheduledTaskEditRequest,
+	ScheduledTaskEditResult,
 	ScheduledTaskRun,
 	ScheduledTaskState,
 	ScheduledTaskSkillsRequest,
@@ -388,6 +407,20 @@ export interface ChatCommandResult {
 	deliveryState?: "queued"
 }
 
+export const apiDraftSendResponseSchema = z.discriminatedUnion("status", [
+	z.object({
+		type: z.literal("apiDraftSendResponse"),
+		requestId: z.uuid(),
+		status: z.literal("accepted"),
+		taskApprovalMode: approvalModeSchema.optional(),
+	}),
+	z.object({
+		type: z.literal("apiDraftSendResponse"),
+		requestId: z.uuid(),
+		status: z.enum(["busy", "replaced"]),
+	}),
+])
+
 export const sendAndSteerMessageSchema = z.object({
 	type: z.literal("sendAndSteer"),
 	/** Active turn observed by the composer; omitted by historical clients. */
@@ -401,6 +434,7 @@ export const sendAndSteerMessageSchema = z.object({
 /** Queue-only action: the host selects one eligible message; composer text is never submitted. */
 export const steerNextQueuedMessageSchema = sendAndSteerMessageSchema
 	.pick({ taskId: true, requestId: true, expectedTurnId: true })
+	.required({ expectedTurnId: true })
 	.extend({ type: z.literal("steerNextQueuedMessage"), text: z.never().optional(), images: z.never().optional() })
 	.strict()
 
@@ -408,6 +442,14 @@ export const webviewFocusChangedMessageSchema = z.object({
 	type: z.literal("webviewFocusChanged"),
 	focused: z.boolean(),
 })
+
+export const worktreeDraftDecisionSchema = z
+	.object({
+		type: z.literal("worktreeDraftDecision"),
+		requestId: z.string().uuid(),
+		accepted: z.boolean(),
+	})
+	.strict()
 
 /** Local renderer diagnostics never carry error text, stacks, resource URLs, or conversation data. */
 export const webviewErrorMessageSchema = z
@@ -436,6 +478,21 @@ export const webviewErrorMessageSchema = z
 
 export type WebviewErrorMessage = z.infer<typeof webviewErrorMessageSchema>
 
+export const nativeChatInputTargetSchema = z.discriminatedUnion("kind", [
+	z.object({ kind: z.literal("draft"), draftId: z.uuid() }).strict(),
+	z
+		.object({
+			kind: z.literal("task"),
+			taskId: z.string().min(1),
+			instanceId: z.string().min(1),
+			turnId: z.string().min(1).optional(),
+			askMessageTs: z.number().int().nonnegative().optional(),
+		})
+		.strict(),
+])
+
+export type NativeChatInputTarget = z.infer<typeof nativeChatInputTargetSchema>
+
 /**
  * ExtensionMessage
  * Extension -> Webview
@@ -443,6 +500,7 @@ export type WebviewErrorMessage = z.infer<typeof webviewErrorMessageSchema>
 export interface ExtensionMessage {
 	type:
 		| "action"
+		| "requestWorktreeDraft"
 		| "state"
 		| "agentLifecycleEvent"
 		| "agentLifecycleSnapshot"
@@ -516,6 +574,7 @@ export interface ExtensionMessage {
 		| "scheduledTasksUpdated"
 		| "scheduledTaskSkills"
 		| "scheduledTaskCreationResult"
+		| "scheduledTaskEditResult"
 		| "taskReasoningUpdated"
 		| "apiConfigurationRenamed"
 		| "apiConfigurationSaved"
@@ -523,12 +582,16 @@ export interface ExtensionMessage {
 		| "reasoningCapabilities"
 		| "chatGptAuthStatus"
 		| "chatGptAuthError"
+		| "chatGptSignOutResult"
 		| "subagentChangeSetActionCapability"
 		| "subagentChangeSetActionResult"
 		| "taskOpenResult"
 	text?: string
 	chatGptAuthStatus?: ChatGptAuthStatus
 	taskId?: string
+	nativeChatInputTarget?: NativeChatInputTarget
+	/** Turn captured by the native Steer command before dispatching to the renderer. */
+	expectedTurnId?: string
 	subagentChangeSetActionCapability?: SubagentChangeSetActionCapability
 	subagentChangeSetActionResult?: SubagentChangeSetActionResult
 	/** For fileContent: { path, content, error? } */
@@ -538,6 +601,7 @@ export interface ExtensionMessage {
 	scheduledTaskRuns?: ScheduledTaskRun[]
 	scheduledTaskState?: ScheduledTaskState
 	scheduledTaskCreationResult?: ScheduledTaskCreationResult
+	scheduledTaskEditResult?: ScheduledTaskEditResult
 	scheduledTaskSkills?: ScheduledTaskSkillsResponse
 	taskReasoningResponse?: TaskReasoningResponse
 	apiConfigurationRenameResult?: ProviderProfileRenameResult
@@ -564,13 +628,20 @@ export interface ExtensionMessage {
 		| "focusInput"
 		| "switchTab"
 		| "toggleAutoApprove"
-	invoke?: "newChat" | "sendMessage" | "primaryButtonClick" | "secondaryButtonClick" | "setChatBoxMessage"
+	invoke?:
+		| "newChat"
+		| "sendMessage"
+		| "sendToDraft"
+		| "primaryButtonClick"
+		| "secondaryButtonClick"
+		| "setChatBoxMessage"
 	/**
 	 * Partial state updates are allowed to reduce message size (e.g. omit large fields like taskHistory).
 	 * The webview is responsible for merging.
 	 */
 	state?: Partial<ExtensionState>
 	images?: string[]
+	workspaceCwd?: string // Root of the relative filePaths and openedTabs in a workspaceUpdated snapshot.
 	filePaths?: string[]
 	openedTabs?: Array<{
 		label: string
@@ -580,9 +651,9 @@ export interface ExtensionMessage {
 	alphaMessage?: AlphaMessage
 	/** Transcript sequence shared with transcript snapshots for ordered incremental delivery. */
 	alphaMessagesSeq?: number
-	/** Last complete revision before this task-scoped incremental update. */
+	/** Revision of the transcript before this row was created or updated. */
 	previousTranscriptRevision?: number
-	openAiModels?: string[]
+	openAiModelDiscovery?: OpenAiModelDiscoveryResult
 	vsCodeLmModels?: {
 		vendor?: string
 		family?: string
@@ -602,6 +673,8 @@ export interface ExtensionMessage {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	values?: Record<string, any>
 	requestId?: string
+	/** The host selected this index status for the active native workspace. */
+	codeIndexWorkspaceSelected?: boolean
 	/** Task-scoped queue/steer acceptance result. */
 	chatCommandResult?: ChatCommandResult
 	/** Fresh task activity metadata attached to incremental transcript messages. */
@@ -817,6 +890,7 @@ export type ExtensionState = Pick<
 	toolRequirements?: Record<string, boolean> // Map of tool names to their requirements (e.g. {"apply_diff": true})
 
 	cwd?: string // Current working directory
+	composerCwd?: string // Target workspace of the selected task or draft composer.
 
 	renderContext: "sidebar" | "editor"
 	settingsImportedAt?: number
@@ -847,6 +921,8 @@ export type ExtensionState = Pick<
 	alphaMessagesPreview?: boolean
 	/** Sequence for task identity and lifecycle projections. */
 	taskStateSeq?: number
+	/** Identifies one visit to a task across independent status and transcript publications. */
+	taskNavigationGeneration?: number
 	/** Sequence for the visible task's queued messages. */
 	messageQueueSeq?: number
 	/** Sequence for the visible task's todo projection. */
@@ -866,7 +942,13 @@ export interface Command {
  * Webview -> Extension
  */
 
-export type AlphaAskResponse = "yesButtonClicked" | "noButtonClicked" | "messageResponse" | "objectResponse"
+export const alphaAskResponseSchema = z.enum([
+	"yesButtonClicked",
+	"noButtonClicked",
+	"messageResponse",
+	"objectResponse",
+])
+export type AlphaAskResponse = z.infer<typeof alphaAskResponseSchema>
 
 export type AudioType = "notification" | "celebration" | "progress_loop"
 
@@ -925,6 +1007,7 @@ interface WebviewMessageBase {
 		| "exportSettings"
 		| "resetState"
 		| "requestOpenAiModels"
+		| "cancelOpenAiModelDiscovery"
 		| "requestVsCodeLmModels"
 		| "openImage"
 		| "saveImage"
@@ -1060,6 +1143,8 @@ interface WebviewMessageBase {
 		| "duplicateScheduledTask"
 		| "requestScheduledTaskSkills"
 	text?: string
+	/** The saved entry selected before opening a provider profile deletion dialog. */
+	apiConfigurationDeleteId?: ProviderProfileSaveId
 	taskId?: string
 	/** Scope a composer lookup to the workspace draft during a task transition. */
 	workspaceScope?: true
@@ -1077,6 +1162,7 @@ interface WebviewMessageBase {
 	scheduledTaskId?: string
 	scheduledTask?: CreateScheduledTaskPayload
 	scheduledTaskUpdate?: UpdateScheduledTaskPayload
+	scheduledTaskEditRequest?: ScheduledTaskEditRequest
 	scheduledTaskSkillsRequest?: ScheduledTaskSkillsRequest
 	taskReasoningUpdate?: z.infer<typeof taskReasoningUpdateSchema>
 	taskApprovalModeUpdate?: TaskApprovalModeUpdate
@@ -1108,6 +1194,7 @@ interface WebviewMessageBase {
 	commands?: string[]
 	audioType?: AudioType
 	serverName?: string
+	projectPath?: string
 	toolName?: string
 	alwaysAllow?: boolean
 	isEnabled?: boolean
@@ -1138,8 +1225,11 @@ interface WebviewMessageBase {
 	/** Target mode slugs for updateSkillModes */
 	newSkillModeSlugs?: string[] // For updateSkillModes (new mode restrictions)
 	requestId?: string
+	/** The workspace shown by the index control that initiated the operation. */
+	codeIndexWorkspacePath?: string
 	ids?: string[]
 	terminalOperation?: "continue" | "abort"
+	terminalOperationExecutionId?: string
 	messageTs?: number
 	restoreCheckpoint?: boolean
 	messageAction?: "restart"
@@ -1196,6 +1286,7 @@ interface WebviewMessageBase {
 }
 
 export type WebviewMessage =
+	| (Omit<WebviewMessageBase, "type" | "requestId"> & z.infer<typeof apiDraftSendResponseSchema>)
 	| (Omit<WebviewMessageBase, "type" | "source"> & WebviewErrorMessage)
 	| (Omit<WebviewMessageBase, "type"> & z.infer<typeof chatGptAuthActionSchema>)
 	| (Omit<WebviewMessageBase, "type" | "taskId"> & z.infer<typeof forkChatRequestSchema>)
@@ -1254,6 +1345,7 @@ export type WebviewMessage =
 			z.infer<typeof steerNextQueuedMessageSchema>)
 	| (Omit<WebviewMessageBase, "type"> & { type: "webviewUiReady"; durationMs: number })
 	| (Omit<WebviewMessageBase, "type"> & z.infer<typeof webviewFocusChangedMessageSchema>)
+	| (Omit<WebviewMessageBase, "type"> & z.infer<typeof worktreeDraftDecisionSchema>)
 	| (Omit<WebviewMessageBase, "type"> & {
 			type: Exclude<
 				WebviewMessageBase["type"],
@@ -1358,6 +1450,7 @@ export interface IndexingStatus {
 
 export interface IndexingStatusUpdateMessage {
 	type: "indexingStatusUpdate"
+	codeIndexWorkspaceSelected?: boolean
 	values: IndexingStatus
 }
 
@@ -1486,6 +1579,7 @@ export interface AlphaAskUseMcpServer {
 	type: "use_mcp_tool" | "access_mcp_resource"
 	/** Captured MCP server scope, when the caller knows it. Older approval payloads omit this field. */
 	source?: "global" | "project"
+	projectPath?: string
 	toolName?: string
 	annotations?: McpToolAnnotations
 	arguments?: string

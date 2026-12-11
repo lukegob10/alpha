@@ -3,6 +3,7 @@
 import type { ToolProgressStatus, ToolUsage } from "@alpha-code/types"
 import { EventEmitter } from "events"
 import fs from "fs/promises"
+import { tmpdir } from "os"
 import path from "path"
 import * as vscode from "vscode"
 
@@ -16,7 +17,11 @@ import { ToolRegistry } from "../ToolRegistry"
 import { createTaskToolSurface } from "../TaskToolSurface"
 import { normalizeExecCommandYieldTimeMs } from "../commandTimeouts"
 import { getNativeTools } from "../../prompts/tools/native-tools"
-import type { AlphaTerminalProcess } from "../../../integrations/terminal/types"
+import type {
+	AlphaTerminalCallbacks,
+	AlphaTerminalProcess,
+	ExitCodeDetails,
+} from "../../../integrations/terminal/types"
 import { mergePromise } from "../../../integrations/terminal/mergePromise"
 
 // Mock dependencies
@@ -70,6 +75,36 @@ describe("executeCommandTool", () => {
 	let mockPushToolResult: any
 	let mockToolUse: ToolUse<"execute_command">
 	const originalCliRuntime = process.env.ALPHA_CLI_RUNTIME
+
+	function completeCommand(command: string, exitCode: number) {
+		vitest.mocked(TerminalRegistry.getOrCreateTerminal).mockResolvedValueOnce({
+			getCurrentWorkingDirectory: () => mockAlphaTask.cwd,
+			runCommand: (_command: string, callbacks: AlphaTerminalCallbacks) => {
+				const process = new EventEmitter() as AlphaTerminalProcess
+				const completion = Promise.resolve().then(async () => {
+					callbacks.onShellExecutionComplete({ exitCode }, process)
+					await callbacks.onCompleted("", process)
+				})
+				return mergePromise(process, completion)
+			},
+		} as never)
+		mockAlphaTask.completeCommandExecution.mockImplementation(
+			(toolCallId: string, details: ExitCodeDetails, executionId: string) => {
+				mockAlphaTask.getCommandExecutionEvidence = () => [
+					{
+						toolCallId,
+						executionId,
+						status: details.exitCode === 0 ? "succeeded" : "failed",
+						exitCode: details.exitCode,
+						startedAt: 1,
+						completedAt: 2,
+						command,
+						cwd: mockAlphaTask.cwd,
+					},
+				]
+			},
+		)
+	}
 
 	beforeEach(() => {
 		// Reset mocks
@@ -275,17 +310,7 @@ describe("executeCommandTool", () => {
 			async (command) => {
 				mockToolUse.params.command = command
 				mockToolUse.nativeArgs = { command }
-				mockAlphaTask.getCommandExecutionEvidence = vitest.fn(() => [
-					{
-						toolCallId: "inspection-call",
-						executionId: "inspection-execution",
-						status: "succeeded",
-						exitCode: 0,
-						startedAt: 1,
-						command,
-						cwd: mockAlphaTask.cwd,
-					},
-				])
+				completeCommand(command, 0)
 				const setResultMetadata = vitest.fn()
 
 				await executeCommandTool.handle(mockAlphaTask as unknown as Task, mockToolUse, {
@@ -310,18 +335,7 @@ describe("executeCommandTool", () => {
 		)
 
 		it("returns a completed nonzero process as a successful tool transaction with failed execution evidence", async () => {
-			mockAlphaTask.getCommandExecutionEvidence = vitest.fn(() => [
-				{
-					toolCallId: "nonzero-call",
-					executionId: "nonzero-execution",
-					status: "failed",
-					exitCode: 1,
-					startedAt: 1,
-					completedAt: 2,
-					command: "rg missing src",
-					cwd: mockAlphaTask.cwd,
-				},
-			])
+			completeCommand("rg missing src", 1)
 			mockToolUse.params.command = "rg missing src"
 			mockToolUse.nativeArgs = { command: "rg missing src" }
 			const setResultMetadata = vitest.fn()
@@ -926,6 +940,45 @@ describe("executeCommandTool", () => {
 	})
 
 	describe("Plan command working-directory confinement", () => {
+		it("allows a worker directory named ..fixtures and rejects its workspace sibling", async () => {
+			const realFs = await vitest.importActual<typeof import("fs/promises")>("fs/promises")
+			const fixture = await realFs.mkdtemp(path.join(tmpdir(), "alpha-command-cwd-"))
+			const workspace = path.join(fixture, "workspace")
+			const child = path.join(workspace, "..fixtures")
+			try {
+				await realFs.mkdir(child, { recursive: true })
+				await realFs.mkdir(path.join(fixture, "..fixtures"))
+				mockAlphaTask.taskKind = "subagent"
+				mockAlphaTask.subagentRole = "worker"
+				mockAlphaTask.cwd = workspace
+				const run = (customCwd: string) =>
+					executeCommandInTerminalActual(mockAlphaTask as Task, {
+						executionId: "worker-cwd",
+						command: "git status --short",
+						customCwd,
+					})
+				await vitest.mocked(fs.realpath).withImplementation(realFs.realpath, async () => {
+					expect(await run(path.join("..", "..fixtures"))).toEqual([
+						false,
+						"Editing worker command directory is outside its isolated workspace.",
+					])
+					expect(TerminalRegistry.getOrCreateTerminal).not.toHaveBeenCalled()
+
+					vitest
+						.mocked(TerminalRegistry.getOrCreateTerminal)
+						.mockRejectedValueOnce(new Error("terminal unavailable"))
+					await expect(run("..fixtures")).rejects.toThrow("terminal unavailable")
+					expect(TerminalRegistry.getOrCreateTerminal).toHaveBeenCalledWith(
+						child,
+						mockAlphaTask.taskId,
+						"execa",
+					)
+				})
+			} finally {
+				await realFs.rm(fixture, { recursive: true, force: true })
+			}
+		})
+
 		it("allows a Worker Git command in an absolute directory inside its worktree", async () => {
 			mockAlphaTask.taskKind = "subagent"
 			mockAlphaTask.subagentRole = "worker"

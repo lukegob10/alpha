@@ -88,6 +88,16 @@ export async function captureAcceptanceChecks(
 	return receipts
 }
 
+/** Plan revisions, new requests, and newer executions can revoke a captured check. */
+export function getAdmittedAcceptanceCheck(
+	context: TaskWorkContext | undefined,
+	captured: AcceptanceReceipt,
+): AcceptanceCheck | undefined {
+	const latest = context?.receipts.find((item) => item.checkId === captured.checkId)
+	if (!latest || latest.executionId !== captured.executionId || latest.status === "stale") return undefined
+	return context?.plan?.checks.find((check) => matchesDefinition(captured, check))
+}
+
 export async function settleAcceptanceChecks(
 	context: TaskWorkContext,
 	workspace: string,
@@ -98,12 +108,8 @@ export async function settleAcceptanceChecks(
 ): Promise<TaskWorkContext> {
 	const settled: AcceptanceReceipt[] = []
 	for (const captured of receipts) {
-		const check = context.plan?.checks.find((item) => item.id === captured.checkId)
-		if (!check || !matchesDefinition(captured, check)) continue
-		const latest = context.receipts.find((item) => item.checkId === check.id)
-		// Settlement consumes the still-admitted receipt. A plan revision, new
-		// request, or newer execution can revoke or supersede that admission.
-		if (!latest || latest.executionId !== captured.executionId || latest.status === "stale") continue
+		const check = getAdmittedAcceptanceCheck(context, captured)
+		if (!check) continue
 		let status: AcceptanceReceipt["status"] = succeeded ? "passed" : "failed"
 		let diagnostic = captured.diagnostic
 		try {
@@ -180,18 +186,31 @@ export async function getOutstandingAcceptanceChecks(
 	return outstanding
 }
 
-export function restoreWorkContext(context: TaskWorkContext): TaskWorkContext {
-	return {
-		...structuredClone(context),
-		receipts: context.receipts.map((receipt) => ({
-			...receipt,
-			status:
-				receipt.status === "running" ||
-				!context.plan?.checks.find((check) => check.id === receipt.checkId)?.reusable
-					? "stale"
-					: receipt.status,
-		})),
+export function restoreWorkContext(
+	context: TaskWorkContext,
+	pendingChecks: readonly AcceptanceReceipt[] = [],
+): TaskWorkContext {
+	const restored = structuredClone(context)
+	for (const receipt of restored.receipts) {
+		if (
+			(receipt.status === "running" || receipt.status === "unavailable") &&
+			pendingChecks.some(
+				(check) =>
+					check.executionId === receipt.executionId &&
+					check.checkId === receipt.checkId &&
+					check.definitionDigest === receipt.definitionDigest &&
+					check.status === receipt.status,
+			)
+		)
+			continue
+		if (
+			receipt.status === "running" ||
+			!restored.plan?.checks.find((check) => check.id === receipt.checkId)?.reusable
+		) {
+			receipt.status = "stale"
+		}
 	}
+	return restored
 }
 
 /** Progress identities describe admitted evidence, excluding retries, timestamps, and presentation order. */

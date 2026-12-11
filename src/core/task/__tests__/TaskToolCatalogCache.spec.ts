@@ -403,6 +403,54 @@ describe("notified MCP catalog captures", () => {
 			expect(stillStale.outcome.results[0].status).toBe("error")
 		},
 	)
+
+	it("uses the callable schema when a failed catalog collides with a healthy server", async () => {
+		const { server: failed, options } = fixture(2)
+		failed.name = "calendar place"
+		const working: McpServer = {
+			...failed,
+			name: "calendar_place",
+			tools: [structuredClone(failed.tools![0])],
+		}
+		failed.tools![0].inputSchema = {
+			type: "object",
+			properties: { stale_query: { type: "string" } },
+			required: ["stale_query"],
+		}
+		const { hub, requests, executionHost } = realMcpHost(options, [failed, working])
+		const refresh = holdMcpCatalogRefresh(hub)
+		await refresh.started
+		refresh.tools.reject(new Error("notified catalog unavailable"))
+		await refresh.notification
+
+		const surface = await capture({
+			...options,
+			apiConfiguration: { apiProvider: "vertex" },
+			includeAllToolsWithRestrictions: true,
+		})
+		const name = "mcp--calendar_place--lookup_00"
+		const replayOnlyName = "mcp--calendar_place--lookup_01"
+		const declaration = surface.schemas.find(
+			(schema) => schema.type === "function" && schema.function.name === name,
+		)
+		expect(declaration).toMatchObject({ function: { parameters: { required: ["query"] } } })
+		expect(surface.resolve(name)?.schema).toEqual(declaration)
+		expect(surface.isCallable(name)).toBe(true)
+		expect(surface.schemas).toContainEqual(
+			expect.objectContaining({ function: expect.objectContaining({ name: replayOnlyName }) }),
+		)
+		expect(surface.isCallable(replayOnlyName)).toBe(false)
+
+		const args = { query: "today" }
+		const result = await execute(surface, [call(name, args)], { executionHost })
+		expect(result.outcome.results[0].status).toBe("success")
+		expect(requests[1]).toHaveBeenCalledExactlyOnceWith(
+			{ method: "tools/call", params: { name: "lookup_00", arguments: args } },
+			expect.anything(),
+			{ timeout: 60_000, signal: expect.any(AbortSignal) },
+		)
+		expect(requests[0]).not.toHaveBeenCalled()
+	})
 })
 
 describe("TaskToolCatalogCache", () => {

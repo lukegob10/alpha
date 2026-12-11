@@ -14,7 +14,20 @@ vi.mock("vscode", () => ({
 	},
 	Uri: {
 		file: vi.fn((path: string) => ({ fsPath: path })),
-		parse: vi.fn((uri: string) => ({ with: vi.fn(() => ({})) })),
+		parse: vi.fn((input: string) => {
+			const uri = new URL(input)
+			return {
+				with: ({ query }: Pick<vscode.Uri, "query">) => ({
+					scheme: uri.protocol.slice(0, -1),
+					path: decodeURIComponent(uri.pathname),
+					fragment: uri.hash.slice(1),
+					query,
+				}),
+			}
+		}),
+		from: vi.fn(({ scheme, path }: Pick<vscode.Uri, "scheme" | "path">) => ({
+			with: ({ query }: Pick<vscode.Uri, "query">) => ({ scheme, path, query, fragment: "" }),
+		})),
 	},
 	commands: {
 		executeCommand: vi.fn(),
@@ -69,6 +82,7 @@ describe("Checkpoint functionality", () => {
 				globalStorageUri: { fsPath: "/test/storage" },
 			},
 			log: vi.fn(),
+			getLiveTask: vi.fn(() => mockTask),
 			postMessageToWebview: vi.fn(),
 			postStateToWebview: vi.fn(),
 			cancelTask: vi.fn(),
@@ -298,7 +312,7 @@ describe("Checkpoint functionality", () => {
 				operation: "delete",
 			})
 
-			expect(mockCheckpointService.restoreCheckpoint).toHaveBeenCalledWith("abc123")
+			expect(mockCheckpointService.restoreCheckpoint).toHaveBeenCalledWith("abc123", expect.any(Function))
 			expect(mockTask.overwriteApiConversationHistory).toHaveBeenCalledWith([
 				{ ts: 1, role: "user", content: [{ type: "text", text: "Message 1" }] },
 			])
@@ -316,7 +330,7 @@ describe("Checkpoint functionality", () => {
 				operation: "edit",
 			})
 
-			expect(mockCheckpointService.restoreCheckpoint).toHaveBeenCalledWith("abc123")
+			expect(mockCheckpointService.restoreCheckpoint).toHaveBeenCalledWith("abc123", expect.any(Function))
 			expect(mockTask.overwriteApiConversationHistory).toHaveBeenCalledWith([
 				{ ts: 1, role: "user", content: [{ type: "text", text: "Message 1" }] },
 			])
@@ -335,7 +349,7 @@ describe("Checkpoint functionality", () => {
 				mode: "preview",
 			})
 
-			expect(mockCheckpointService.restoreCheckpoint).toHaveBeenCalledWith("abc123")
+			expect(mockCheckpointService.restoreCheckpoint).toHaveBeenCalledWith("abc123", expect.any(Function))
 			expect(mockTask.overwriteApiConversationHistory).not.toHaveBeenCalled()
 			expect(mockTask.overwriteAlphaMessages).not.toHaveBeenCalled()
 			expect(mockProvider.cancelTask).not.toHaveBeenCalled()
@@ -379,6 +393,27 @@ describe("Checkpoint functionality", () => {
 
 			expect(order).toEqual(["abort", "wait-start", "wait-complete", "restore-workspace", "rewind-messages"])
 			expect(mockProvider.cancelTask).not.toHaveBeenCalled()
+		})
+
+		it("leaves the workspace and history untouched if the task is replaced while joining cancellation", async () => {
+			let startTermination!: () => void
+			const terminationStarted = new Promise<void>((resolve) => (startTermination = resolve))
+			let finishTermination!: () => void
+			const terminated = new Promise<void>((resolve) => (finishTermination = resolve))
+			mockTask.waitForTermination.mockImplementation(() => {
+				startTermination()
+				return terminated
+			})
+			const restore = checkpointRestore(mockTask, { ts: 2, commitHash: "abc123", mode: "restore" })
+			await terminationStarted
+			mockProvider.getLiveTask.mockReturnValue({ taskId: mockTask.taskId })
+			finishTermination()
+
+			await expect(restore).resolves.toBe(false)
+			expect(mockCheckpointService.restoreCheckpoint).not.toHaveBeenCalled()
+			expect(mockTask.overwriteAlphaMessages).not.toHaveBeenCalled()
+			expect(mockProvider.postMessageToWebview).not.toHaveBeenCalled()
+			expect(mockTask.enableCheckpoints).toBe(true)
 		})
 
 		it("should handle missing message gracefully", async () => {
@@ -468,6 +503,31 @@ describe("Checkpoint functionality", () => {
 				"vscode.changes",
 				"common:errors.checkpoint_diff_with_next",
 				expect.any(Array),
+			)
+		})
+
+		it("preserves literal filename characters and both snapshots in the editor resources", async () => {
+			const relative = "src/notes%41#draft.ts"
+			const absolute = `/test/${relative}`
+			const before = "old π\r\n"
+			const after = "new π\r\n"
+			mockCheckpointService.getDiff.mockResolvedValue([
+				{ paths: { relative, absolute }, content: { before, after } },
+			])
+
+			await checkpointDiff(mockTask, { commitHash: "commit2", mode: "to-current" })
+
+			const snapshot = { scheme: "alpha-diff", path: `/${relative}`, fragment: "" }
+			expect(vscode.commands.executeCommand).toHaveBeenCalledExactlyOnceWith(
+				"vscode.changes",
+				"common:errors.checkpoint_diff_to_current",
+				[
+					[
+						{ fsPath: absolute },
+						{ ...snapshot, query: Buffer.from(before).toString("base64") },
+						{ ...snapshot, query: Buffer.from(after).toString("base64") },
+					],
+				],
 			)
 		})
 

@@ -60,7 +60,7 @@ describe("AlphaIgnore Response Formatting", () => {
 
 		// Default mock implementations
 		mockLstat.mockResolvedValue(Object.create(Stats.prototype) as Stats)
-		mockReadFile.mockResolvedValue("node_modules\n.git\nsecrets/**\n*.log")
+		mockReadFile.mockResolvedValue(Buffer.from("node_modules\n.git\nsecrets/**\n*.log"))
 	})
 
 	describe("formatResponse.alphaIgnoreError", () => {

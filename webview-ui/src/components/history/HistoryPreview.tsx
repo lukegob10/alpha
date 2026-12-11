@@ -13,7 +13,6 @@ import {
 import { useAppTranslation } from "@/i18n/TranslationContext"
 import { useTaskSearch } from "./useTaskSearch"
 import { useGroupedTasks } from "./useGroupedTasks"
-import { countTaskDescendants } from "./types"
 import TaskGroupItem from "./TaskGroupItem"
 import TaskItem from "./TaskItem"
 import { DeleteTaskDialog } from "./DeleteTaskDialog"
@@ -34,7 +33,7 @@ type HistoryPreviewProps = {
 
 const HistoryPreview = ({ focusRequest = 0, expanded = false, onExpand, onClose, onOpenTask }: HistoryPreviewProps) => {
 	const { tasks, searchQuery, setSearchQuery, sortOption, setSortOption, setLastNonRelevantSort } = useTaskSearch()
-	const { taskHistory, cwd } = useExtensionState()
+	const { cwd } = useExtensionState()
 	const { groups, flatTasks, toggleExpand, isSearchMode } = useGroupedTasks(tasks, searchQuery)
 	const { t } = useAppTranslation()
 	const headingId = useId()
@@ -71,10 +70,6 @@ const HistoryPreview = ({ focusRequest = 0, expanded = false, onExpand, onClose,
 	const selectedIds = useMemo(() => selectedTaskIds.filter((id) => visibleIds.has(id)), [selectedTaskIds, visibleIds])
 	const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
 	const allSelected = tasks.length > 0 && selectedIds.length === tasks.length
-	const deleteSubtaskCount = useMemo(
-		() => (deleteTaskId ? countTaskDescendants(taskHistory, deleteTaskId) : 0),
-		[deleteTaskId, taskHistory],
-	)
 	const toggleTaskSelection = (id: string, selected: boolean) =>
 		setSelectedTaskIds((ids) => (selected ? [...new Set([...ids, id])] : ids.filter((entry) => entry !== id)))
 	const rowProps = {
@@ -99,7 +94,6 @@ const HistoryPreview = ({ focusRequest = 0, expanded = false, onExpand, onClose,
 	const deleteDialog = deleteTaskId && (
 		<DeleteTaskDialog
 			taskId={deleteTaskId}
-			subtaskCount={deleteSubtaskCount}
 			open
 			onCloseAutoFocus={restoreHistoryFocus}
 			onOpenChange={(open) => {

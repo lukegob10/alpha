@@ -4,6 +4,7 @@ import { AlphaCodeEventName } from "@alpha-code/types"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { Task } from "../../task/Task"
+import { createToolFailure } from "../../tools/ToolFailure"
 import { createManagedPublicLifecycleHarness, deferred } from "./managedPublicLifecycleHarness"
 
 type Harness = Awaited<ReturnType<typeof createManagedPublicLifecycleHarness>>
@@ -252,6 +253,38 @@ describe("AlphaProvider native Stop caller ownership", () => {
 			expect(Object.isFrozen(receipts[0])).toBe(true)
 			await expect(receipts[0].termination).resolves.toBeUndefined()
 		}
+	})
+
+	it("retains a scoped unresolved effect when native Stop replaces its Task", async () => {
+		const harness = await fixture()
+		const { task } = await startOriginal(harness)
+		const name = "exec_command"
+		const args = { cmd: "echo fixture" }
+		const failure = createToolFailure({
+			reason: "outcome_unknown",
+			scopeKind: "operation",
+			scopeIdentity: [name, args],
+			effectsStarted: "unknown",
+			outcome: "unknown",
+			recovery: { kind: "verify-outcome" },
+		})
+		await task.recordToolCallForStopping(name, args, "error", undefined, {
+			callId: "uncertain-effect",
+			name,
+			status: "error",
+			content: "Fixture lost its acknowledgement",
+			durationMs: 0,
+			failure,
+		})
+		expect(task.getToolRetryBlock(name, args)).toEqual(failure)
+
+		await harness.provider.cancelTask(task.taskId, "webview_stop")
+
+		const replacement = harness.provider.getLiveTask(task.taskId)
+		expect(replacement).toBeDefined()
+		expect(replacement).not.toBe(task)
+		expect(replacement?.getToolRetryBlock(name, args)).toEqual(failure)
+		expect(replacement?.getToolRetryBlock(name, { cmd: "echo independent" })).toBeUndefined()
 	})
 
 	it("keeps legacy request cancellation, abandonment and explicit lifecycle/persistence joins", async () => {
@@ -871,9 +904,42 @@ describe("AlphaProvider native Stop caller ownership", () => {
 		expect(result).toMatchObject({ status: "completed", summary: turn.summary })
 	})
 
-	it.each([false, true])(
-		"cancels and joins a held public group admission with replacement callback %s",
-		async (replace) => {
+	it("stops a prepared single-child row before launch admission and frees its reservation", async () => {
+		const harness = await fixture()
+		const draft = {
+			task_name: "pending_row_stop",
+			objective: "Review the pending request without changing files.",
+			agent_kind: "review",
+			fork_turns: "none",
+			expected_output: ["A verified report"],
+		}
+		const prepared = await harness.provider.prepareSubagentGroup(harness.root, [draft])
+		const created = vi.fn()
+		harness.provider.on(AlphaCodeEventName.TaskCreated, created)
+		const reserved = () =>
+			harness.taskSessions.getReservedTaskSlots(harness.root.taskId, (id) => Boolean(harness.store.getAgent(id)))
+		expect(reserved()).toEqual({ total: 1, root: 1 })
+		await harness.provider.cancelSubagent(harness.root.taskId, prepared.group.groupId, prepared.envelopes[0].id)
+		expect(prepared.group).toMatchObject({ status: "cancelled", agents: [{ status: "cancelled" }] })
+		expect(reserved()).toEqual({ total: 0, root: 0 })
+		await expect(
+			harness.provider.launchPreparedSubagentGroup(
+				harness.root,
+				prepared,
+				harness.root.getTaskLifetimeCancellationSignal(),
+			),
+		).rejects.toThrow("no longer available")
+		expect(created).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		{ action: "group", replace: false },
+		{ action: "group", replace: true },
+		{ action: "row", replace: false },
+		{ action: "row", replace: true },
+	])(
+		"cancels and joins a held public admission via $action Stop with replacement callback $replace",
+		async ({ action, replace }) => {
 			const harness = await fixture()
 			const { task, step } = await startOriginal(harness)
 			const prepared = await harness.provider.prepareSubagentGroup(task, [
@@ -920,7 +986,10 @@ describe("AlphaProvider native Stop caller ownership", () => {
 			const created = vi.fn()
 			harness.provider.on(AlphaCodeEventName.TaskCreated, created)
 			let settled = false
-			const cancelling = harness.provider.cancelSubagentGroup(task.taskId, prepared.group.groupId)
+			const cancelling =
+				action === "group"
+					? harness.provider.cancelSubagentGroup(task.taskId, prepared.group.groupId)
+					: harness.provider.cancelSubagent(task.taskId, prepared.group.groupId, prepared.envelopes[0].id)
 			pending.push(cancelling)
 			void cancelling.then(
 				() => {

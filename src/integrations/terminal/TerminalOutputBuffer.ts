@@ -38,8 +38,24 @@ export class TerminalOutputBuffer {
 	private omittedBytes = 0
 	private headClosed = false
 	private tailHasUnpairedSurrogates = false
-	private readonly headBudget = Math.floor(MAX_TERMINAL_OUTPUT_BUFFER_BYTES / 2)
-	private readonly tailBudget = MAX_TERMINAL_OUTPUT_BUFFER_BYTES - this.headBudget
+
+	constructor(
+		private readonly maxBytes = MAX_TERMINAL_OUTPUT_BUFFER_BYTES,
+		private readonly headBudget = Math.floor(maxBytes / 2),
+	) {}
+
+	private get tailBudget(): number {
+		// A whole UTF-8 character can leave spare bytes at the end of the head.
+		return this.maxBytes - this.headBytes
+	}
+
+	get retainedTailBytes(): number {
+		return this.tailBytes
+	}
+
+	get omittedTailBytes(): number {
+		return this.omittedBytes
+	}
 
 	append(chunk: string): void {
 		const prefix = this.headClosed ? "" : terminalOutputPrefix(chunk, this.headBudget - this.headBytes)
@@ -49,7 +65,7 @@ export class TerminalOutputBuffer {
 		let output = chunk.slice(prefix.length)
 		if (!output) return
 		if (this.tailHasUnpairedSurrogates) {
-			const combinedTail = this.tailOutput() + output
+			const combinedTail = this.getTailOutput() + output
 			output = terminalOutputSuffix(combinedTail, this.tailBudget)
 			this.omittedBytes += Buffer.byteLength(combinedTail, "utf8") - Buffer.byteLength(output, "utf8")
 			this.tail = []
@@ -91,7 +107,7 @@ export class TerminalOutputBuffer {
 		}
 	}
 
-	private tailOutput(): string {
+	getTailOutput(): string {
 		return this.tail.map(({ output }) => output).join("")
 	}
 
@@ -101,7 +117,7 @@ export class TerminalOutputBuffer {
 			...(this.omittedBytes > 0
 				? [{ output: terminalOutputOmissionMarker(this.omittedBytes), omitted: true }]
 				: []),
-			{ output: this.tailOutput(), omitted: false },
+			{ output: this.getTailOutput(), omitted: false },
 		]
 	}
 

@@ -194,7 +194,7 @@ describe("terminal shell integration startup", () => {
 	it("cleans up startup when the terminal closes without reporting an integration timeout", async () => {
 		const { terminal, callbacks, activate, executeCommand } = createTerminal()
 		const running = terminal.runCommand("echo closed", callbacks)
-		const rejected = expect(running).rejects.toThrow(common.errors.command_terminal_closed)
+		const rejected = expect(running).rejects.toThrow(common.errors.command_terminal_closed_before_submission)
 		terminal.notifyTerminalClosed()
 		await rejected
 		await running.waitForOutputFinalization?.()

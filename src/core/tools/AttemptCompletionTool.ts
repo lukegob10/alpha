@@ -1,6 +1,7 @@
 import type { HistoryItem } from "@alpha-code/types"
 
 import type { CompletionGateDecision, Task } from "../task/Task"
+import { PendingAsyncHookContextError } from "../agent/AsyncLifecycleHooks"
 import { formatResponse } from "../prompts/responses"
 import type { ToolUse } from "../../shared/tools"
 
@@ -133,6 +134,11 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 						return
 					}
 				} catch (error) {
+					if (error instanceof PendingAsyncHookContextError) {
+						await task.retractCompletionResult()
+						pushToolResult(JSON.stringify({ status: "success", requiresContinuation: true }))
+						return
+					}
 					await this.rejectLegacyParentReturn(
 						task,
 						pushToolResult,
@@ -162,6 +168,7 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 
 			// Continue the conversation without retracting the previous answer's durable trace boundary.
 			await task.say("user_feedback", feedbackText, feedbackImages, undefined, undefined, undefined, {
+				feedbackSource: "steer",
 				queuedMessageIds: queuedFollowup ? [queuedFollowup.id] : undefined,
 			})
 
@@ -206,6 +213,7 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 				task.resetCompletionRecoveryState()
 				await task.retractCompletionResult()
 				await task.say("user_feedback", queued.text, queued.images, undefined, undefined, undefined, {
+					feedbackSource: "steer",
 					queuedMessageIds: [queued.id],
 				})
 				pushToolResult(
@@ -325,6 +333,7 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 				if (queued) {
 					task.retainQueuedMessageToolReply?.(toolCallId, queued)
 					await task.say("user_feedback", queued.text, queued.images, undefined, undefined, undefined, {
+						feedbackSource: "steer",
 						queuedMessageIds: [queued.id],
 					})
 					pushToolResult(

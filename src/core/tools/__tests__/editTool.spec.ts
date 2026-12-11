@@ -3,6 +3,7 @@ import fs from "fs/promises"
 
 import type { MockedFunction } from "vitest"
 
+import type { DiffViewProvider } from "../../../integrations/editor/DiffViewProvider"
 import { fileExistsAtPath } from "../../../utils/fs"
 import { getReadablePath } from "../../../utils/path"
 import { ToolUse, ToolResponse } from "../../../shared/tools"
@@ -229,6 +230,21 @@ describe("editTool", () => {
 			1000,
 			{ exists: true, content: originalContent },
 			expect.any(Function),
+			undefined,
+		)
+	})
+
+	it.each(["\r", "\n"])("preserves CR-only file bytes when the match uses %j", async (matchEnding) => {
+		await executeEditTool(
+			{ old_string: `Line 1${matchEnding}Line 2`, new_string: "Line 1\nModified\nAdded" },
+			{ fileContent: "\uFEFFLine 1\rLine 2\rLine 3\r" },
+		)
+
+		expect(mockAskApproval).toHaveBeenCalledOnce()
+		expect(mockTask.diffViewProvider.saveDirectly).toHaveBeenCalledOnce()
+		const [, savedContent] = mockTask.diffViewProvider.saveDirectly.mock.calls[0]
+		expect(Buffer.from(savedContent, "utf8")).toEqual(
+			Buffer.from("\uFEFFLine 1\rModified\rAdded\rLine 3\r", "utf8"),
 		)
 	})
 
@@ -261,11 +277,13 @@ describe("editTool", () => {
 	})
 
 	it("rechecks a newly protected target immediately before the approved write", async () => {
-		mockTask.diffViewProvider.saveDirectly.mockImplementationOnce((...args: unknown[]) => {
-			mockTask.alphaProtectedController.isWriteProtected.mockReturnValue(true)
-			const validate = args.at(-1) as () => void
-			validate()
-		})
+		mockTask.diffViewProvider.saveDirectly.mockImplementationOnce(
+			(...args: Parameters<DiffViewProvider["saveDirectly"]>) => {
+				mockTask.alphaProtectedController.isWriteProtected.mockReturnValue(true)
+				const validateBeforeWrite = args[6]
+				validateBeforeWrite?.()
+			},
+		)
 		await executeEditTool()
 		expect(mockHandleError).toHaveBeenCalledWith(
 			"edit",
@@ -274,8 +292,12 @@ describe("editTool", () => {
 		expect(mockTask.recordToolUsage).not.toHaveBeenCalled()
 	})
 
-	it("rejects mixed endings without requesting approval or saving", async () => {
-		await executeEditTool({}, { fileContent: "Line 1\r\nLine 2\nLine 3" })
+	it.each([
+		["\r\n", "\n"],
+		["\r\n", "\r"],
+		["\r", "\n"],
+	])("rejects mixed %j and %j endings without requesting approval or saving", async (first, second) => {
+		await executeEditTool({}, { fileContent: `Line 1${first}Line 2${second}Line 3` })
 		expect(mockHandleError).toHaveBeenCalledWith(
 			expect.any(String),
 			expect.objectContaining({ message: expect.stringMatching(/mixed line endings/i) }),
@@ -327,6 +349,7 @@ describe("editTool", () => {
 				1000,
 				{ exists: true, content: originalContent },
 				expect.any(Function),
+				undefined,
 			)
 			expect(mockAskApproval).toHaveBeenCalledTimes(1)
 		})
@@ -476,6 +499,7 @@ describe("editTool", () => {
 					175,
 					{ exists: true, content: rawBaseline },
 					expect.any(Function),
+					undefined,
 				)
 				expect(mockTask.didEditFile).toBe(true)
 				expect(mockTask.diffViewProvider.saveChanges).not.toHaveBeenCalled()
@@ -535,13 +559,14 @@ describe("editTool", () => {
 
 		it("passes the raw baseline to direct saves after normalizing for matching", async () => {
 			const rawBaseline = "Line 1\r\nLine 2\r\nLine 3"
+			const signal = new AbortController().signal
 			mockTask.providerRef.deref().getState.mockResolvedValue({
 				diagnosticsEnabled: true,
 				writeDelayMs: 1000,
 				experiments: { preventFocusDisruption: true },
 			})
 
-			await executeEditTool({ old_string: "Line 2", new_string: "Changed" }, { fileContent: rawBaseline })
+			await executeEditTool({ old_string: "Line 2", new_string: "Changed" }, { fileContent: rawBaseline, signal })
 
 			expect(mockTask.diffViewProvider.saveDirectly).toHaveBeenCalledWith(
 				testFilePath,
@@ -551,6 +576,7 @@ describe("editTool", () => {
 				1000,
 				{ exists: true, content: rawBaseline },
 				expect.any(Function),
+				signal,
 			)
 		})
 

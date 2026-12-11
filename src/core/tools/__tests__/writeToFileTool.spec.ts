@@ -236,6 +236,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 	})
@@ -324,6 +326,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -337,6 +341,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -353,6 +359,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -368,6 +376,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 	})
@@ -403,6 +413,8 @@ describe("writeToFileTool", () => {
 					false,
 					0,
 					{ exists: true, content: rawBaseline },
+					undefined,
+					undefined,
 				)
 				expect(mockAlphaTask.diffViewProvider.saveDirectly.mock.invocationCallOrder[0]).toBeGreaterThan(
 					mockAskApproval.mock.invocationCallOrder[0],
@@ -431,6 +443,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 			expect(mockAlphaTask.fileContextTracker.trackFileContext).toHaveBeenCalledWith(testFilePath, "alpha_edited")
 			expect(mockAlphaTask.didEditFile).toBe(true)
@@ -456,6 +470,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: rawBaseline },
+				undefined,
+				undefined,
 			)
 			expect(mockedFsReadFile.mock.invocationCallOrder[0]).toBeLessThan(getState.mock.invocationCallOrder[0])
 			expect(getState.mock.invocationCallOrder[0]).toBeLessThan(mockAskApproval.mock.invocationCallOrder[0])
@@ -506,6 +522,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: rawBaseline },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -525,6 +543,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 	})
@@ -582,6 +602,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 			expect(mockAlphaTask.ask).not.toHaveBeenCalled()
 			expect(mockAlphaTask.diffViewProvider.open).not.toHaveBeenCalled()
@@ -610,6 +632,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: rawBaseline },
+				undefined,
+				undefined,
 			)
 			expect(mockAlphaTask.diffViewProvider.open).not.toHaveBeenCalled()
 			expect(mockAlphaTask.diffViewProvider.update).not.toHaveBeenCalled()
@@ -631,6 +655,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 			expect(JSON.parse(mockAskApproval.mock.calls[0][1])).toMatchObject({
 				tool: "newFileCreated",
@@ -683,6 +709,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: false },
+				undefined,
+				undefined,
 			)
 		})
 
@@ -778,6 +806,8 @@ describe("writeToFileTool", () => {
 				true,
 				1000,
 				{ exists: true, content: rawBaseline },
+				undefined,
+				undefined,
 			)
 			expect(mockHandleError).toHaveBeenCalledWith("writing file", conflict)
 			expect(mockAlphaTask.diffViewProvider.reset).toHaveBeenCalledOnce()

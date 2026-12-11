@@ -6,7 +6,12 @@ import * as vscode from "vscode"
 import type { WebviewMessage } from "@alpha-code/types"
 import type { AlphaProvider } from "../AlphaProvider"
 import { SkillsManager } from "../../../services/skills/SkillsManager"
-import { handleDeleteSkill, handleOpenSkillFile, handleUpdateSkillModes } from "../skillsMessageHandler"
+import {
+	handleCreateSkill,
+	handleDeleteSkill,
+	handleOpenSkillFile,
+	handleUpdateSkillModes,
+} from "../skillsMessageHandler"
 import { openFile } from "../../../integrations/misc/open-file"
 
 type FixtureDocument = {
@@ -208,6 +213,46 @@ describe("skill settings variant identity", () => {
 			expect.objectContaining({ path: codePath, modeSlugs: ["architect"] }),
 		)
 	})
+
+	it("rejects a null creation mode list even when a legacy mode is provided", async () => {
+		const message = {
+			type: "createSkill",
+			skillName: "new-skill",
+			source: "project",
+			skillDescription: "New skill instructions",
+			skillMode: "code",
+			skillModeSlugs: null,
+		} as unknown as WebviewMessage
+		await handleCreateSkill(provider, message)
+		await expect(fs.stat(path.join(provider.cwd!, ".agents", "skills", "new-skill"))).rejects.toMatchObject({
+			code: "ENOENT",
+		})
+		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+			expect.stringContaining("skills:errors.invalid_mode_slugs"),
+		)
+	})
+
+	it.each([{ modes: "architect" }, { modes: ["architect", 42] }, { modes: null }])(
+		"preserves skill bytes when target modes are malformed ($modes)",
+		async ({ modes }) => {
+			const before = await fs.readFile(codePath)
+			const message = {
+				type: "updateSkillModes",
+				skillName: "audit-review",
+				source: "project",
+				skillPath: codePath,
+				newSkillModeSlugs: modes,
+			} as unknown as WebviewMessage
+
+			await handleUpdateSkillModes(provider, message)
+
+			expect(await fs.readFile(codePath)).toEqual(before)
+			expect(manager.getSkillsForMode("code")).toContainEqual(expect.objectContaining({ path: codePath }))
+			expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+				expect.stringContaining("skills:errors.invalid_mode_slugs"),
+			)
+		},
+	)
 
 	it("deletes only the selected Code path and preserves its generic sibling", async () => {
 		const genericBefore = await fs.readFile(genericPath, "utf8")

@@ -15,13 +15,121 @@ import {
 
 import { assertRequestedHostVersion, setDefaultSuiteTimeout } from "./test-utils"
 import { waitFor } from "./utils"
-import { assertFeatureToolResult, FeatureScriptedAI } from "../scenarios/featureWorkflowFixture"
+import {
+	assertFeatureCommandResult,
+	assertFeatureToolResult,
+	FeatureScriptedAI,
+} from "../scenarios/featureWorkflowFixture"
+import { withBoundedFixtureCleanup } from "./proportional-context-support"
 
 suite("Alpha Extension", function () {
 	setDefaultSuiteTimeout(this)
 
 	test("Runs on the requested VS Code version", () => {
 		assertRequestedHostVersion(vscode.version, process.env.ALPHA_E2E_EXPECTED_VSCODE_VERSION)
+	})
+
+	test("Full Access completes with a saved final answer after polling a real command session", async () => {
+		const api = globalThis.api
+		const configuration = api.getConfiguration()
+		const host = (
+			api as unknown as {
+				sidebarProvider: {
+					getLiveTask(id: string): { didComplete: boolean } | undefined
+					getTaskWithId(id: string): Promise<{ taskDirPath: string; historyItem: HistoryItem }>
+				}
+			}
+		).sidebarProvider
+		const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+		assert.ok(workspace)
+		const script = `alpha-command-poll-${randomUUID()}.cjs`
+		const release = join(workspace, script + ".release")
+		const marker = "Full Access command output received"
+		let sessionId: number | undefined
+		let sawOutput = false
+		let terminalRequest: number | undefined
+		const model: FeatureScriptedAI = new FeatureScriptedAI(async ({ ordinal, messages }) => {
+			if (ordinal === 1) return { name: "exec_command", arguments: { cmd: `node ${script}`, yield_time_ms: 100 } }
+			assert.equal(terminalRequest, undefined, "The final answer must settle without another model request")
+			const callId = `${model.id}-${ordinal - 1}`
+			const receipt = assertFeatureToolResult(messages, callId, { error: false })
+			assert.ok(typeof receipt.content === "string")
+			const output = receipt.content.split(/\r?\nOutput:\r?\n/)
+			assert.equal(output.length, 2)
+			const running = /^Process running with session ID (\d+)\r?$/m.exec(output[0]!)
+			if (ordinal === 2) {
+				assert.ok(running, "The command must yield its real session before the fixture releases its output")
+				sessionId = Number(running[1])
+				await writeFile(release, "", { flag: "wx" })
+			} else {
+				sawOutput ||= output[1]!.includes(marker)
+				if (!running) {
+					assertFeatureCommandResult(messages, callId, { exitCode: 0 })
+					assert.ok(sawOutput, "The command session must return its output to the model before completion")
+					terminalRequest = ordinal
+					return undefined
+				}
+				assert.equal(Number(running[1]), sessionId, "Intermediate output must retain the original session")
+			}
+			assert.ok(ordinal < 6, "The finite command must settle within four session polls")
+			return { name: "write_stdin", arguments: { session_id: sessionId, chars: "", yield_time_ms: 10_000 } }
+		})
+		await withBoundedFixtureCleanup(async () => {
+			// Hold the child across the launch receipt even when the host is slow to dispatch its first poll.
+			await writeFile(
+				join(workspace, script),
+				[
+					"const fs = require('node:fs')",
+					"const timer = setInterval(() => {",
+					"  if (!fs.existsSync(__filename + '.release')) return",
+					"  clearInterval(timer)",
+					`  console.log(${JSON.stringify(marker)})`,
+					"}, 25)",
+					"setTimeout(() => process.exit(1), 60000).unref()",
+				].join("\n"),
+				{ flag: "wx" },
+			)
+			const id = await api.startNewTask({
+				text: "Run the workspace command, poll its output, and report the result.",
+				presentationModelCalls: false,
+				configuration: {
+					...configuration,
+					apiProvider: "fake-ai",
+					fakeAi: model,
+					mode: "code",
+					approvalMode: "bypass",
+					terminalShellIntegrationDisabled: true,
+					enableCheckpoints: false,
+					requestDelaySeconds: 0,
+				},
+			})
+			await waitFor(
+				() => {
+					model.assertHealthy()
+					return host.getLiveTask(id)?.didComplete === true
+				},
+				{ timeout: 45_000, description: "automatic Full Access completion after a command poll" },
+			)
+			assert.equal(model.requests.length, terminalRequest)
+			const { taskDirPath, historyItem } = await host.getTaskWithId(id)
+			assert.equal(historyItem.approvalMode, "bypass")
+			const saved: AlphaMessage[] = JSON.parse(await readFile(join(taskDirPath, "ui_messages.json"), "utf8"))
+			assert.equal(
+				saved.filter(
+					({ say, text, partial }) =>
+						(say === "text" || say === "completion_result") &&
+						text === "Owned feature workflow verified." &&
+						!partial,
+				).length,
+				1,
+			)
+		}, [
+			() => api.clearCurrentTask(),
+			() => model.dispose(),
+			() => api.setConfiguration(configuration),
+			() => rm(release, { force: true }),
+			() => rm(join(workspace, script), { force: true }),
+		])
 	})
 
 	test("resolves definitions and references through a real task and VS Code language providers", async () => {

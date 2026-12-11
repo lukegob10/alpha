@@ -16,6 +16,7 @@ import { listFiles } from "../../../services/glob/list-files"
 import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import { commandSessionRegistry } from "../../tools/CommandSessionRegistry"
 import { Terminal } from "../../../integrations/terminal/Terminal"
+import { ExecaTerminal } from "../../../integrations/terminal/ExecaTerminal"
 import { ExecaTerminalProcess } from "../../../integrations/terminal/ExecaTerminalProcess"
 import type { AlphaTerminalProcess } from "../../../integrations/terminal/types"
 import { arePathsEqual } from "../../../utils/path"
@@ -61,6 +62,12 @@ vi.mock("../../../utils/path")
 vi.mock("../../../utils/git")
 vi.mock("../../prompts/responses")
 vi.mock("../../tools/validateToolUse")
+
+function withSharedProcessOrigin<T extends { getCurrentWorkingDirectory(): string }>(terminal: T) {
+	return Object.assign(terminal, {
+		getProcessOrigin: () => ({ taskId: undefined, cwd: terminal.getCurrentWorkingDirectory() }),
+	})
+}
 
 describe("getEnvironmentDetails", () => {
 	const mockCwd = "/test/path"
@@ -142,7 +149,6 @@ describe("getEnvironmentDetails", () => {
 		;(arePathsEqual as Mock).mockReturnValue(false)
 		;(Terminal.compressTerminalOutput as Mock).mockImplementation((output: string) => output)
 		;(TerminalRegistry.getTerminals as Mock).mockReturnValue([])
-		;(TerminalRegistry.getBackgroundTerminals as Mock).mockReturnValue([])
 		;(TerminalRegistry.getUnretrievedOutput as Mock).mockReturnValue("")
 		;(getGitStatus as Mock).mockResolvedValue("## main")
 		vi.mocked(pWaitFor).mockResolvedValue(undefined)
@@ -368,8 +374,8 @@ describe("getEnvironmentDetails", () => {
 				]),
 				cleanCompletedProcessQueue: vi.fn(),
 			} as MockTerminal
-			;(TerminalRegistry.getBackgroundTerminals as Mock).mockImplementation((active: boolean) =>
-				active ? [privateActiveTerminal] : [privateInactiveTerminal],
+			;(TerminalRegistry.getTerminals as Mock).mockImplementation((active: boolean) =>
+				[active ? privateActiveTerminal : privateInactiveTerminal].map(withSharedProcessOrigin),
 			)
 
 			const result = await getEnvironmentDetails(mockAlphaTask as Task)
@@ -411,7 +417,7 @@ describe("getEnvironmentDetails", () => {
 			getCurrentWorkingDirectory: vi.fn().mockReturnValue("/test/path/src"),
 		} as MockTerminal
 
-		;(TerminalRegistry.getTerminals as Mock).mockReturnValue([mockActiveTerminal])
+		;(TerminalRegistry.getTerminals as Mock).mockReturnValue([withSharedProcessOrigin(mockActiveTerminal)])
 		;(TerminalRegistry.getUnretrievedOutput as Mock).mockReturnValue("Test output")
 
 		const result = await getEnvironmentDetails(mockAlphaTask as Task)
@@ -447,7 +453,7 @@ describe("getEnvironmentDetails", () => {
 		} as MockTerminal
 
 		;(TerminalRegistry.getTerminals as Mock).mockImplementation((active: boolean) =>
-			active ? [] : [mockInactiveTerminal],
+			active ? [] : [withSharedProcessOrigin(mockInactiveTerminal)],
 		)
 
 		const result = await getEnvironmentDetails(mockAlphaTask as Task)
@@ -487,7 +493,7 @@ describe("getEnvironmentDetails", () => {
 		} as MockTerminal
 
 		;(TerminalRegistry.getTerminals as Mock).mockImplementation((active: boolean) =>
-			active ? [mockActiveTerminal] : [mockInactiveTerminal],
+			[active ? mockActiveTerminal : mockInactiveTerminal].map(withSharedProcessOrigin),
 		)
 		;(TerminalRegistry.getUnretrievedOutput as Mock).mockReturnValue("Server started")
 
@@ -540,7 +546,6 @@ describe("getEnvironmentDetails", () => {
 		} as MockTerminal
 
 		;(TerminalRegistry.getTerminals as Mock).mockReturnValue([mockErrorTerminal])
-		;(TerminalRegistry.getBackgroundTerminals as Mock).mockReturnValue([])
 		;(mockAlphaTask.fileContextTracker!.captureRecentlyModifiedFiles as Mock).mockReturnValue({
 			files: [],
 			commit: vi.fn(),
@@ -704,7 +709,7 @@ describe("getEnvironmentDetails", () => {
 			getProcessesWithOutput: vi.fn(() => [process]),
 			cleanCompletedProcessQueue: vi.fn(),
 		}
-		vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([terminal as never])
+		vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([withSharedProcessOrigin(terminal) as never])
 		const result = await getEnvironmentDetails(mockAlphaTask as Task, true, mockState, { includeTransient: false })
 		expect(result).toContain("build")
 		expect(process.captureUnretrievedOutput).not.toHaveBeenCalled()
@@ -736,7 +741,7 @@ describe("getEnvironmentDetails", () => {
 			getProcessesWithOutput: () => (isSettled ? [process] : []),
 			cleanCompletedProcessQueue: vi.fn(),
 		}
-		vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([terminal as never])
+		vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([withSharedProcessOrigin(terminal) as never])
 		const sessionId = commandSessionRegistry.register(mockAlphaTask as Task, process)
 		try {
 			const environment = await getEnvironmentDetails(mockAlphaTask as Task)
@@ -752,6 +757,62 @@ describe("getEnvironmentDetails", () => {
 		}
 	})
 
+	it.each(["released", "reassigned"])(
+		"keeps prior command context task-owned after a terminal is %s",
+		async (state) => {
+			class BufferedProcess extends ExecaTerminalProcess {
+				constructor(terminal: ExecaTerminal, command: string, output: string) {
+					super(terminal)
+					this.command = command
+					this.fullOutput = output
+				}
+			}
+
+			const originalTask = mockAlphaTask as Task
+			const nextTask = { ...mockAlphaTask, taskId: "next-task" } as Task
+			const terminal = new ExecaTerminal(1, mockCwd)
+			vi.mocked(TerminalRegistry.getTerminals).mockImplementation((busy) =>
+				busy === terminal.busy ? [terminal] : [],
+			)
+
+			terminal.taskId = originalTask.taskId
+			const original = new BufferedProcess(terminal, "echo original-command", "original unread output")
+			terminal.process = original
+			original.executionId = "original-execution"
+			const sessionId = commandSessionRegistry.register(originalTask, original)
+			terminal.shellExecutionComplete({ exitCode: 0 })
+			original.emit("completed")
+			await original.finalizeOutput()
+			expect(commandSessionRegistry.resolve(originalTask, sessionId)?.process).toBe(original)
+			expect(await getEnvironmentDetails(originalTask)).not.toContain("original unread output")
+
+			commandSessionRegistry.releaseForTask(originalTask)
+			terminal.taskId = undefined
+			if (state === "reassigned") {
+				terminal.taskId = nextTask.taskId
+				vi.spyOn(terminal, "getCurrentWorkingDirectory").mockReturnValue("/next-workspace")
+				terminal.process = new BufferedProcess(terminal, "echo next-command", "next unread output")
+				terminal.busy = true
+			}
+
+			const next = await captureEnvironmentDetails(nextTask)
+			expect(next.details).not.toContain("original-command")
+			expect(next.details).not.toContain("original unread output")
+			if (state === "reassigned") {
+				expect(next.details).toContain("next-command")
+				expect(next.details).toContain("next unread output")
+			}
+			next.commit()
+			expect(original.hasUnretrievedOutput()).toBe(true)
+
+			const recovered = await getEnvironmentDetails(originalTask)
+			expect(recovered).toContain(`Working Directory: \`${mockCwd}\`\nCommand: \`echo original-command\``)
+			expect(recovered).toContain("original unread output")
+			expect(recovered).not.toContain("next-command")
+			expect(recovered).not.toContain("next unread output")
+		},
+	)
+
 	it("releases reserved output when a later synchronous capture fails", async () => {
 		const receipt = { output: "A", commit: vi.fn(), release: vi.fn() }
 		const terminal = {
@@ -763,7 +824,7 @@ describe("getEnvironmentDetails", () => {
 			getProcessesWithOutput: () => [],
 			cleanCompletedProcessQueue: vi.fn(),
 		}
-		vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([terminal as never])
+		vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([withSharedProcessOrigin(terminal) as never])
 		vi.mocked(mockAlphaTask.fileContextTracker!.captureRecentlyModifiedFiles).mockImplementation(() => {
 			throw new Error("capture failed")
 		})
@@ -799,7 +860,7 @@ describe("getEnvironmentDetails", () => {
 				terminal.process = process
 				return terminal
 			})
-			vi.mocked(TerminalRegistry.getBackgroundTerminals).mockReturnValue(terminals as never)
+			vi.mocked(TerminalRegistry.getTerminals).mockReturnValue(terminals.map(withSharedProcessOrigin) as never)
 			let delivered = false
 			for (let step = 0; step < (continuing ? 33 : 1); step++) {
 				if (resetEvery > 0 && step % resetEvery === 0) context.reset()

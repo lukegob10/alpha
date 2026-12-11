@@ -60,9 +60,12 @@ export class CodeIndexServiceFactory {
 	 * @param embedder The embedder instance to validate
 	 * @returns Promise resolving to validation result
 	 */
-	public async validateEmbedder(embedder: IEmbedder): Promise<{ valid: boolean; error?: string }> {
+	public async validateEmbedder(
+		embedder: IEmbedder,
+		signal?: AbortSignal,
+	): Promise<{ valid: boolean; error?: string }> {
 		try {
-			return await embedder.validateConfiguration()
+			return await embedder.validateConfiguration(signal)
 		} catch (error) {
 			// If validation throws an exception, preserve the original error message
 			return {

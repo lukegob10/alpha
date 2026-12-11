@@ -77,8 +77,11 @@ export class Terminal extends BaseTerminal {
 	private waitForShellIntegration(
 		process: TerminalProcess,
 		timeoutMs: number,
-	): Promise<"ready" | "timeout" | "settled"> {
+	): Promise<"ready" | "timeout" | "settled" | "closed"> {
 		if (process.isSettled || process.terminalClosedSignal.aborted) return Promise.resolve("settled")
+		// Admission can outlast the terminal. Its close event then predates this
+		// process, even though the host still exposes its old integration object.
+		if (this.isClosed()) return Promise.resolve("closed")
 		if (this.terminal.shellIntegration) return Promise.resolve("ready")
 
 		return new Promise((resolve, reject) => {
@@ -171,6 +174,7 @@ export class Terminal extends BaseTerminal {
 			const timeoutMs = Terminal.getShellIntegrationTimeout()
 			this.waitForShellIntegration(process, timeoutMs)
 				.then(async (readiness) => {
+					if (readiness === "closed") process.notifyTerminalClosed()
 					if (readiness === "settled" || process.isSettled || process.terminalClosedSignal.aborted) {
 						// Termination reports observer failures. The shell may still need its startup script.
 						await process.completionObservers?.catch(() => undefined)

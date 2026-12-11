@@ -6,13 +6,20 @@ import ignore from "ignore"
 import * as vscode from "vscode"
 import { AlphaIgnoreController } from "../../../../core/ignore/AlphaIgnoreController"
 import { listFiles } from "../../../glob/list-files"
-import type { CacheManager } from "../../cache-manager"
-import type { IEmbedder, IVectorStore } from "../../interfaces"
+import { CacheManager } from "../../cache-manager"
+import type { CodeIndexConfigManager } from "../../config-manager"
+import type { IEmbedder, IVectorStore, PointStruct } from "../../interfaces"
+import { CodeIndexOrchestrator } from "../../orchestrator"
+import { CodeIndexStateManager } from "../../state-manager"
+import { LanceDbVectorStore } from "../../vector-store/lancedb-client"
 import { FileWatcher } from "../file-watcher"
 import { codeParser } from "../parser"
 import { DirectoryScanner } from "../scanner"
 
 vi.mock("fs/promises", async () => vi.importActual("fs/promises"))
+vi.mock("../../../../i18n", () => ({
+	t: (key: string, options?: { errorMessage?: string }) => options?.errorMessage ?? key,
+}))
 vi.mock("../../../glob/list-files", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../../glob/list-files")>()),
 	listFiles: vi.fn(),
@@ -22,31 +29,156 @@ vi.mock("../../../../utils/path", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../../../utils/path")>()),
 	getWorkspacePathForContext: (directory: string) => directory,
 }))
-vi.mock("vscode", async (importOriginal) => ({
-	...(await importOriginal<typeof import("vscode")>()),
-	RelativePattern: class {},
-	EventEmitter: class {
-		event = () => ({ dispose() {} })
-		fire() {}
-		dispose() {}
-	},
-	workspace: {
-		getWorkspaceFolder: vi.fn(),
-		createFileSystemWatcher: () => ({
-			onDidCreate: () => ({ dispose() {} }),
-			onDidChange: () => ({ dispose() {} }),
-			onDidDelete: () => ({ dispose() {} }),
-			dispose() {},
-		}),
-		fs: {
-			readFile: vi.fn((uri: vscode.Uri) => fs.readFile(uri.fsPath)),
-			stat: vi.fn(async (uri: vscode.Uri) => {
-				const stats = await fs.stat(uri.fsPath)
-				return { type: 1, ctime: stats.ctimeMs, mtime: stats.mtimeMs, size: stats.size }
-			}),
+vi.mock("vscode", async (importOriginal) => {
+	const original = await importOriginal<typeof import("vscode")>()
+	return {
+		...original,
+		Uri: {
+			...original.Uri,
+			joinPath: (base: vscode.Uri, ...segments: string[]) =>
+				original.Uri.file(path.join(base.fsPath, ...segments)),
 		},
-	},
-}))
+		RelativePattern: class {},
+		EventEmitter: class {
+			event = () => ({ dispose() {} })
+			fire() {}
+			dispose() {}
+		},
+		workspace: {
+			workspaceFolders: [],
+			getWorkspaceFolder: vi.fn(),
+			createFileSystemWatcher: () => ({
+				onDidCreate: () => ({ dispose() {} }),
+				onDidChange: () => ({ dispose() {} }),
+				onDidDelete: () => ({ dispose() {} }),
+				dispose() {},
+			}),
+			fs: {
+				readFile: vi.fn((uri: vscode.Uri) => fs.readFile(uri.fsPath)),
+				stat: vi.fn(async (uri: vscode.Uri) => {
+					const stats = await fs.stat(uri.fsPath)
+					return { type: 1, ctime: stats.ctimeMs, mtime: stats.mtimeMs, size: stats.size }
+				}),
+			},
+		},
+	}
+})
+
+it("reopens a populated vector target without borrowing another target's file hashes", async () => {
+	const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-index-targets-"))
+	const workspace = path.join(fixture, "workspace")
+	const context = { globalStorageUri: vscode.Uri.file(path.join(fixture, "storage")) } as vscode.ExtensionContext
+	const config = { isFeatureConfigured: true } as CodeIndexConfigManager
+	const file = path.join(workspace, "state.ts")
+	const deleted = path.join(workspace, "deleted.ts")
+	const original = "export const originalIdentifier = 1"
+	const replacement = "export const replacementIdentifier = 2"
+	const embedder: IEmbedder = {
+		embedderInfo: { name: "vertex" },
+		validateConfiguration: async () => ({ valid: true }),
+		createEmbeddings: vi.fn(async (texts) => ({ embeddings: texts.map(() => [1, 0]) })),
+	}
+	const parseFile = vi.mocked(codeParser.parseFile)
+	parseFile.mockImplementation(async (filePath, options) => {
+		const content = options?.content ?? ""
+		const hash = options?.fileHash ?? ""
+		return [
+			{
+				file_path: filePath,
+				content,
+				start_line: 1,
+				end_line: 1,
+				startOffset: 0,
+				endOffset: content.length,
+				type: "code",
+				identifier: null,
+				fileHash: hash,
+				segmentHash: hash,
+			},
+		]
+	})
+	const folder = { uri: vscode.Uri.file(workspace), name: "fixture", index: 0 }
+	Object.assign(vscode.workspace, { workspaceFolders: [folder] })
+	vi.mocked(vscode.workspace.getWorkspaceFolder).mockReturnValue(folder)
+	const target = (directory: string): IVectorStore => {
+		const rows = new Map<string, PointStruct[]>()
+		let exists = false
+		const adapter = new LanceDbVectorStore(workspace, directory, 2, "same-model")
+		return {
+			getCacheIdentity: () => adapter.getCacheIdentity(),
+			async initialize() {
+				const created = !exists
+				exists = true
+				return created
+			},
+			clearCollection: async () => rows.clear(),
+			getPointsByFilePath: async (filePath) => rows.get(filePath) ?? [],
+			async replaceFilePoints(filePath, points) {
+				rows.set(filePath, points)
+			},
+			async deletePointsByFilePath(filePath) {
+				rows.delete(filePath)
+			},
+			deletePointsByMultipleFilePaths: vi.fn(),
+			deleteCollection: vi.fn(),
+			collectionExists: vi.fn(),
+			hasIndexedData: vi.fn(),
+			upsertPoints: vi.fn(),
+			search: vi.fn(),
+			markIndexingIncomplete: vi.fn(),
+			markIndexingComplete: vi.fn(),
+		}
+	}
+	const start = async (store: IVectorStore, paths: string[]) => {
+		vi.mocked(listFiles).mockResolvedValue([paths, false])
+		const cache = new CacheManager(context, workspace)
+		await cache.initialize()
+		const state = new CodeIndexStateManager()
+		const indexIgnore = ignore()
+		const scanner = new DirectoryScanner(embedder, store, codeParser, cache, indexIgnore, 60, 0)
+		const watcher = new FileWatcher(workspace, context, cache, embedder, store, indexIgnore)
+		const index = new CodeIndexOrchestrator(config, state, workspace, cache, store, scanner, watcher)
+		try {
+			await index.startIndexing()
+			const status = state.getCurrentStatus()
+			expect(status.systemStatus, status.message).toBe("Indexed")
+		} finally {
+			index.dispose()
+			state.dispose()
+		}
+	}
+	try {
+		const firstDirectory = path.join(fixture, "first")
+		const secondDirectory = path.join(fixture, "second")
+		await Promise.all([fs.mkdir(workspace), fs.mkdir(firstDirectory), fs.mkdir(secondDirectory)])
+		await fs.writeFile(file, original)
+		await fs.writeFile(deleted, "export const deletedIdentifier = 3")
+		const first = target(firstDirectory)
+		const second = target(secondDirectory)
+		await start(first, [file, deleted])
+		await start(second, [file, deleted])
+		for (const store of [first, second]) {
+			expect(await store.getPointsByFilePath(file)).toMatchObject([{ payload: { codeChunk: original } }])
+			expect(await store.getPointsByFilePath(deleted)).toHaveLength(1)
+		}
+
+		await fs.writeFile(file, replacement)
+		await fs.unlink(deleted)
+		await start(second, [file])
+		await start(first, [file])
+		expect(await first.getPointsByFilePath(file)).toMatchObject([{ payload: { codeChunk: replacement } }])
+		expect(await first.getPointsByFilePath(deleted)).toEqual([])
+
+		const embeddingCalls = vi.mocked(embedder.createEmbeddings).mock.calls.length
+		await start(first, [file])
+		expect(embedder.createEmbeddings).toHaveBeenCalledTimes(embeddingCalls)
+		expect(await fs.readdir(context.globalStorageUri.fsPath)).toHaveLength(1)
+	} finally {
+		Object.assign(vscode.workspace, { workspaceFolders: [] })
+		expect(path.dirname(path.resolve(fixture))).toBe(path.resolve(os.tmpdir()))
+		await fs.rm(fixture, { recursive: true, force: true, maxRetries: 3 })
+	}
+})
 
 describe.each(["initial scan", "incremental update"] as const)("%s workspace containment", (surface) => {
 	let fixture: string

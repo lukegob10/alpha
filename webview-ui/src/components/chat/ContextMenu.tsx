@@ -5,11 +5,11 @@ import { Settings } from "lucide-react"
 
 import { ContextMenuOptionType, ContextMenuQueryItem, isContextMenuOptionSelectable } from "@src/utils/context-mentions"
 import { removeLeadingNonAlphanumeric } from "@src/utils/removeLeadingNonAlphanumeric"
-import { vscode } from "@src/utils/vscode"
 
 interface ContextMenuProps {
 	id: string
 	onSelect: (type: ContextMenuOptionType, value?: string) => void
+	onManageSkills: () => void
 	searchQuery: string
 	onMouseDown: () => void
 	onMouseUp: () => void
@@ -21,6 +21,7 @@ interface ContextMenuProps {
 const ContextMenu: React.FC<ContextMenuProps> = ({
 	id,
 	onSelect,
+	onManageSkills,
 	searchQuery,
 	onMouseDown,
 	onMouseUp,
@@ -237,17 +238,6 @@ const ContextMenu: React.FC<ContextMenuProps> = ({
 		return getIconUrlByName(iconName, materialIconsBaseUri)
 	}
 
-	const handleSettingsClick = (e: React.MouseEvent) => {
-		// Prevent any default behavior
-		e.preventDefault()
-		// Manage the skills exposed by the slash menu.
-		vscode.postMessage({
-			type: "switchTab",
-			tab: "settings",
-			values: { section: "skills" },
-		})
-	}
-
 	return (
 		<div
 			style={{
@@ -260,10 +250,6 @@ const ContextMenu: React.FC<ContextMenuProps> = ({
 			onMouseDown={onMouseDown}
 			onMouseUp={onMouseUp}>
 			<div
-				id={id}
-				ref={menuRef}
-				role="listbox"
-				aria-label={t("chat:addContext")}
 				style={{
 					backgroundColor: "var(--vscode-dropdown-background)",
 					border: "1px solid var(--vscode-editorGroup-border)",
@@ -273,8 +259,7 @@ const ContextMenu: React.FC<ContextMenuProps> = ({
 					display: "flex",
 					flexDirection: "column",
 					maxHeight: "300px",
-					overflowY: "auto",
-					overflowX: "hidden",
+					overflow: "hidden",
 				}}>
 				{/* Skills exposed through slash invocation */}
 				{searchQuery === "/" && (
@@ -286,8 +271,9 @@ const ContextMenu: React.FC<ContextMenuProps> = ({
 							<p className="text-xs mt-0.5 -mb-1">{t("chat:slashSkills.description")}</p>
 						</div>
 						<button
-							className="mt-1 cursor-pointer"
-							onClick={handleSettingsClick}
+							type="button"
+							className="mt-1 cursor-pointer focus-visible:outline focus-visible:outline-vscode-focusBorder"
+							onClick={onManageSkills}
 							onMouseDown={(e) => {
 								e.stopPropagation()
 								e.preventDefault()
@@ -305,109 +291,121 @@ const ContextMenu: React.FC<ContextMenuProps> = ({
 						</button>
 					</div>
 				)}
-				{options.length > 0 ? (
-					options.map((option, index) => (
-						<div
-							key={`${option.type}-${option.value || index}`}
-							id={`${id}-option-${index}`}
-							data-option-index={index}
-							role={isContextMenuOptionSelectable(option) ? "option" : "presentation"}
-							aria-selected={isContextMenuOptionSelectable(option) ? index === selectedIndex : undefined}
-							onClick={() => isContextMenuOptionSelectable(option) && onSelect(option.type, option.value)}
-							style={{
-								padding:
-									option.type === ContextMenuOptionType.SectionHeader
-										? "16px 8px 4px 8px"
-										: "4px 8px",
-								cursor: isContextMenuOptionSelectable(option) ? "pointer" : "default",
-								color: "var(--vscode-dropdown-foreground)",
-								display: "flex",
-								alignItems: "center",
-								justifyContent: "space-between",
-								position: "relative",
-								...(option.type === ContextMenuOptionType.SectionHeader
-									? {
-											borderBottom: "1px solid var(--vscode-editorGroup-border)",
-											marginBottom: "2px",
-										}
-									: {}),
-								...(index === selectedIndex && isContextMenuOptionSelectable(option)
-									? {
-											backgroundColor: "var(--vscode-list-activeSelectionBackground)",
-											color: "var(--vscode-list-activeSelectionForeground)",
-										}
-									: {}),
-							}}
-							onMouseEnter={() => isContextMenuOptionSelectable(option) && setSelectedIndex(index)}>
+				<div
+					id={id}
+					ref={menuRef}
+					role="listbox"
+					aria-label={t("chat:addContext")}
+					tabIndex={-1}
+					className="min-h-0 overflow-y-auto overflow-x-hidden">
+					{options.length > 0 ? (
+						options.map((option, index) => (
 							<div
+								key={`${option.type}-${option.value || index}`}
+								id={`${id}-option-${index}`}
+								data-option-index={index}
+								role={isContextMenuOptionSelectable(option) ? "option" : "presentation"}
+								aria-selected={
+									isContextMenuOptionSelectable(option) ? index === selectedIndex : undefined
+								}
+								onClick={() =>
+									isContextMenuOptionSelectable(option) && onSelect(option.type, option.value)
+								}
 								style={{
+									padding:
+										option.type === ContextMenuOptionType.SectionHeader
+											? "16px 8px 4px 8px"
+											: "4px 8px",
+									cursor: isContextMenuOptionSelectable(option) ? "pointer" : "default",
+									color: "var(--vscode-dropdown-foreground)",
 									display: "flex",
 									alignItems: "center",
-									flex: 1,
-									minWidth: 0,
-									overflow: "hidden",
-									paddingTop: 0,
+									justifyContent: "space-between",
 									position: "relative",
-								}}>
-								{(option.type === ContextMenuOptionType.File ||
-									option.type === ContextMenuOptionType.Folder ||
-									option.type === ContextMenuOptionType.OpenedFile) && (
-									<img
-										src={getMaterialIconForOption(option)}
-										alt=""
-										aria-hidden="true"
-										style={{
-											marginRight: "6px",
-											flexShrink: 0,
-											width: "16px",
-											height: "16px",
-										}}
-									/>
-								)}
-								{option.type !== ContextMenuOptionType.Mode &&
-									option.type !== ContextMenuOptionType.Command &&
-									option.type !== ContextMenuOptionType.File &&
-									option.type !== ContextMenuOptionType.Folder &&
-									option.type !== ContextMenuOptionType.OpenedFile &&
-									option.type !== ContextMenuOptionType.SectionHeader &&
-									getIconForOption(option) && (
-										<i
-											className={`codicon codicon-${getIconForOption(option)}`}
+									...(option.type === ContextMenuOptionType.SectionHeader
+										? {
+												borderBottom: "1px solid var(--vscode-editorGroup-border)",
+												marginBottom: "2px",
+											}
+										: {}),
+									...(index === selectedIndex && isContextMenuOptionSelectable(option)
+										? {
+												backgroundColor: "var(--vscode-list-activeSelectionBackground)",
+												color: "var(--vscode-list-activeSelectionForeground)",
+											}
+										: {}),
+								}}
+								onMouseEnter={() => isContextMenuOptionSelectable(option) && setSelectedIndex(index)}>
+								<div
+									style={{
+										display: "flex",
+										alignItems: "center",
+										flex: 1,
+										minWidth: 0,
+										overflow: "hidden",
+										paddingTop: 0,
+										position: "relative",
+									}}>
+									{(option.type === ContextMenuOptionType.File ||
+										option.type === ContextMenuOptionType.Folder ||
+										option.type === ContextMenuOptionType.OpenedFile) && (
+										<img
+											src={getMaterialIconForOption(option)}
+											alt=""
+											aria-hidden="true"
 											style={{
 												marginRight: "6px",
 												flexShrink: 0,
-												fontSize: "14px",
-												marginTop: 0,
+												width: "16px",
+												height: "16px",
 											}}
 										/>
 									)}
-								{renderOptionContent(option)}
+									{option.type !== ContextMenuOptionType.Mode &&
+										option.type !== ContextMenuOptionType.Command &&
+										option.type !== ContextMenuOptionType.File &&
+										option.type !== ContextMenuOptionType.Folder &&
+										option.type !== ContextMenuOptionType.OpenedFile &&
+										option.type !== ContextMenuOptionType.SectionHeader &&
+										getIconForOption(option) && (
+											<i
+												className={`codicon codicon-${getIconForOption(option)}`}
+												style={{
+													marginRight: "6px",
+													flexShrink: 0,
+													fontSize: "14px",
+													marginTop: 0,
+												}}
+											/>
+										)}
+									{renderOptionContent(option)}
+								</div>
+								{(option.type === ContextMenuOptionType.File ||
+									option.type === ContextMenuOptionType.Folder ||
+									option.type === ContextMenuOptionType.Git ||
+									option.type === ContextMenuOptionType.Ticket) &&
+									!option.value && (
+										<i
+											className="codicon codicon-chevron-right"
+											style={{ fontSize: "10px", flexShrink: 0, marginLeft: 8 }}
+										/>
+									)}
 							</div>
-							{(option.type === ContextMenuOptionType.File ||
-								option.type === ContextMenuOptionType.Folder ||
-								option.type === ContextMenuOptionType.Git ||
-								option.type === ContextMenuOptionType.Ticket) &&
-								!option.value && (
-									<i
-										className="codicon codicon-chevron-right"
-										style={{ fontSize: "10px", flexShrink: 0, marginLeft: 8 }}
-									/>
-								)}
+						))
+					) : (
+						<div
+							style={{
+								padding: "4px",
+								display: "flex",
+								alignItems: "center",
+								justifyContent: "center",
+								color: "var(--vscode-foreground)",
+								opacity: 0.7,
+							}}>
+							<span>{t("chat:contextMenu.noResults")}</span>
 						</div>
-					))
-				) : (
-					<div
-						style={{
-							padding: "4px",
-							display: "flex",
-							alignItems: "center",
-							justifyContent: "center",
-							color: "var(--vscode-foreground)",
-							opacity: 0.7,
-						}}>
-						<span>{t("chat:contextMenu.noResults")}</span>
-					</div>
-				)}
+					)}
+				</div>
 			</div>
 		</div>
 	)

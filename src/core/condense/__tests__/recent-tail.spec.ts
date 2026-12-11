@@ -791,6 +791,111 @@ describe("budgeted truncation and cancellation", () => {
 		expect(result.newContextTokensAfterTruncation).toBeLessThanOrEqual(result.targetContextTokens!)
 	})
 
+	it("keeps the initial task and intervening human steering across repeated sliding windows", async () => {
+		const provider = new SummaryProvider()
+		const initial: ApiMessage = {
+			role: "user",
+			input_origin: "human",
+			content: "<user_message>Fix A.</user_message>",
+		}
+		const steer = "<user_message>Also verify B.</user_message>"
+		const newest: ApiMessage = {
+			role: "user",
+			input_origin: "human",
+			content: "<user_message>Also check C.</user_message>",
+		}
+		const messages: ApiMessage[] = [
+			initial,
+			{ role: "assistant", content: "Working on A." },
+			{ role: "user", content: "Read data" },
+			{ role: "assistant", content: [{ type: "tool_use", id: "r", name: "read_file", input: {} }] },
+			{
+				role: "user",
+				input_origin: "human",
+				queued_message_ids: ["b"],
+				content: [
+					{ type: "tool_result", tool_use_id: "r", content: "OLD_TOOL_OUTPUT".repeat(4000) },
+					{ type: "text", text: steer },
+				],
+			},
+			{ role: "assistant", content: "Reading" },
+			{ role: "user", input_origin: "agent", content: "<user_message>AGENT_DATA</user_message>" },
+			{ role: "assistant", content: "Working".repeat(2000) },
+			newest,
+		]
+		const truncate = (history: ApiMessage[]) =>
+			manageContext({
+				...options(history, provider),
+				totalTokens: 19000,
+				contextWindow: 3000,
+				maxTokens: 1000,
+				autoCondenseContext: false,
+				autoCondenseContextPercent: 50,
+			})
+		const result = await truncate(messages)
+		expect(result.status).toBe("reduced")
+		const check = (history: ApiMessage[]) => {
+			const active = getEffectiveApiHistory(JSON.parse(JSON.stringify(history)))
+			expect(active[0]).toEqual(initial)
+			expect(active.filter((message) => JSON.stringify(message.content).includes(steer))).toEqual([
+				expect.objectContaining({
+					input_origin: "human",
+					queued_message_ids: ["b"],
+					content: [{ type: "text", text: steer }],
+				}),
+			])
+			expect(JSON.stringify(active)).not.toMatch(/OLD_TOOL_OUTPUT|AGENT_DATA/)
+			expect(hasToolCallResultIntegrity(active)).toBe(true)
+		}
+		check(result.messages)
+		expect(getEffectiveApiHistory(result.messages).at(-1)).toEqual(newest)
+		const again = await truncate([
+			...result.messages,
+			{ role: "assistant", content: "More work".repeat(2000) },
+			{ role: "user", content: "<user_message>Finish.</user_message>", input_origin: "human" },
+		])
+		expect(again.status).toBe("reduced")
+		check(again.messages)
+		expect(JSON.stringify(getEffectiveApiHistory(again.messages))).toContain("Also check C.")
+		const rewound = cleanupAfterTruncation(
+			again.messages.filter((message) => message.truncationId !== again.truncationId),
+		)
+		expect(getEffectiveApiHistory(rewound).slice(0, -2)).toEqual(getEffectiveApiHistory(result.messages))
+		expect(again.newContextTokensAfterTruncation).toBeLessThanOrEqual(again.targetContextTokens!)
+		expect(cleanupAfterTruncation(result.messages.filter((message) => !message.isTruncationMarker))).toEqual(
+			messages,
+		)
+		expect(provider.requests).toHaveLength(0)
+	})
+
+	it("reports exhaustion when an evicted batch of human instructions cannot be carried", async () => {
+		const messages: ApiMessage[] = [
+			{ role: "user", content: "Fix A" },
+			{ role: "assistant", content: "Working." },
+			{
+				role: "user",
+				input_origin: "human",
+				content: [
+					{ type: "text", text: `<user_message>${"Also check B. ".repeat(900)}</user_message>` },
+					{ type: "text", text: "<user_message>Also check C.</user_message>" },
+				],
+			},
+			{ role: "assistant", content: "Earlier work.".repeat(5000) },
+			{ role: "user", content: "<user_message>Continue.</user_message>", input_origin: "human" },
+		]
+		const result = await manageContext({
+			...options(messages),
+			totalTokens: 19000,
+			contextWindow: 3000,
+			maxTokens: 1000,
+			autoCondenseContext: false,
+			autoCondenseContextPercent: 50,
+		})
+		expect(result.status).toBe("exhausted")
+		expect(result.messages).toBe(messages)
+		expect(result.truncationId).toBeUndefined()
+	})
+
 	it("fits an exact recent transaction when the provider reused an older closed call ID", async () => {
 		const provider = new SummaryProvider()
 		const messages: ApiMessage[] = [

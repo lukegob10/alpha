@@ -5,7 +5,8 @@ import { ToolRegistry } from "../ToolRegistry"
 import { readCommandOutputTool } from "../ReadCommandOutputTool"
 import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import type { AlphaTerminalProcess } from "../../../integrations/terminal/types"
-import type { Task } from "../../task/Task"
+import { Task } from "../../task/Task"
+import { WorkspaceMutationCancelledError, WorkspaceMutationGate } from "../../task/WorkspaceMutationGate"
 import type { ToolUse } from "../../../shared/tools"
 
 function harness() {
@@ -27,13 +28,14 @@ function harness() {
 		executionId: "execution",
 		status: "running",
 	}
+	const runWorkspaceMutation = vi.fn(
+		(_task: Task, _label: string, run: () => Promise<void>, _options?: { admissionSignal?: AbortSignal }) => run(),
+	)
 	const task = {
 		taskId: "task",
 		getCommandExecutionEvidence: () => [commandEvidence],
 		providerRef: {
-			deref: () => ({
-				runWorkspaceMutation: async (_task: unknown, _name: string, run: () => Promise<void>) => run(),
-			}),
+			deref: () => ({ runWorkspaceMutation }),
 		},
 	} as unknown as Task
 	const callbacks = {
@@ -42,7 +44,7 @@ function harness() {
 		handleError: vi.fn(),
 		setResultMetadata: vi.fn(),
 	}
-	return { process, terminal, task, callbacks, commandEvidence }
+	return { process, terminal, task, callbacks, commandEvidence, runWorkspaceMutation }
 }
 
 afterEach(() => {
@@ -517,6 +519,118 @@ it.each(["released", "reused"] as const)(
 	},
 )
 
+it("retains the advertised handle when a command exits during delivery of a running poll", async () => {
+	vi.useFakeTimers()
+	const { task, callbacks, process, terminal, commandEvidence } = harness()
+	const sessionId = commandSessionRegistry.register(task, process)
+	const poll = () =>
+		new ToolRegistry().resolve("write_stdin")!.execute({
+			task,
+			callbacks,
+			call: {
+				type: "tool_use",
+				id: "exit-during-delivery",
+				name: "write_stdin",
+				params: {},
+				partial: false,
+				nativeArgs: { session_id: sessionId },
+			},
+		})
+	callbacks.pushToolResult.mockImplementationOnce(() => {
+		queueMicrotask(() => {
+			process.isSettled = true
+			terminal.running = false
+			commandEvidence.status = "succeeded"
+			commandEvidence.exitCode = 0
+			process.emit("completed", "")
+		})
+	})
+
+	const first = poll()
+	await vi.advanceTimersByTimeAsync(5_000)
+	await first
+	expect(callbacks.pushToolResult).toHaveBeenLastCalledWith(
+		expect.stringContaining(`Process running with session ID ${sessionId}`),
+	)
+	await poll()
+	expect(callbacks.handleError).not.toHaveBeenCalled()
+	expect(callbacks.pushToolResult).toHaveBeenLastCalledWith(expect.stringContaining("Process exited with code 0"))
+	expect(commandSessionRegistry.resolve(task, sessionId)).toBeUndefined()
+})
+
+it("delivers the retained output and exit after the task's bounded command history rolls over", async () => {
+	const { callbacks, process, terminal } = harness()
+	const task: Task = Object.assign(Object.create(Task.prototype), {
+		taskId: terminal.taskId,
+		commandExecutionEvidence: new Map(),
+		providerRef: { deref: () => undefined },
+		getTaskToolDenialReason: () => undefined,
+	})
+	task.beginCommandExecution("launch", "execution")
+	task.markCommandExecutionBackgrounded("launch", "execution")
+	const sessionId = commandSessionRegistry.register(task, process)
+	process.isSettled = true
+	terminal.running = false
+	task.completeCommandExecution("launch", { exitCode: 7 }, "execution")
+	let unread = "final diagnostic"
+	process.hasUnretrievedOutput = () => unread.length > 0
+	vi.mocked(process.captureUnretrievedOutput).mockImplementation(() => ({
+		output: unread,
+		commit: () => {
+			unread = ""
+		},
+		release: () => undefined,
+	}))
+	for (let index = 0; index < 128; index++) {
+		const id = `inspection-${index}`
+		await task.recordCommandInspectionResult({
+			toolCallId: id,
+			executionId: id,
+			status: "succeeded",
+			exitCode: 0,
+			startedAt: 1,
+			completedAt: 2,
+		})
+	}
+	const history = task.getCommandExecutionEvidence()
+	expect(history).toHaveLength(128)
+	expect(history.some((item) => item.executionId === process.executionId)).toBe(false)
+
+	await new ToolRegistry().resolve("write_stdin")!.execute({
+		task,
+		callbacks,
+		call: {
+			type: "tool_use",
+			id: "after-rollover",
+			name: "write_stdin",
+			params: {},
+			partial: false,
+			nativeArgs: { session_id: sessionId },
+		},
+	})
+	expect(callbacks.handleError).not.toHaveBeenCalled()
+	expect(callbacks.pushToolResult).toHaveBeenCalledWith(expect.stringContaining("Process exited with code 7"))
+	expect(callbacks.pushToolResult).toHaveBeenCalledWith(expect.stringContaining("final diagnostic"))
+	expect(commandSessionRegistry.resolve(task, sessionId)).toBeUndefined()
+})
+
+it("bounds settled history after overlapping sessions reuse one provider call ID", () => {
+	const task: Task = Object.assign(Object.create(Task.prototype), {
+		commandExecutionEvidence: new Map(),
+	})
+	for (let index = 0; index < 130; index++) {
+		task.beginCommandExecution("reused", `physical-${index}`)
+		task.markCommandExecutionBackgrounded("reused", `physical-${index}`)
+	}
+	expect(task.getCommandExecutionEvidence()).toHaveLength(130)
+	for (let index = 129; index >= 0; index--) {
+		task.completeCommandExecution("reused", { exitCode: 0 }, `physical-${index}`)
+	}
+	const history = task.getCommandExecutionEvidence()
+	expect(history).toHaveLength(128)
+	expect(history.every((item) => item.status === "succeeded")).toBe(true)
+})
+
 it.each(
 	(["before control", "during approval", "inside mutation gate"] as const).flatMap((phase) =>
 		[
@@ -630,6 +744,57 @@ it("rejects input to a settled session without a confirmed exit before approval"
 		expect.objectContaining({ message: "Command is no longer running" }),
 	)
 	expect(process.writeInput).not.toHaveBeenCalled()
+})
+
+it("cancels queued write_stdin while the preceding workspace mutation still owns the gate", async () => {
+	vi.useFakeTimers()
+	const { task, callbacks, process, terminal, runWorkspaceMutation } = harness()
+	const gate = new WorkspaceMutationGate()
+	let releasePredecessor!: () => void
+	const predecessorBarrier = new Promise<void>((resolve) => (releasePredecessor = resolve))
+	const predecessor = gate.run("sibling", "workspace edit", () => predecessorBarrier)
+	let notifyQueued!: () => void
+	const queued = new Promise<void>((resolve) => (notifyQueued = resolve))
+	runWorkspaceMutation.mockImplementation((owner, label, run, options) => {
+		const pending = gate.run(owner.taskId, label, run, undefined, options?.admissionSignal)
+		notifyQueued()
+		return pending
+	})
+
+	const controller = new AbortController()
+	const sessionId = commandSessionRegistry.register(task, process)
+	let failure: unknown
+	const writing = new ToolRegistry()
+		.resolve("write_stdin")!
+		.execute({
+			task,
+			call: {
+				type: "tool_use",
+				id: "queued-input",
+				name: "write_stdin",
+				params: {},
+				partial: false,
+				nativeArgs: { session_id: sessionId, chars: "yes\n" },
+			},
+			callbacks: { ...callbacks, signal: controller.signal },
+		})
+		.catch((error: unknown) => {
+			failure = error
+		})
+	try {
+		await queued
+		controller.abort(new Error("Steering interrupted input"))
+		await vi.advanceTimersByTimeAsync(0)
+		expect(failure).toBeInstanceOf(WorkspaceMutationCancelledError)
+	} finally {
+		releasePredecessor()
+		await Promise.all([predecessor, writing])
+	}
+	expect(callbacks.handleError).not.toHaveBeenCalled()
+	expect(process.writeInput).not.toHaveBeenCalled()
+	expect(process.abort).not.toHaveBeenCalled()
+	expect(terminal.running).toBe(true)
+	expect(commandSessionRegistry.resolve(task, sessionId)?.process).toBe(process)
 })
 
 it.each([undefined, null])("rejects missing input %s even after a confirmed exit", async (input) => {

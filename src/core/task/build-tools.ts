@@ -33,11 +33,7 @@ import { buildTaskToolSurface as captureTaskToolSurface, type TaskToolSurface } 
 import { canonicalizeToolName, ToolRegistry, type ToolRegistryOptions, type TaskReadGrant } from "../tools/ToolRegistry"
 import { isToolAllowed, type ToolPolicyInput, type ToolPolicySnapshot } from "../agent/ToolPolicy"
 import { digestValue } from "../agent/StepContext"
-import {
-	isExplicitIndependentTaskRequest,
-	isExplicitThreadForkRequest,
-	isStandaloneFreshChatRequest,
-} from "../agent/independentTaskAuthorization"
+import { getChatHandoffIntent, isExplicitThreadForkRequest } from "../agent/independentTaskAuthorization"
 import { toolNamesReferencedInHistory } from "../agent/lookupToolCatalog"
 import { hasBrowserInteractionIntent } from "../agent/requestWorkClass"
 import type { ApiMessage } from "../task-persistence/apiMessages"
@@ -152,7 +148,7 @@ const AGENT_LIFECYCLE_TOOLS = new Set(["list_agents", "wait_agent", "send_messag
 const CHILD_SCOPED_AGENT_TOOLS = new Set(["spawn_agent", "list_provider_profiles", ...AGENT_LIFECYCLE_TOOLS])
 
 // Bump when native schemas or provider projection rules change. Dynamic schemas are fingerprinted below.
-const TOOL_CATALOG_SCHEMA_VERSION = 23
+const TOOL_CATALOG_SCHEMA_VERSION = 24
 
 const ASYNC_USER_INPUT_CATALOG_NAMES = new Set(["request_user_input_async", "send_user_message_async"])
 
@@ -416,12 +412,10 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 				: []),
 		]),
 	)!
+	const handoff = getChatHandoffIntent(options.userRequestText)
 	const allowIndependentTaskCreation =
-		!diagnosticSession &&
-		taskKind === "primary" &&
-		crossTaskRole !== "none" &&
-		isExplicitIndependentTaskRequest(options.userRequestText)
-	const preferFreshChat = allowIndependentTaskCreation && isStandaloneFreshChatRequest(options.userRequestText)
+		!diagnosticSession && taskKind === "primary" && crossTaskRole !== "none" && handoff.createThread
+	const suppressSpawnAgent = allowIndependentTaskCreation && !handoff.delegateHere
 	const allowIndependentTaskFork =
 		!diagnosticSession &&
 		taskKind === "primary" &&
@@ -431,7 +425,7 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		(name) => includeAllToolsWithRestrictions === true && historyContainsToolName(options.discoveryHistory, name),
 	)
 
-	const codeIndexManager = diagnosticSession
+	const codeIndexManager = diagnosticSession || !cwd.trim()
 		? undefined
 		: await (async () => {
 				const { CodeIndexManager } = await awaitCatalogInput(
@@ -460,6 +454,7 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		options.signal?.throwIfAborted()
 	}
 	// All live reads precede this synchronous capture. No await may split key construction from its factory.
+	const codeIndexSearchAvailable = codeIndexManager?.isSearchAvailable === true
 	const mcpHub = diagnosticSession ? undefined : provider.getMcpHub()
 	const servers = diagnosticSession
 		? []
@@ -513,7 +508,7 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 				enableAgentLifecycleTools,
 				crossTaskRole,
 				allowIndependentTaskCreation,
-				preferFreshChat,
+				suppressSpawnAgent,
 				allowIndependentTaskFork,
 				legacyCrossTaskToolNames,
 				namedAgentTypes,
@@ -538,11 +533,7 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 				legacyDiscoverToolsInHistory: historyContainsToolName(options.discoveryHistory, "discover_tools"),
 				availableBrowserToolNames,
 				allowBrowserPageListing,
-				codeIndex: [
-					codeIndexManager?.isFeatureEnabled,
-					codeIndexManager?.isFeatureConfigured,
-					codeIndexManager?.isInitialized,
-				],
+				codeIndexSearchAvailable,
 				servers: serverState(servers, mcpHub, cache),
 				customTools: customTools.map(({ definition, schema }) => ({
 					schema,
@@ -629,7 +620,7 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 						mode,
 						customModes,
 						experiments,
-						codeIndexManager,
+						codeIndexSearchAvailable,
 						filterSettings,
 						mcpHub,
 					)
@@ -655,11 +646,16 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		const callableMcpServers = servers.filter(
 			(server) => !mcpHub?.getServerCatalogRevision || mcpHub.getServerCatalogRevision(server) !== undefined,
 		)
-		const mcpTools = buildMcpServerTools(
-			includeAllToolsWithRestrictions ? servers : callableMcpServers,
-			includeAllToolsWithRestrictions,
-		)
-		const connectedMcpTools = includeAllToolsWithRestrictions ? buildMcpServerTools(callableMcpServers) : mcpTools
+		const connectedMcpTools = buildMcpServerTools(callableMcpServers)
+		let mcpTools = connectedMcpTools
+		if (includeAllToolsWithRestrictions) {
+			// Codex's tool_catalog.rs (2026-11-21) binds callable names to the same declaration the model sees.
+			// Preserve Alpha's replay declarations while giving the ready binding precedence on collisions.
+			const callableSchemas = new Map(connectedMcpTools.map((schema) => [getToolName(schema), schema]))
+			mcpTools = buildMcpServerTools(servers, true).map(
+				(schema) => callableSchemas.get(getToolName(schema)) ?? schema,
+			)
+		}
 		const filteredMcpTools = disabledTools.includes("use_mcp_tool")
 			? []
 			: filterMcpToolsForMode(connectedMcpTools, mode, customModes, experiments)
@@ -671,8 +667,8 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		// authority: a lookup or skill can require an authorized follow-up edit.
 		const filteredTools = [...filteredNativeTools, ...filteredMcpTools, ...nativeCustomTools].filter((tool) => {
 			const name = canonicalizeToolName(getToolName(tool))
-			// A standalone request for an independent chat has its own lifecycle.
-			return (!preferFreshChat || name !== "spawn_agent") && (!taskAllowedNames || taskAllowedNames.has(name))
+			// Keep independent chat handoffs from falling back to managed delegation.
+			return (!suppressSpawnAgent || name !== "spawn_agent") && (!taskAllowedNames || taskAllowedNames.has(name))
 		})
 		const nativeNames = new Set(taskNativeTools.map((tool) => canonicalizeToolName(getToolName(tool))))
 		const disabledNames = new Set(disabledTools.map(canonicalizeToolName))
@@ -692,7 +688,7 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		const withDiscoverySources = (tool: OpenAI.Chat.ChatCompletionTool) =>
 			canDiscover && getToolName(tool) === "tool_search" ? discoverySchema : tool
 		const capturedNativeTools = taskNativeTools.map(withDiscoverySources)
-		const mcpCapture = captureMcpAvailability(provider, servers, mcpHub, connectedMcpTools)
+		const mcpCapture = captureMcpAvailability(provider, callableMcpServers, mcpHub, connectedMcpTools)
 		const registry = new ToolRegistry({
 			nativeTools: capturedNativeTools,
 			supportsImages,

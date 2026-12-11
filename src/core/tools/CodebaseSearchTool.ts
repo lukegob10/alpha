@@ -1,6 +1,5 @@
 import { Task } from "../task/Task"
 import { CodeIndexManager } from "../../services/code-index/manager"
-import { getWorkspacePath } from "../../utils/path"
 import { formatResponse } from "../prompts/responses"
 import { t } from "../../i18n"
 import type { CodebaseSearchResult } from "@alpha-code/types"
@@ -21,9 +20,9 @@ export class CodebaseSearchTool extends BaseTool<"codebase_search"> {
 		const { query, path: directoryPrefix } = params
 		callbacks.signal?.throwIfAborted()
 
-		const workspacePath = task.cwd && task.cwd.trim() !== "" ? task.cwd : getWorkspacePath()
+		const workspacePath = task.cwd
 
-		if (!workspacePath) {
+		if (!workspacePath?.trim()) {
 			await handleError("codebase_search", new Error("Could not determine workspace path."))
 			return
 		}
@@ -62,13 +61,6 @@ export class CodebaseSearchTool extends BaseTool<"codebase_search"> {
 
 			if (!manager) {
 				throw new Error("CodeIndexManager is not available.")
-			}
-
-			if (!manager.isFeatureEnabled) {
-				throw new Error("Code Indexing is disabled in the settings.")
-			}
-			if (!manager.isFeatureConfigured) {
-				throw new Error(t("embeddings:searchNotConfigured"))
 			}
 
 			const search = await manager.searchIndexWithDiagnostics(query, directoryPrefix, callbacks.signal)
