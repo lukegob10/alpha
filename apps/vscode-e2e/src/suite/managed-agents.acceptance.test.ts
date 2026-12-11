@@ -1145,6 +1145,9 @@ suite("Managed-agent deterministic Extension Host acceptance", function () {
 			scriptedAI.releaseInterrupt()
 
 			const nestedChangeSet = await waitForConflictedChangeSet(groups, outerTaskId, NESTED_OBJECTIVE)
+			// Hold the review input before measuring the dock so its attention banner
+			// cannot resize the transcript during the menu's layout assertions.
+			const nestedReviewAskTs = await waitForReviewBoundary(provider, outerTaskId)
 			if (renderedUi) {
 				await waitFor(() => scriptedAI.heldDiscardTaskId === discardTaskId, { timeout: 30000 })
 				const heldSibling = provider.getLiveTask(discardTaskId)
@@ -1172,9 +1175,6 @@ suite("Managed-agent deterministic Extension Host acceptance", function () {
 				}
 				scriptedAI.releaseDiscard()
 			}
-			// A transient production safe boundary can expose Apply before the next
-			// model request. Admit the fixture question before publishing its scope.
-			const nestedReviewAskTs = await waitForReviewBoundary(provider, outerTaskId)
 			await resolveConcurrentEdit(nestedTaskId)
 			await waitForAvailableCapability(provider, nestedChangeSet, "apply")
 			if (renderedUi) {
