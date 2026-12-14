@@ -260,6 +260,55 @@ describe("bounded context recovery policy", () => {
 		},
 	)
 
+	it.each([false, true])(
+		"charges only the additional cost of an exact user step (oversized=%s)",
+		async (oversized) => {
+			const instruction = `<user_message>${"y".repeat(190)}</user_message>`
+			const messages: ApiMessage[] = [
+				{ role: "user", content: "task" },
+				{ role: "assistant", content: "okay" },
+				{ role: "user", content: "old" },
+				{ role: "assistant", content: "x".repeat(700) },
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: instruction },
+						{ type: "text", text: "z".repeat(oversized ? 100 : 20) },
+					],
+				},
+				{ role: "assistant", content: "a".repeat(75) },
+				{ role: "user", content: "now" },
+			]
+			const result = await manageContext({
+				messages,
+				totalTokens: 2000,
+				contextWindow: 1000,
+				maxTokens: 100,
+				apiHandler: createCountingHandler(),
+				autoCondenseContext: false,
+				autoCondenseContextPercent: 50,
+				systemPrompt: "System",
+				taskId: "user-budget",
+			})
+			expect(result.status).toBe("reduced")
+			const visible = getEffectiveApiHistory(result.messages).filter((message) => !message.isTruncationMarker)
+			expect(visible).toEqual([
+				...messages.slice(0, 2),
+				...(oversized
+					? [
+							{
+								role: "user",
+								content: [{ type: "text", text: instruction }],
+								condenseCopyParent: result.truncationId,
+							},
+						]
+					: messages.slice(4, 6)),
+				messages[6],
+			])
+			expect(result.newContextTokensAfterTruncation).toBeLessThanOrEqual(result.targetContextTokens!)
+		},
+	)
+
 	it("truncates projected mixed records while preserving the saved tool receipts on rewind", async () => {
 		const mixed = (text: string): ApiMessage => ({
 			role: "user",
@@ -301,6 +350,28 @@ describe("bounded context recovery policy", () => {
 			condenseModule.cleanupAfterTruncation(result.messages.filter((message) => !message.isTruncationMarker)),
 		).toEqual(before)
 		expect(messages).toEqual(before)
+
+		const reloaded: ApiMessage[] = JSON.parse(JSON.stringify(result.messages))
+		const resumed = await manageContext({
+			messages: [
+				...reloaded,
+				{ role: "assistant", content: "x".repeat(1500) },
+				{ role: "user", content: "Follow up" },
+			],
+			totalTokens: 2000,
+			contextWindow: 1000,
+			maxTokens: 100,
+			apiHandler: createCountingHandler(),
+			autoCondenseContext: true,
+			autoCondenseContextPercent: 100,
+			systemPrompt: "System",
+			taskId: "projected-history",
+		})
+		expect(resumed.status).toBe("reduced")
+		expect(resumed.messages).toContainEqual({
+			...messages[4],
+			condenseParent: resumed.condenseId,
+		})
 	})
 
 	it.each([false, true])("keeps tool pairs together and preserves unread mail (sampled=%s)", async (sampled) => {

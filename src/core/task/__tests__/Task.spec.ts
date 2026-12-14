@@ -31,6 +31,7 @@ import { ApiStreamChunk } from "../../../api/transform/stream"
 import { maybeRemoveImageBlocks } from "../../../api/transform/image-cleaning"
 import { convertToOpenAiMessages } from "../../../api/transform/openai-format"
 import { convertToR1Format } from "../../../api/transform/r1-format"
+import { OpenAiHandler } from "../../../api/providers/openai"
 import { mergeConsecutiveApiMessages } from "../mergeConsecutiveApiMessages"
 import { invalidateOpaqueProviderStateReplay } from "../../task-persistence/providerStateScope"
 import { invalidPersistedApiMessages } from "../../task-persistence/validatePersistedApiMessages"
@@ -1230,6 +1231,73 @@ describe("Alpha", () => {
 				expect(convertToOpenAiMessages(projectedImage.filter((entry) => "role" in entry))[0].role).toBe("user")
 			})
 
+			it.each([false, true])(
+				"round-trips fresh R1 tool reasoning after reload (streaming=%s)",
+				async (streaming) => {
+					const apiConfiguration: ProviderSettings = {
+						...mockApiConfig,
+						openAiModelId: "deepseek-flash",
+						openAiR1FormatEnabled: true,
+						openAiStreamingEnabled: streaming,
+					}
+					const task = new Task({ provider: mockProvider, apiConfiguration, startTask: false })
+					const handler = new OpenAiHandler(apiConfiguration)
+					task.api = handler
+					task["saveApiConversationHistory"] = vi.fn().mockResolvedValue(true)
+					const call = { type: "function", id: "read", function: { name: "read_file", arguments: "{}" } }
+					const message = { reasoning_content: "First second", content: null, tool_calls: [call] }
+					const delta = { reasoning_content: "second", tool_calls: [{ ...call, index: 0 }] }
+					const create = vi
+						.fn()
+						.mockResolvedValueOnce(
+							streaming
+								? [
+										{ choices: [{ delta: { reasoning: "Display only. " } }] },
+										{ choices: [{ delta: { reasoning_content: "First " } }] },
+										{ choices: [{ delta, finish_reason: "tool_calls" }] },
+									]
+								: { choices: [{ message, finish_reason: "tool_calls" }] },
+						)
+					Reflect.set(handler, "client", { chat: { completions: { create } } })
+					let reasoning = ""
+					for await (const chunk of handler.createMessage("", [])) {
+						if (chunk.type === "reasoning") reasoning += chunk.text
+					}
+					expect(reasoning).toBe(streaming ? "Display only. First second" : "First second")
+					await task["addToApiConversationHistory"](
+						{
+							role: "assistant",
+							content: [{ type: "tool_use", id: "read", name: "read_file", input: {} }],
+						},
+						reasoning,
+					)
+					const history: ApiMessage[] = JSON.parse(JSON.stringify(task.apiConversationHistory))
+					history.push({
+						role: "user",
+						content: [{ type: "tool_result", tool_use_id: "read", content: "Done" }],
+					})
+					expect(invalidPersistedApiMessages(history)).toBeUndefined()
+					const project = async (messages: ApiMessage[]) => {
+						const cleaned = task["buildCleanConversationHistory"](messages).filter(
+							(entry) => "role" in entry,
+						)
+						const stop = { finish_reason: "stop", message: { content: "Done" }, delta: { content: "Done" } }
+						create.mockResolvedValueOnce(streaming ? [{ choices: [stop] }] : { choices: [stop] })
+						for await (const _chunk of handler.createMessage("", cleaned)) {
+							// Capture the next request after the task restores its history.
+						}
+						return create.mock.calls.at(-1)?.[0].messages.slice(-2)
+					}
+					expect(await project(history)).toEqual([
+						{ role: "assistant", ...message },
+						{ role: "tool", tool_call_id: "read", content: "Done" },
+					])
+					expect(handler.getR1ReasoningContent()).toBeUndefined()
+					const [revoked] = await project(invalidateOpaqueProviderStateReplay(history))
+					expect(revoked).not.toHaveProperty("reasoning_content")
+				},
+			)
+
 			it("replays saved R1 reasoning only for its verified assistant route after reload", () => {
 				const task = new Task({ provider: mockProvider, apiConfiguration: mockApiConfig, startTask: false })
 				const modelId = "deepseek-reasoner"
@@ -1265,6 +1333,7 @@ describe("Alpha", () => {
 					expect.objectContaining({ role: "assistant", reasoning_content: source.reasoning_content }),
 					{ role: "tool", tool_call_id: "read", content: "Done" },
 				])
+				expect(project({ ...source, reasoning_content: "" })[0]).toHaveProperty("reasoning_content", "")
 				expect(project({ ...source, provider_state_scope: undefined })[0]).not.toHaveProperty(
 					"reasoning_content",
 				)

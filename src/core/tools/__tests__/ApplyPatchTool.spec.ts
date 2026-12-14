@@ -1648,6 +1648,27 @@ describe("ApplyPatchTool deletion protection", () => {
 		},
 	)
 
+	it.each([
+		["parent first", "*** Add File: out\n+file\n*** Add File: out/nested/child.txt\n+child"],
+		["child first", "*** Add File: out/child.txt\n+child\n*** Add File: out\n+file"],
+		[
+			"move destination",
+			"*** Update File: target.txt\n*** Move to: out\n@@\n approved content\n*** Add File: out/child.txt\n+child",
+		],
+	])("rejects a file required as a directory before approval (%s)", async (_, operations) => {
+		await new ApplyPatchTool().execute({ patch: `*** Begin Patch\n${operations}\n*** End Patch` }, task, callbacks)
+
+		expect(callbacks.askApproval).not.toHaveBeenCalled()
+		expect(callbacks.handleError).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ message: expect.stringContaining("'out' to be both a file and a directory") }),
+		)
+		expect(mockedFs.writeFile).not.toHaveBeenCalled()
+		expect(mockedFs.rename).not.toHaveBeenCalled()
+		expect(await realFs.readdir(directory)).toEqual(["target.txt"])
+		expect(await realFs.readFile(target, "utf8")).toBe("approved content\n")
+	})
+
 	it("rejects separate hunks for hard links to the same file", async () => {
 		const alias = path.join(directory, "second-name.txt")
 		await realFs.link(target, alias)
@@ -1814,6 +1835,46 @@ describe("ApplyPatchTool deletion protection", () => {
 				expect(await realFs.readdir(directory)).toEqual(["target.txt"])
 				expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "cancelled" })
 			}
+		},
+	)
+
+	it.each(["delete", "move"])(
+		"retains the %s recovery path when task abort prevents notification",
+		async (operation) => {
+			const isMove = operation === "move"
+			const movePatch = [
+				"*** Begin Patch",
+				"*** Update File: target.txt",
+				"*** Move to: moved.txt",
+				"@@",
+				"-approved content",
+				"+new",
+				"*** Add File: later.txt",
+				"+later",
+				"*** End Patch",
+			].join("\n")
+			let capturedPath = ""
+			mockedFs.writeFile.mockImplementation(realFs.writeFile)
+			mockedFs.rename.mockImplementation(async (source, destination) => {
+				await realFs.rename(source, destination)
+				if (String(source) !== target) return
+				capturedPath = String(destination)
+				await realFs.writeFile(target, "another editor save\n")
+				task.abort = true
+			})
+			vi.mocked(task.say).mockRejectedValue(new Error("[Task#say] task aborted"))
+
+			await new ApplyPatchTool().execute({ patch: isMove ? movePatch : patch }, task, callbacks)
+
+			expect(await realFs.readFile(target, "utf8")).toBe("another editor save\n")
+			expect(await realFs.readFile(capturedPath, "utf8")).toBe("approved content\n")
+			if (isMove) expect(await realFs.readFile(path.join(directory, "moved.txt"), "utf8")).toBe("new\n")
+			expect(callbacks.pushToolResult).toHaveBeenCalledOnce()
+			const [result, later] = JSON.parse(callbacks.pushToolResult.mock.calls[0][0]).files
+			expect(result.reason).toContain(JSON.stringify(capturedPath).slice(1, -1))
+			expect(result.status).toBe(isMove ? "applied" : "error")
+			if (isMove) expect(later).toMatchObject({ path: "later.txt", status: "skipped" })
+			expect(callbacks.setResultMetadata).toHaveBeenCalledExactlyOnceWith({ status: "error" })
 		},
 	)
 

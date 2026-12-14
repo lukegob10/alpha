@@ -82,6 +82,7 @@
 		"missingExpectedFileState": "Missing expected file state before opening the diff preview"
 	},
 	"applyPatch": {
+		"fileDirectoryConflict": "The patch requires '{{path}}' to be both a file and a directory.",
 		"removalRecovery": "The file being removed is preserved at '{{path}}'. Review it alongside the current workspace file before retrying.",
 		"noOperations": "No file operations found in patch.",
 		"previewBusy": "Patch preview workers are busy. Retry after the current previews finish.",

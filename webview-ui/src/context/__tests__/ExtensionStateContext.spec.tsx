@@ -1725,6 +1725,31 @@ describe("mergeExtensionState", () => {
 			)
 			expect(compactParentIdentity.alphaMessages).toBe(parentMessages)
 
+			// A lifecycle tick can select the cached chat while the switch shell awaits reasoning.
+			const selection = {
+				currentTaskId: "parent",
+				currentView: { type: "task", taskId: "parent" } as const,
+				taskNavigationGeneration: 3,
+			}
+			const restored = mergeExtensionState(childState, { ...selection, taskStateSeq: 4 }, transcriptCache)
+			const delayedShell = mergeExtensionState(
+				restored,
+				{ ...selection, taskStateSeq: 3, alphaMessages: [], alphaMessagesSeq: 4 },
+				transcriptCache,
+			)
+			expect(delayedShell.alphaMessages).toBe(parentMessages)
+			expect(delayedShell.alphaMessagesRevision).toBe(10)
+			expect(delayedShell.taskStateSeq).toBe(4)
+			const authoritativeEmpty = mergeExtensionState(delayedShell, {
+				...selection,
+				taskStateSeq: 3,
+				alphaMessages: [],
+				alphaMessagesSeq: 5,
+				alphaMessagesRevision: 11,
+			})
+			expect(authoritativeEmpty.alphaMessages).toEqual([])
+			expect(authoritativeEmpty.alphaMessagesRevision).toBe(11)
+
 			const staleParentIdentity = mergeExtensionState(
 				childState,
 				{

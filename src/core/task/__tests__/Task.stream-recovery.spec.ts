@@ -656,9 +656,7 @@ describe("Task recovery through provider adapters", () => {
 		{ message: "Maximum context length exceeded.", code: undefined, recoverable: true },
 		{ message: "Unsupported parameter.", code: "invalid_request_error", recoverable: false },
 	])("classifies a ChatGPT HTTP 400 for context recovery ($message)", async ({ message, code, recoverable }) => {
-		const scope = nock("https://api.openai.com")
-			.post("/v1/responses")
-			.reply(400, { error: { message, code } })
+		const scope = nock("https://api.openai.com").post("/v1/responses").reply(400, { error: { message, code } })
 		if (recoverable) scope.post("/v1/responses").reply(200, nativeAnswer, { "Content-Type": "text/event-stream" })
 		const fixture = await harness(
 			async function* () {},
@@ -2846,6 +2844,106 @@ describe("Task real captured request ownership", () => {
 			}
 		},
 	)
+
+	it("admits steering once while the original settings read is still pending", async () => {
+		const fixture = await harness(async function* () {
+			yield { type: "text", text: "Completed with the updated input." }
+			yield createApiStreamOutcome({ status: "completed", semanticOutputObserved: true })
+		})
+		const entered = deferred()
+		const release = deferred()
+		const readState = fixture.provider.getState
+		vi.spyOn(fixture.provider, "getState").mockImplementationOnce(async () => {
+			entered.resolve()
+			await release.promise
+			return readState()
+		})
+		const running = fixture.run()
+		try {
+			await entered.promise
+			await fixture.task.steerUserMessage("Use the updated direction.")
+			await running
+			expect(fixture.createMessage).toHaveBeenCalledOnce()
+			const userMessages = (await fixture.history()).filter((message) => message.role === "user")
+			expect(userMessages.map(({ content }) => JSON.stringify(content))).toEqual([
+				expect.stringContaining("Finish the answer safely."),
+				expect.stringContaining("Use the updated direction."),
+			])
+		} finally {
+			release.resolve()
+		}
+	})
+
+	it("expires a retry while skill discovery is still pending", async () => {
+		const entered = deferred()
+		const release = deferred()
+		const fixture = await harness(
+			() => {
+				throw transportFailure()
+			},
+			{ maxElapsedMs: 5_000 },
+		)
+		vi.spyOn(fixture.provider, "getSkillsManager")
+			.mockResolvedValueOnce(undefined)
+			.mockImplementationOnce(async () => {
+				entered.resolve()
+				await release.promise
+				return undefined
+			})
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+		try {
+			const running = fixture.task.runAgentRequests([{ type: "text", text: "Start a request." }])
+			expect(await Promise.race([entered.promise.then(() => true), running.then(() => false)])).toBe(true)
+			await vi.advanceTimersByTimeAsync(5_000)
+			expect(await running).toMatchObject({
+				status: "exhausted",
+				error: { timeoutScope: "retry_deadline" },
+			})
+			expect(fixture.createMessage).toHaveBeenCalledOnce()
+		} finally {
+			release.resolve()
+			vi.useRealTimers()
+		}
+	})
+
+	it("prevents late provider dispatch when startup times out during prompt preparation", async () => {
+		const fixture = await harness(
+			async function* () {
+				yield { type: "text", text: "No request should have been admitted." }
+			},
+			{ maxAttempts: 1 },
+		)
+		const entered = deferred()
+		const release = deferred()
+		vi.mocked(fixture.hooks.getSystemPrompt).mockImplementationOnce(async () => {
+			entered.resolve()
+			await release.promise
+			return fixture.live.prompt
+		})
+		const attempts = vi.spyOn(fixture.task, "attemptApiRequest")
+		const timeout = vi.mocked(getApiRequestTimeout)
+		const originalTimeout = timeout.getMockImplementation()!
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+		timeout.mockReturnValue(1_000)
+		try {
+			const running = fixture.task.runAgentRequests([{ type: "text", text: "Start a request." }])
+			await entered.promise
+			expect(fixture.task.currentRequestAbortController).toBeUndefined()
+			await vi.advanceTimersByTimeAsync(1_000)
+			expect(await running).toMatchObject({ status: "exhausted" })
+			release.resolve()
+			// Join generator cleanup behind the outstanding next(), even for a late prompt.
+			const attempt = attempts.mock.results[0]
+			if (attempt.type !== "return") throw new Error("Expected a provider stream")
+			await attempt.value.return(undefined)
+			expect(fixture.createMessage).not.toHaveBeenCalled()
+			expect(fixture.task["currentAgentStep"]).toBeUndefined()
+		} finally {
+			release.resolve()
+			timeout.mockImplementation(originalTimeout)
+			vi.useRealTimers()
+		}
+	})
 
 	it.each(["deadline exhaustion", "replacement"] as const)(
 		"settles a real held lifecycle preflight after %s without inventing a new owner",

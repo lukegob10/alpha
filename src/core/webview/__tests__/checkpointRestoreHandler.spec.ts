@@ -7,6 +7,10 @@ import pWaitFor from "p-wait-for"
 import * as vscode from "vscode"
 
 // Mock dependencies
+const getCheckpointService = vi.hoisted(() =>
+	vi.fn<(task: { abort: boolean }) => Promise<{ isInitialized: boolean } | undefined>>(),
+)
+vi.mock("../../checkpoints", () => ({ getCheckpointService }))
 vi.mock("../../task-persistence", () => ({
 	saveTaskMessages: vi.fn(),
 }))
@@ -35,6 +39,7 @@ describe("checkpointRestoreHandler", () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks()
+		getCheckpointService.mockResolvedValue({ isInitialized: true })
 
 		// Setup mock Alpha instance
 		mockAlphaTask = {
@@ -86,6 +91,63 @@ describe("checkpointRestoreHandler", () => {
 	})
 
 	describe("handleCheckpointRestoreOperation", () => {
+		const restoreMessage = (operation: "edit" | "delete") =>
+			handleCheckpointRestoreOperation({
+				provider: mockProvider,
+				currentAlpha: mockAlphaTask,
+				messageTs: 3,
+				messageIndex: 2,
+				checkpoint: { hash: "abc123" },
+				operation,
+				editData: { editedContent: "Replacement", apiConversationHistoryIndex: 2 },
+			})
+
+		it.each(["delete", "edit"] as const)(
+			"initializes a cold checkpoint before stopping for %s",
+			async (operation) => {
+				const hydration = barrier()
+				mockAlphaTask.historyHydrationReady = hydration.promise
+				let initialized = false
+				getCheckpointService.mockImplementationOnce(async (task) => {
+					await hydration.promise
+					if (task.abort) return undefined
+					initialized = true
+					return { isInitialized: true }
+				})
+				mockAlphaTask.checkpointRestore.mockImplementation(() => initialized)
+				const restore = restoreMessage(operation)
+				hydration.resolve()
+				await restore
+				expect(getCheckpointService).toHaveBeenCalledWith(mockAlphaTask)
+				expect(mockAlphaTask.abortTask).toHaveBeenCalledOnce()
+				expect(mockAlphaTask.checkpointRestore).toHaveBeenCalledOnce()
+				expect(mockProvider.createTaskWithHistoryItem).toHaveBeenCalledOnce()
+			},
+		)
+
+		it.each(["delete", "edit"] as const)(
+			"does not stop a replaced task after %s checkpoint initialization",
+			async (operation) => {
+				getCheckpointService.mockImplementationOnce(async () => {
+					installReplacement()
+					return { isInitialized: true }
+				})
+				await expect(restoreMessage(operation)).rejects.toThrow("The task changed")
+				expect(mockAlphaTask.abortTask).not.toHaveBeenCalled()
+				expect(mockProvider.runWorkspaceMutation).not.toHaveBeenCalled()
+			},
+		)
+
+		it.each(["delete", "edit"] as const)(
+			"leaves the task running if %s initialization fails",
+			async (operation) => {
+				getCheckpointService.mockResolvedValueOnce(undefined)
+				await expect(restoreMessage(operation)).rejects.toThrow("The checkpoint is no longer available")
+				expect(mockAlphaTask.abortTask).not.toHaveBeenCalled()
+				expect(mockProvider.runWorkspaceMutation).not.toHaveBeenCalled()
+			},
+		)
+
 		it.each([false, true])("restarts a borrowed task through its owner (with checkpoint: %s)", async (restore) => {
 			const resumeWithEditedMessage = vi.fn()
 			const replacement = { taskId: mockAlphaTask.taskId, resumeWithEditedMessage }

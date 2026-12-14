@@ -564,10 +564,27 @@ export class GoalController {
 				this.touch(goal)
 				return goal
 			})
-			if (pending.steeringGeneration !== this.steeringGeneration || !this.boundaryAllows(boundary)) {
-				return undefined
+			if (!admitted) return undefined
+			let accepted = false
+			try {
+				accepted = pending.steeringGeneration === this.steeringGeneration && this.boundaryAllows(boundary)
+				return accepted ? this.project(admitted) : undefined
+			} finally {
+				// Steering can win while the atomic write settles. Undo only this unused
+				// slot, preserving concurrent usage and any newer host control decision.
+				if (!accepted) {
+					await this.options.store.transact(({ goal }) => {
+						if (
+							goal?.goalId !== pending.goalId ||
+							goal.controlVersion !== pending.controlVersion ||
+							goal.continuationCount !== pending.continuationCount + 1
+						)
+							return
+						goal.continuationCount = pending.continuationCount
+						this.touch(goal)
+					})
+				}
 			}
-			return this.project(admitted)
 		})
 	}
 }

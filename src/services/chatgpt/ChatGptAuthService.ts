@@ -62,6 +62,7 @@ interface SignInAttempt {
 	operation: Promise<ChatGptAuthStatus>
 	accountId?: string
 	superseded?: boolean
+	revocationConfirmed?: boolean
 }
 
 export interface ChatGptAuthDependencies {
@@ -773,7 +774,7 @@ export class ChatGptAuthService {
 				throw authError("ChatGPT registration did not return the expected client identity.")
 			}
 			attempt.accountId = clientId
-			// Let an admitted exchange finish so sign-out can revoke the returned credentials.
+			// Let an admitted exchange finish so cancellation can revoke the returned credentials.
 			const result = await this.request(TOKEN_ENDPOINT, {
 				method: "POST",
 				headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -794,25 +795,32 @@ export class ChatGptAuthService {
 			await this.refreshes.get(clientId)?.catch(() => undefined)
 			const catalogSession = await this.credentialTransaction(async () => {
 				if (attempt.superseded) return
+				// As in Codex 91a93b32 login/server.rs, claim the callback at the storage boundary.
+				// Alpha also revokes late exchanges without making them usable by another window.
+				if (signal.aborted) {
+					const current = this.saved.accounts.find(({ id }) => id === clientId)?.tokens
+					if (!current || !sameSecret(current.refreshToken, tokens.refreshToken)) {
+						attempt.revocationConfirmed = await this.revoke(account)
+					}
+					return
+				}
 				let committedSession: AbortSignal | undefined
 				await this.commit(
 					(saved) => ({
 						...saved,
 						accounts: [...saved.accounts.filter(({ id }) => id !== account.id), account],
-						activeId: signal.aborted ? saved.activeId : account.id,
+						activeId: account.id,
 					}),
 					() => {
-						// A late result may be kept for revocation only while its registration has no newer commit.
+						// A superseded callback must not revoke a newer login for the same registration.
 						for (const earlier of this.signInAttempts) {
 							if (earlier === attempt) break
 							if (earlier.accountId === clientId) earlier.superseded = true
 						}
 						this.pendingRotations.delete(clientId)
-						if (!signal.aborted) {
-							this.disconnectedAccounts.delete(clientId)
-							this.resetSession()
-							committedSession = this.session.signal
-						}
+						this.disconnectedAccounts.delete(clientId)
+						this.resetSession()
+						committedSession = this.session.signal
 					},
 				)
 				return committedSession
@@ -1108,6 +1116,7 @@ export class ChatGptAuthService {
 		let confirmed = true
 		try {
 			await Promise.allSettled(attempts.map(({ operation }) => operation))
+			confirmed = attempts.every((attempt) => attempt.revocationConfirmed !== false)
 			const ids = new Set([accountId, ...attempts.map(({ accountId }) => accountId)])
 			for (const id of ids) if (id) await this.refreshes.get(id)?.catch(() => undefined)
 			await this.credentialTransaction(async () => {

@@ -181,7 +181,10 @@ export class CodeIndexSearchService {
 				? (result) => {
 						activeSignal.throwIfAborted()
 						return validatedSource
-							? withIndexingCancellation(validatedSource.accept(result, prefix), activeSignal)
+							? withIndexingCancellation(
+									validatedSource.accept(result, prefix, activeSignal),
+									activeSignal,
+								)
 							: Promise.resolve(false)
 					}
 				: undefined,

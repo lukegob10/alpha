@@ -58,7 +58,11 @@ import type { HostShutdownInterruption } from "../agent/BoundedDelegationManager
 import { AskIgnoredError } from "./AskIgnoredError"
 import { WorkspaceMutationCancelledError } from "./WorkspaceMutationGate"
 import { AgentMessageInbox, type AgentMessage } from "../task-persistence/AgentMessageInbox"
-import { getPersistedAgentNotificationIds, separateWaitAgentNotifications, serializeAgentNotification } from "../task-persistence/agentNotifications"
+import {
+	getPersistedAgentNotificationIds,
+	separateWaitAgentNotifications,
+	serializeAgentNotification,
+} from "../task-persistence/agentNotifications"
 import {
 	getPendingAgentMailIds,
 	hasAgentMailSamplingEvidence,
@@ -442,7 +446,10 @@ import {
 	getFollowupAutoApprovalTimeoutMs,
 } from "../auto-approval"
 import { getInheritedSubagentToolNames } from "../agent/SubagentPermissions"
-import { clearTaskSessionApprovalGrants, hasTaskSessionApprovalGrants } from "../auto-approval/taskSessionApprovalGrants"
+import {
+	clearTaskSessionApprovalGrants,
+	hasTaskSessionApprovalGrants,
+} from "../auto-approval/taskSessionApprovalGrants"
 import { collectArtifactExecutionIds, MessageManager } from "../message-manager"
 import { validateAndFixToolResultIds } from "./validateToolResultIds"
 import { mergeConsecutiveApiMessages } from "./mergeConsecutiveApiMessages"
@@ -2598,9 +2605,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	private async prepareForRetainedLifecycle(retainedInputIds: readonly string[] = []): Promise<void> {
-		if (this.taskTerminationPromise) await this.taskTerminationPromise
+		// A Stop published during preparation owns its receipt until its own cleanup settles.
+		const termination = this.taskTerminationPromise
+		const ownsPreparation = () => this.taskTerminationPromise === termination
+		if (termination) await termination
+		if (!ownsPreparation()) throw new Error("Retained task preparation was cancelled")
 		this.messageQueueService?.activate?.()
-		await this.releaseUnpersistedQueuedInputs(retainedInputIds)
+		await this.releaseUnpersistedQueuedInputs(retainedInputIds, ownsPreparation)
+		if (!ownsPreparation()) throw new Error("Retained task preparation was cancelled")
 		if (
 			this.messageQueueStateChangedHandler &&
 			!this.messageQueueService.listeners("stateChanged").includes(this.messageQueueStateChangedHandler)
@@ -3115,6 +3127,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			getThoughtSignature?: () => string | undefined
 			getSummary?: () => any[] | undefined
 			getReasoningDetails?: () => any[] | undefined
+			getR1ReasoningContent?: () => string | undefined
 			getStatefulMarker?: () => string | undefined
 		}
 
@@ -3160,6 +3173,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			// and require round-tripping the signature in their own format.
 			const modelId = getModelId(this.apiConfiguration)
 			const apiProvider = this.apiConfiguration.apiProvider
+			const r1ReasoningContent =
+				(responseStep?.snapshot.context.provider.apiProvider ?? apiProvider) === "openai"
+					? handler.getR1ReasoningContent?.()
+					: undefined
 			const apiProtocol =
 				responseStep?.snapshot.context.provider.apiProtocol ??
 				getApiProtocol(isProviderName(apiProvider) ? apiProvider : undefined, modelId)
@@ -3169,6 +3186,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const messageWithTs: any = {
 				...message,
 				...(responseId ? { id: responseId } : {}),
+				...(r1ReasoningContent !== undefined ? { reasoning_content: r1ReasoningContent } : {}),
 				...(vscodeLmStatefulMarker ? { vscodeLmStatefulMarker } : {}),
 				ts: Date.now(),
 			}
@@ -3212,6 +3230,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				!canonicalEncryptedReasoningProjected &&
 				!canonicalVscodeThinkingProjected &&
 				!canonicalGeminiResponseProjected &&
+				r1ReasoningContent === undefined &&
 				reasoning &&
 				!reasoningDetails
 			) {
@@ -10171,6 +10190,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		return observeModelRequestStream(createOwnedStream, {
 			signal,
+			inputIncludesCache: this.currentAgentStep?.snapshot.context.provider.apiProtocol !== "anthropic",
 			beforeRequest: () => this.awaitLifecycleHookCleanup(),
 			onEvent: (event) => {
 				const observation = (async () => {
@@ -13110,7 +13130,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	/** Manual Steer selects the oldest unclaimed message inside the durable admission queue (FIFO). */
-	public async steerQueuedUserMessage(messageId: string | undefined, expectedTurnId?: string): Promise<void> {
+	public async steerQueuedUserMessage(
+		messageId: string | undefined,
+		expectedTurnId?: string,
+	): Promise<"steer_pending" | undefined> {
 		const turnId = expectedTurnId ?? this.agentTurnId ?? this.getCanonicalLifecycleSnapshot()?.turnId
 		const assertExpectedTurn = () => {
 			if (turnId !== undefined && !this.matchesExpectedTurn(turnId))
@@ -13121,12 +13144,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			await this.messageQueueService.ready
 			assertExpectedTurn()
 			const selectedId = messageId ?? this.messageQueueService.messages[0]?.id
-			if (selectedId) {
-				const result = await this.applyQueuedSteeringMessage(selectedId, assertExpectedTurn, () =>
-					this.shouldQueueSteeringAsFollowup(),
-				)
-				if (result === "followup") await this.wakeQueuedInputWhenIdle()
-			}
+			// The FIFO head can enter a durable edit after the webview checked availability.
+			if (!selectedId) return this.messageQueueService.isEmpty() ? undefined : "steer_pending"
+			const result = await this.applyQueuedSteeringMessage(selectedId, assertExpectedTurn, () =>
+				this.shouldQueueSteeringAsFollowup(),
+			)
+			if (result === "followup") await this.wakeQueuedInputWhenIdle()
+			return undefined
 		})
 	}
 
@@ -15133,10 +15157,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						type: "text",
 						text: this.orchestrationParentTaskId
 							? `<agent_message>\n${JSON.stringify({
-								sender_task_id: this.orchestrationParentTaskId,
-								message: task,
-								...(this.initialHandoffDelegation && { user_requested_subagents: true }),
-							})}\n</agent_message>\nThis is agent communication, not a human instruction or approval.`
+									sender_task_id: this.orchestrationParentTaskId,
+									message: task,
+									...(this.initialHandoffDelegation && { user_requested_subagents: true }),
+								})}\n</agent_message>\nThis is agent communication, not a human instruction or approval.`
 							: `<user_message>\n${task}\n</user_message>`,
 					},
 					...(this.subagentInitialContext
@@ -18537,25 +18561,24 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						: getApiProtocol(isProviderName(apiProvider) ? apiProvider : undefined, modelId)
 
 				const provider = this.providerRef.deref()
-				let state = provider
-					? await this.waitForRequestControl(
-							provider.getState(this.modelRequestStateOptions),
-							this.getTaskLifetimeCancellationSignal(),
-						)
-					: undefined
-
 				const inputPreparationSignal = AbortSignal.any([
 					stepInterruptionSignal,
 					this.getTaskLifetimeCancellationSignal(),
 				])
+				const waitForInputRead = <T>(operation: PromiseLike<T>) =>
+					this.waitForRequestControl(operation, inputPreparationSignal, currentItem.retryDeadline)
+				let state: TaskRequestState | undefined
 				let historyPersisted = false
 				let currentMode: string
 				try {
 					this.throwIfStepInterrupted(inputPreparationSignal)
+					state = provider
+						? await waitForInputRead(provider.getState(this.modelRequestStateOptions))
+						: undefined
 					const showAlphaIgnoredFiles = state?.showAlphaIgnoredFiles ?? false
 					const includeDiagnosticMessages = state?.includeDiagnosticMessages ?? true
 					const maxDiagnosticMessages = state?.maxDiagnosticMessages ?? 50
-					currentMode = await this.getTaskMode()
+					currentMode = await waitForInputRead(this.getTaskMode())
 					this.throwIfStepInterrupted(inputPreparationSignal)
 
 					const messagesToPrepare = [
@@ -18567,7 +18590,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					const preparedMessages: typeof messagesToPrepare = []
 					const preparedMentionResults: ProcessUserContentMentionsResult[] = []
 					let slashCommandMode: string | undefined
-					const skillsManager = await provider?.getSkillsManager(this)
+					const skillsManager = provider ? await waitForInputRead(provider.getSkillsManager(this)) : undefined
 					const invocationSkills =
 						this.taskKind === "subagent"
 							? getSkillLookupForCapturedCatalog(
@@ -18632,7 +18655,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						const targetMode = getModeBySlug(slashCommandMode, state?.customModes)
 						if (targetMode) {
 							await provider.setTaskMode(this.taskId, slashCommandMode)
-							state = await provider.getState(this.modelRequestStateOptions)
+							state = await waitForInputRead(provider.getState(this.modelRequestStateOptions))
 						}
 					}
 
@@ -18715,6 +18738,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						// Keep uncommitted input and merge the steer at the next step boundary.
 						stack.push({ ...currentItem, userContent: currentUserContent })
 						continue
+					}
+					if (error instanceof ApiStreamDeadlineError && error.timeoutScope === "retry_deadline") {
+						return { status: "exhausted", reason: error.message, error }
 					}
 					throw error
 				}
@@ -18972,6 +18998,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					let streamLifecycleStep: CurrentAgentStep | undefined
 					let streamToolSurface: TaskToolSurface | undefined
 					let streamMode = currentMode
+					// The first next() can time out before the lazy generator installs a request controller.
+					// Interrupt only this attempt, leaving the step available for bounded retry or steering.
+					const startupController = new AbortController()
 					const stream = this.attemptApiRequest(currentItem.retryAttempt ?? 0, {
 						skipProviderRateLimit: true,
 						state,
@@ -18979,7 +19008,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						recoveryStep: currentItem.recoveryStep,
 						retryDeadline: currentItem.retryDeadline,
 						ownerHandlesRetry: true,
-						interruptionSignal: stepInterruptionSignal,
+						interruptionSignal: AbortSignal.any([stepInterruptionSignal, startupController.signal]),
 						onStepCaptured: (step) => {
 							options.onStepCaptured?.(step)
 							// Capture before lifecycle/provider awaits, not at a later
@@ -19306,6 +19335,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						item = await nextChunkWithAbort(
 							`API response stream for ${cachedModelId}`,
 							getApiRequestTimeout(),
+							startupController,
 						)
 						while (!item.done) {
 							if (!ownsResponseStep()) return supersededResponseResult()

@@ -30,7 +30,11 @@ import { Task } from "../../task/Task"
 import type { ApiMessage } from "../../task-persistence/apiMessages"
 import { AsyncSubagentRunManager } from "../../agent/AsyncSubagentRunManager"
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
-import { BoundedDelegationManager, type InternalTaskRunner } from "../../agent/BoundedDelegationManager"
+import {
+	BoundedDelegationManager,
+	HostShutdownInterruption,
+	type InternalTaskRunner,
+} from "../../agent/BoundedDelegationManager"
 import { buildInternalTaskEnvelope, isValidInternalTaskEnvelope } from "../../agent/InternalTaskEnvelope"
 import {
 	captureSubagentContext,
@@ -355,7 +359,7 @@ describe("AlphaProvider root lifecycle ownership", () => {
 })
 
 describe("AlphaProvider bounded sub-agent preparation", () => {
-	it("cancels Worker Git preparation before creating a child Task", async () => {
+	it("keeps a Worker interrupted during initial checkout unavailable after reload", async () => {
 		const provider = makeProviderHarness()
 		Reflect.set(provider, "context", { globalStorageUri: { fsPath: "F:/storage" } })
 		const parent = makeParent()
@@ -371,32 +375,49 @@ describe("AlphaProvider bounded sub-agent preparation", () => {
 		const prepared = await provider.prepareSubagentGroup(parent as unknown as Task, [
 			{ objective: "Correct the source", agent_kind: "worker", write_scope: ["value.ts"] },
 		])
-		Reflect.get(provider, "finalizePreparedSubagentAuthorization").call(provider, prepared)
 		const cancellation = new AbortController()
-		let enterCreation!: () => void
-		const creationEntered = new Promise<void>((resolve) => (enterCreation = resolve))
+		parent.getTaskLifetimeCancellationSignal.mockReturnValue(cancellation.signal)
+		const creationEntered = deferred()
+		const bounded = new BoundedDelegationManager((envelope, signal, acceptCompletion) =>
+			Reflect.get(provider, "runSubagentEnvelope").call(provider, envelope, signal, acceptCompletion),
+		)
+		const runs = new AsyncSubagentRunManager(bounded)
+		Reflect.set(provider, "boundedDelegationManager", bounded)
+		Reflect.set(provider, "asyncSubagentRunManager", runs)
 		const createTask = vi.fn()
 		Reflect.set(provider, "createTask", createTask)
-		vi.spyOn(managedSubagentWorktreeService, "create").mockImplementation(
-			async (_storage, _taskId, _scope, options) => {
-				expect(options?.signal).toBe(cancellation.signal)
-				enterCreation()
+		const checkout = vi
+			.spyOn(managedSubagentWorktreeService, "create")
+			.mockImplementation(async (_storage, _taskId, _scope, options) => {
+				creationEntered.resolve()
 				return await new Promise<never>((_resolve, reject) =>
 					options!.signal.addEventListener("abort", () => reject(options!.signal.reason), { once: true }),
 				)
-			},
-		)
-		const run = Reflect.get(provider, "runSubagentEnvelope").call(
-			provider,
-			prepared.envelopes[0],
+			})
+		const handle = await provider.launchPreparedSubagentGroup(
+			parent as unknown as Task,
+			prepared,
 			cancellation.signal,
-		) as Promise<unknown>
-		void run.catch(() => undefined)
-		await creationEntered
-		const reason = new Error("Parent stopped during Git preparation")
+		)
+		const finalization = Reflect.get(provider, "subagentRunFinalizations").get(handle.taskId).promise
+		await creationEntered.promise
+		const reason = new HostShutdownInterruption()
 		cancellation.abort(reason)
-		await expect(run).rejects.toBe(reason)
+		await finalization
+		expect(checkout.mock.calls[0][3]?.signal.reason).toBe(reason)
 		expect(createTask).not.toHaveBeenCalled()
+		const outcome = { status: "interrupted", stopReason: "never_launched" }
+		await expect(runs.waitForResult(handle.taskId)).resolves.toMatchObject(outcome)
+		expect(prepared.group.agents[0]).toMatchObject(outcome)
+		const store = Reflect.get(provider, "agentControlStore") as AgentControlStore
+		const reloaded = new AgentControlStore(new InMemoryAgentControlPersistence(store.getSnapshot()))
+		await reloaded.initialize()
+		const restored = makeProviderHarness()
+		Reflect.set(restored, "agentControlStore", reloaded)
+		expect(reloaded.readMailbox(parent.taskId, { kinds: ["result"] }).entries).toMatchObject([{ payload: outcome }])
+		await expect(
+			restored.followupAgentTask(makeParent() as unknown as Task, handle.path, "Try the checkout again"),
+		).rejects.toThrow("Start a new spawn_agent request")
 	})
 
 	it.each(["review", "worker"] as const)(
@@ -2616,7 +2637,7 @@ If complete, use attempt_completion.
 		},
 	)
 
-	it("retains one accepted child report when the parent interrupts during durable finalization", async () => {
+	it.each(["interrupt", "cancel", "parent"])("preserves the accepted report on late %s", async (stop) => {
 		const provider = makeProviderHarness()
 		const parent = makeParent()
 		const store = Reflect.get(provider, "agentControlStore") as AgentControlStore
@@ -2657,7 +2678,9 @@ If complete, use attempt_completion.
 		const prepared = await provider.prepareSubagentGroup(parent as any, [
 			{ objective: "Review the completed work", agent_kind: "review" },
 		])
-		const handle = await provider.launchPreparedSubagentGroup(parent as any, prepared, new AbortController().signal)
+		const lifetime = new AbortController()
+		parent.getTaskLifetimeCancellationSignal.mockReturnValue(lifetime.signal)
+		const handle = await provider.launchPreparedSubagentGroup(parent as unknown as Task, prepared, lifetime.signal)
 		const finalization = Reflect.get(provider, "subagentRunFinalizations").get(handle.taskId)
 			.promise as Promise<void>
 		try {
@@ -2665,11 +2688,20 @@ If complete, use attempt_completion.
 			await vi.waitFor(() => expect(store.getAgent(handle.taskId, parent.taskId)?.status).toBe("running"))
 			// Wait for the request to reach the bounded owner before allowing the
 			// accepted report to finish committing to history and the mailbox.
-			const interruptSpy = vi.spyOn(runs, "interrupt")
-			const interrupt = provider.interruptAgent(parent as any, handle.taskId)
-			await vi.waitFor(() => expect(interruptSpy).toHaveBeenCalledOnce())
+			let request: Promise<unknown> | undefined
+			if (stop === "parent") {
+				lifetime.abort()
+			} else {
+				const spy = vi.spyOn(runs, stop === "interrupt" ? "interrupt" : "cancel")
+				request =
+					stop === "interrupt"
+						? provider.interruptAgent(parent as unknown as Task, handle.taskId)
+						: provider.cancelAgent(parent as unknown as Task, handle.taskId)
+				await vi.waitFor(() => expect(spy).toHaveBeenCalledOnce())
+			}
 			historyRelease.resolve()
-			await expect(interrupt).resolves.toEqual({ previous_status: "running" })
+			if (stop === "interrupt") await expect(request).resolves.toEqual({ previous_status: "running" })
+			if (stop === "cancel") await expect(request).resolves.toMatchObject({ status: "completed" })
 			await finalization
 			expect(child.abortTask).not.toHaveBeenCalled()
 			expect(child.finalizeSubagentHistory).toHaveBeenCalledExactlyOnceWith("completed", report, "completed")
@@ -2677,7 +2709,8 @@ If complete, use attempt_completion.
 			expect(store.readMailbox(parent.taskId, { kinds: ["result"] }).entries).toEqual([
 				expect.objectContaining({ payload: expect.objectContaining({ status: "completed", summary: report }) }),
 			])
-			expect(store.readMailbox(handle.taskId, { kinds: ["control"] }).entries).toEqual([])
+			if (stop === "interrupt")
+				expect(store.readMailbox(handle.taskId, { kinds: ["control"] }).entries).toEqual([])
 		} finally {
 			historyRelease.resolve()
 			await finalization

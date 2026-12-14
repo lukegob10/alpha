@@ -162,6 +162,44 @@ describe("TerminalProcess", () => {
 			expect(completed).toHaveBeenCalledExactlyOnceWith("command output\n")
 		})
 
+		it.each(
+			["\x1b]633;D", "\x1b]133;D"].flatMap((marker) =>
+				Array.from({ length: marker.length }, (_, split) => ({ marker, split })),
+			),
+		)("previews the complete line before an end marker split at $split in $marker", async ({ marker, split }) => {
+			const completed = vi.fn()
+			terminalProcess.on("completed", completed)
+			let preview = ""
+			const stream = (async function* () {
+				yield "\x1b]633;C\x07server ready\n" + marker.slice(0, split)
+				terminalProcess.continue()
+				preview = terminalProcess.getOutputPreview()
+				yield marker.slice(split) + ";0\x07shell prompt"
+				terminalProcess.emit("shell_execution_complete", { exitCode: 0 })
+			})()
+			const run = terminalProcess.run("serve")
+			terminalProcess.emit("stream_available", stream)
+			await run
+			expect(preview).toBe("server ready\n")
+			expect(terminalProcess.captureUnretrievedOutput().output).toBe("")
+			expect(completed).toHaveBeenCalledExactlyOnceWith("server ready\n")
+		})
+
+		it("keeps output ordered when a possible end marker becomes a different shell control", async () => {
+			const previews: string[] = []
+			const stream = (async function* () {
+				yield "\x1b]633;C\x07first\x1b]633;"
+				previews.push(terminalProcess.getOutputPreview())
+				yield "P;hidden\x07second"
+				previews.push(terminalProcess.getOutputPreview())
+				terminalProcess.emit("shell_execution_complete", { exitCode: 0 })
+			})()
+			const run = terminalProcess.run("echo test")
+			terminalProcess.emit("stream_available", stream)
+			await run
+			expect(previews).toEqual(["first", "firstsecond"])
+		})
+
 		it("submits the approved PowerShell command unchanged", async () => {
 			const terminal = new Terminal(
 				99_001,

@@ -41,6 +41,18 @@ function renderRows(messages: AlphaMessage[]) {
 }
 
 describe("compact activity steps", () => {
+	it("keeps a saved image with an invalid path and skips an invalid image URI", () => {
+		const imageUri = "data:image/png;base64,AA=="
+		renderRows([
+			{ ts: 1, type: "say", say: "image", text: JSON.stringify({ imageUri, imagePath: 42 }) },
+			{ ts: 2, type: "say", say: "image", text: JSON.stringify({ imageUri: {}, imagePath: "bad.png" }) },
+			{ ts: 3, type: "say", say: "text", text: "After the images" },
+		])
+		expect(screen.getByRole("img", { name: "AI Generated Image" })).toHaveAttribute("src", imageUri)
+		expect(screen.queryByText("bad.png")).not.toBeInTheDocument()
+		expect(screen.getByText("After the images")).toBeVisible()
+	})
+
 	it("renders a saved user plan edit as a read-only notice without scheduling repeated updates", () => {
 		let commits = 0
 		render(

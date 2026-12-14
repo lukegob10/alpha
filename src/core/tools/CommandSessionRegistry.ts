@@ -48,6 +48,7 @@ type RetainedCommandSession = CommandSession & {
 	removeObservers: () => void
 	pollPublished: boolean
 	pollReleased: boolean
+	shellExited?: boolean
 	output?: TrackedTaskCommandOutput
 	postToolUse?: PostToolUseInvocation
 	postToolUseClaimed?: boolean
@@ -67,7 +68,7 @@ type TaskCommandSessions = {
 	executions: WeakMap<AlphaTerminalProcess, Map<string, CommandExecutionOwnership>>
 }
 
-const COMMAND_SETTLEMENT_EVENTS = ["completed", "finalized", "shell_execution_complete", "terminal_closed"] as const
+const COMMAND_SETTLEMENT_EVENTS = ["completed", "finalized", "terminal_closed"] as const
 
 /** Session IDs identify one physical command, even when its terminal is reused. */
 export class CommandSessionRegistry {
@@ -286,11 +287,17 @@ export class CommandSessionRegistry {
 			session.lastUsed = this.nextUse++
 			prune()
 		}
+		const shellExited = () => {
+			session.shellExited = true
+			prune()
+		}
 		session.removeObservers = () => {
 			COMMAND_SETTLEMENT_EVENTS.forEach((event) => process.off(event, prune))
+			process.off("shell_execution_complete", shellExited)
 			process.off("output_receipt_released", receiptReleased)
 		}
 		COMMAND_SETTLEMENT_EVENTS.forEach((event) => process.on(event, prune))
+		process.once("shell_execution_complete", shellExited)
 		process.on("output_receipt_released", receiptReleased)
 		this.outputOwners.set(process, session)
 		this.pruneSettled(task)
@@ -428,9 +435,10 @@ export class CommandSessionRegistry {
 			return undefined
 		}
 		session.lastUsed = this.nextUse++
-		// A command can finish between returning its session ID and the next poll.
-		// Its settled process still owns the unread output even after terminal reuse.
-		if (session.process.isSettled) return session
+		// VS Code releases the terminal at shell exit, before the reader drains.
+		// Like Codex 15ceac7a's WaitForOutputClosure, retain the original reader
+		// for polling. Input and interrupts still require the live terminal.
+		if (session.shellExited || session.process.isSettled) return session
 		return this.resolveActive(task, session)
 	}
 

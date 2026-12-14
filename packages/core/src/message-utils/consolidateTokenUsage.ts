@@ -26,19 +26,26 @@ function tokenCount(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 
-function parseApiRequestUsage(message: AlphaMessage): Partial<ParsedApiReqStartedTextType> {
-	const text = message.text ?? ""
-	const cached = message.partial === true ? undefined : completedUsage.get(message)
-	if (cached && cached.text === text) return cached.value
-	const parsed: unknown = JSON.parse(text)
-	const usage = isUsageRecord(parsed) ? parsed : {}
-	const value = {
+function validCost(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function normalizeUsage(value: unknown): Partial<ParsedApiReqStartedTextType> {
+	const usage = isUsageRecord(value) ? value : {}
+	return {
 		tokensIn: tokenCount(usage.tokensIn),
 		tokensOut: tokenCount(usage.tokensOut),
 		cacheWrites: tokenCount(usage.cacheWrites),
 		cacheReads: tokenCount(usage.cacheReads),
-		cost: typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0 ? usage.cost : undefined,
+		cost: validCost(usage.cost),
 	}
+}
+
+function parseApiRequestUsage(message: AlphaMessage): Partial<ParsedApiReqStartedTextType> {
+	const text = message.text ?? ""
+	const cached = message.partial === true ? undefined : completedUsage.get(message)
+	if (cached && cached.text === text) return cached.value
+	const value = normalizeUsage(JSON.parse(text))
 	// Retain only numeric usage fields from the parsed payload, excluding provider request bodies.
 	if (message.partial !== true) {
 		completedUsage.set(message, { text, value })
@@ -46,6 +53,26 @@ function parseApiRequestUsage(message: AlphaMessage): Partial<ParsedApiReqStarte
 		completedUsage.delete(message)
 	}
 	return value
+}
+
+function addTokens(total: number, count: number): number {
+	const sum = total + count
+	return Number.isSafeInteger(sum) ? sum : total
+}
+
+function addCost(total: number, cost: unknown): number {
+	// Approval checks consume this total. Keep known spend even if saved metadata is incomplete.
+	return Math.min(Number.MAX_VALUE, total + (validCost(cost) ?? 0))
+}
+
+function addUsage(result: TokenUsage, usage: Partial<ParsedApiReqStartedTextType>): void {
+	result.totalTokensIn = addTokens(result.totalTokensIn, usage.tokensIn ?? 0)
+	result.totalTokensOut = addTokens(result.totalTokensOut, usage.tokensOut ?? 0)
+	if (usage.cacheWrites !== undefined)
+		result.totalCacheWrites = addTokens(result.totalCacheWrites ?? 0, usage.cacheWrites)
+	if (usage.cacheReads !== undefined)
+		result.totalCacheReads = addTokens(result.totalCacheReads ?? 0, usage.cacheReads)
+	result.totalCost = addCost(result.totalCost, usage.cost)
 }
 
 /**
@@ -112,38 +139,19 @@ export function consolidateTokenUsage(messages: AlphaMessage[]): TokenUsage {
 			message.partial !== true &&
 			(message.say === "condense_context_error" || message.say === "sliding_window_truncation")
 		) {
-			const errorCost = message.contextCondenseErrorCost
-			if (typeof errorCost === "number" && Number.isFinite(errorCost) && errorCost >= 0) {
-				result.totalCost += errorCost
-			}
+			result.totalCost = addCost(result.totalCost, message.contextCondenseErrorCost)
 		}
 		if (message.type === "say" && message.say === "reasoning" && message.reasoningSummaryUsage) {
-			const usage = message.reasoningSummaryUsage
-			result.totalTokensIn += usage.tokensIn
-			result.totalTokensOut += usage.tokensOut
-			result.totalCacheWrites = (result.totalCacheWrites ?? 0) + usage.cacheWrites
-			result.totalCacheReads = (result.totalCacheReads ?? 0) + usage.cacheReads
-			result.totalCost += usage.cost
+			addUsage(result, normalizeUsage(message.reasoningSummaryUsage))
 		}
 		if (message.type === "say" && message.say === "api_req_started" && message.text) {
 			try {
-				const { tokensIn, tokensOut, cacheWrites, cacheReads, cost } = parseApiRequestUsage(message)
-				result.totalTokensIn += tokensIn ?? 0
-				result.totalTokensOut += tokensOut ?? 0
-				result.totalCost += cost ?? 0
-
-				if (cacheWrites !== undefined) {
-					result.totalCacheWrites = (result.totalCacheWrites ?? 0) + cacheWrites
-				}
-
-				if (cacheReads !== undefined) {
-					result.totalCacheReads = (result.totalCacheReads ?? 0) + cacheReads
-				}
+				addUsage(result, parseApiRequestUsage(message))
 			} catch (error) {
 				console.error("Error parsing JSON:", error)
 			}
 		} else if (message.type === "say" && message.say === "condense_context") {
-			result.totalCost += message.contextCondense?.cost ?? 0
+			result.totalCost = addCost(result.totalCost, message.contextCondense?.cost)
 		}
 	})
 
@@ -161,16 +169,16 @@ export function consolidateTokenUsage(messages: AlphaMessage[]): TokenUsage {
 				// Since tokensIn now stores TOTAL input tokens (including cache tokens),
 				// we no longer need to add cacheWrites and cacheReads separately.
 				// This applies to both Anthropic and OpenAI protocols.
-				result.contextTokens = (tokensIn ?? 0) + (tokensOut ?? 0)
+				result.contextTokens = tokenCount((tokensIn ?? 0) + (tokensOut ?? 0)) ?? 0
 			} catch {
 				// Ignore JSON parse errors
 				continue
 			}
 		} else if (message.type === "say" && message.say === "condense_context") {
-			result.contextTokens = message.contextCondense?.newContextTokens ?? 0
+			result.contextTokens = tokenCount(message.contextCondense?.newContextTokens) ?? 0
 		} else if (message.type === "say" && message.say === "sliding_window_truncation" && message.partial !== true) {
-			const tokens = message.contextTruncation?.newContextTokens
-			if (tokens !== undefined && Number.isFinite(tokens) && tokens >= 0) {
+			const tokens = tokenCount(message.contextTruncation?.newContextTokens)
+			if (tokens !== undefined) {
 				result.contextTokens = tokens
 				// A completed reduction, including zero, supersedes older provider usage on reload.
 				break

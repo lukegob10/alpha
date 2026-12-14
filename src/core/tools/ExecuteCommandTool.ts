@@ -995,7 +995,11 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 					commandResult =
 						callbacks.commandResultMaxOutputTokens === undefined
 							? undefined
-							: boundCommandToolResult(result, getCommandToolResultLimit(callbacks))
+							: boundCommandToolResult(
+									result,
+									getCommandToolResultLimit(callbacks),
+									callbacks.commandResultFormat,
+								)
 					if (host)
 						callbacks.setResultMetadata?.({
 							status: "success",

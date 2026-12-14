@@ -966,6 +966,81 @@ describe("VsCodeLmHandler", () => {
 			}
 		})
 
+		it("recovers a different Copilot family when an abandoned vendor lookup never responds", async () => {
+			vi.useFakeTimers()
+			let releaseStale!: (models: vscode.LanguageModelChat[]) => void
+			let releaseFresh!: (models: vscode.LanguageModelChat[]) => void
+			const select = vi
+				.mocked(vscode.lm.selectChatModels)
+				.mockReset()
+				.mockImplementationOnce(() => new Promise((resolve) => (releaseStale = resolve)))
+				.mockImplementationOnce(() => new Promise((resolve) => (releaseFresh = resolve)))
+			const options = { vsCodeLmModelSelector: { vendor: "copilot", family: "claude-opus-5" } }
+			const peer = new VsCodeLmHandler(options)
+			try {
+				replaceHandler({ vsCodeLmModelSelector: { vendor: "copilot", family: "gpt-5.5" } })
+				const timedOut = expect(handler.prepareModel({ deadline: Date.now() + 100 })).rejects.toMatchObject({
+					code: "ProviderTimeout",
+				})
+				await vi.advanceTimersByTimeAsync(100)
+				await timedOut
+				replaceHandler(options)
+				const retry = handler.prepareModel()
+				expect(select).toHaveBeenCalledOnce()
+				await vi.advanceTimersByTimeAsync(5_000)
+				expect(select).toHaveBeenCalledTimes(2)
+				releaseStale([mockCopilotGpt55LanguageModelChat])
+				await vi.advanceTimersByTimeAsync(0)
+				const concurrent = peer.prepareModel()
+				expect(select).toHaveBeenCalledTimes(2)
+				releaseFresh([mockCopilotClaudeOpus5LanguageModelChat])
+				await Promise.all([retry, concurrent])
+				expect(handler.getModel().id).toBe(mockCopilotClaudeOpus5LanguageModelChat.id)
+				expect(peer.getModel().id).toBe(handler.getModel().id)
+				expect(vi.getTimerCount()).toBe(0)
+			} finally {
+				peer.dispose()
+				releaseStale?.([mockCopilotClaudeOpus5LanguageModelChat])
+				releaseFresh?.([mockCopilotClaudeOpus5LanguageModelChat])
+				vi.useRealTimers()
+			}
+		})
+
+		it("releases idle catalog subscriptions without freeing a stalled host's concurrency slot", async () => {
+			vi.useFakeTimers()
+			const releases: Array<(models: vscode.LanguageModelChat[]) => void> = []
+			const select = vi
+				.mocked(vscode.lm.selectChatModels)
+				.mockReset()
+				.mockImplementation(() => new Promise((resolve) => releases.push(resolve)))
+			const abandoned = Array.from({ length: 64 }, (_, index) => {
+				const owner = new VsCodeLmHandler({ vsCodeLmModelSelector: { id: `abandoned-${index}` } })
+				const result = expect(owner.prepareModel()).rejects.toThrow()
+				owner.dispose()
+				return result
+			})
+			try {
+				handler.dispose()
+				await Promise.all(abandoned)
+				const observer = vi.mocked(vscode.lm.onDidChangeChatModels).mock.results.at(-1)?.value
+				await vi.advanceTimersByTimeAsync(5_000)
+				expect(observer?.dispose).toHaveBeenCalledOnce()
+				expect(vi.getTimerCount()).toBe(0)
+				replaceHandler(defaultOptions)
+				await expect(handler.prepareModel()).rejects.toMatchObject({ code: "ModelSelectionBusy" })
+				expect(select).toHaveBeenCalledTimes(64)
+				releases[0]?.([])
+				await vi.advanceTimersByTimeAsync(0)
+				select.mockResolvedValueOnce([mockLanguageModelChat])
+				await handler.prepareModel()
+				expect(handler.getModel().id).toBe(mockLanguageModelChat.id)
+			} finally {
+				for (const release of releases) release([])
+				await Promise.resolve()
+				vi.useRealTimers()
+			}
+		})
+
 		it("observes catalog changes while an abandoned host selection still owns its slot", async () => {
 			const options = { vsCodeLmModelSelector: { vendor: "test-vendor" } }
 			const stale = { ...mockLanguageModelChat, id: "stale-model" }
@@ -4307,6 +4382,63 @@ describe("getVsCodeLmModels", () => {
 		} finally {
 			releaseUnrelatedModels([])
 			await refresh
+			vi.useRealTimers()
+		}
+	})
+
+	it("refreshes pending discovery on a catalog change before the old lookup settles", async () => {
+		vi.useFakeTimers()
+		let releaseStale!: (models: vscode.LanguageModelChat[]) => void
+		const select = vi
+			.mocked(vscode.lm.selectChatModels)
+			.mockReset()
+			.mockImplementationOnce(() => new Promise((resolve) => (releaseStale = resolve)))
+			.mockResolvedValueOnce([mockCopilotGpt56TerraLanguageModelChat])
+		try {
+			const before = getVsCodeLmModels()
+			const changes = vi.mocked(vscode.lm.onDidChangeChatModels)
+			changes.mock.calls.at(-1)![0]()
+			const after = getVsCodeLmModels()
+			await vi.advanceTimersByTimeAsync(0)
+			expect(select).toHaveBeenCalledTimes(2)
+			for (const refresh of [before, after]) {
+				await expect(refresh).resolves.toEqual([
+					expect.objectContaining({ id: mockCopilotGpt56TerraLanguageModelChat.id }),
+				])
+			}
+			expect(changes.mock.results.at(-1)?.value.dispose).toHaveBeenCalledOnce()
+			expect(vi.getTimerCount()).toBe(0)
+		} finally {
+			releaseStale([mockCopilotGpt55LanguageModelChat])
+			vi.useRealTimers()
+		}
+	})
+
+	it("gives a new catalog its own discovery deadline while the previous refresh times out", async () => {
+		vi.useFakeTimers()
+		mockGetApiRequestTimeoutSetting.mockReturnValue(1)
+		const releases: Array<(models: vscode.LanguageModelChat[]) => void> = []
+		const select = vi
+			.mocked(vscode.lm.selectChatModels)
+			.mockReset()
+			.mockImplementation(() => new Promise((resolve) => releases.push(resolve)))
+		try {
+			const oldRefresh = getVsCodeLmModels()
+			await vi.advanceTimersByTimeAsync(900)
+			vi.mocked(vscode.lm.onDidChangeChatModels).mock.calls.at(-1)![0]()
+			const current = getVsCodeLmModels()
+			await vi.advanceTimersByTimeAsync(100)
+			await expect(oldRefresh).resolves.toEqual([])
+			expect(getVsCodeLmModels()).toBe(current)
+			expect(select).toHaveBeenCalledTimes(2)
+			releases[1]!([mockCopilotGpt56TerraLanguageModelChat])
+			await expect(current).resolves.toEqual([
+				expect.objectContaining({ id: mockCopilotGpt56TerraLanguageModelChat.id }),
+			])
+			expect(vi.getTimerCount()).toBe(0)
+		} finally {
+			for (const release of releases) release([])
+			mockGetApiRequestTimeoutSetting.mockReturnValue(600)
 			vi.useRealTimers()
 		}
 	})

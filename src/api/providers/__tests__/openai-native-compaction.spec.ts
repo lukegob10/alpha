@@ -78,6 +78,41 @@ describe("public native compaction", () => {
 		expect(JSON.stringify(observeUsage.mock.calls)).not.toContain("opaque-native-state")
 	})
 
+	it("only sends replayable reasoning to native compaction while retaining visible history", async () => {
+		const native = handler().nativeCompaction
+		if (!native) throw new Error("Missing verified native capability")
+		const history = [
+			{ provider_state_scope: native.scope, provider_state_replay_disabled: true },
+			{ provider_state_scope: { ...native.scope, modelId: "other-model" } },
+			{ provider_state_scope: { ...native.scope, provider: "openai-codex" } },
+			{ provider_state_scope: native.scope },
+			{},
+		].flatMap((provenance, index) => [
+			{ ...provenance, type: "reasoning", encrypted_content: `standalone-${index}` },
+			{
+				...provenance,
+				role: "assistant",
+				content: [
+					{ type: "reasoning", encrypted_content: `embedded-${index}` },
+					{ type: "text", text: `visible-${index}` },
+				],
+			},
+		])
+		// Compaction receives persisted history directly, including standalone provider items.
+		await native.compact("", JSON.parse(JSON.stringify(history)))
+		expect(mocks.post.mock.calls[0][1].body.input).toEqual([
+			{ role: "assistant", content: "visible-0" },
+			{ role: "assistant", content: "visible-1" },
+			{ role: "assistant", content: "visible-2" },
+			{ type: "reasoning", encrypted_content: "standalone-3", summary: [] },
+			{ type: "reasoning", encrypted_content: "embedded-3", summary: [] },
+			{ role: "assistant", content: "visible-3" },
+			{ type: "reasoning", encrypted_content: "standalone-4", summary: [] },
+			{ type: "reasoning", encrypted_content: "embedded-4", summary: [] },
+			{ role: "assistant", content: "visible-4" },
+		])
+	})
+
 	it("does not advertise native compaction for SIWC or unverified model additions", () => {
 		expect(new OpenAiCodexHandler({ apiModelId: "gpt-6.1-sol" }).nativeCompaction).toBeUndefined()
 		const native = handler()

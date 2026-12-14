@@ -11,6 +11,7 @@ import {
 } from "@alpha-code/types"
 
 import type { ApiMessage } from "./apiMessages"
+import { createAgentResponse, getLastAssistantMessageText } from "../agent/AgentResponse"
 import { parseProposedPlan } from "../../shared/plan-mode"
 import { getToolCallId, getToolResultId } from "../../utils/tool-id"
 
@@ -63,23 +64,38 @@ function lastIndex<T>(items: readonly T[], predicate: (item: T) => boolean): num
 	return -1
 }
 
-function isFinalResponse(message: ApiMessage, completedText?: ReadonlySet<string>): boolean {
-	if (message.role !== "assistant" || blocks(message).some((block) => getToolCallId(block) !== undefined))
-		return false
-	const lastText = message.agentResponseItems
-		?.slice()
-		.reverse()
-		.find((item) => item.type === "text")
-	const phase = message.phase ?? (lastText?.type === "text" ? lastText.phase : undefined)
-	if (phase === "commentary" || phase === "partial_answer") return false
-	return (
-		phase === "final_answer" ||
-		(message.agentResponseOutcome?.status === "completed" &&
-			message.agentResponseOutcome.requiresContinuation !== true &&
-			Boolean(textContent(message.content))) ||
-		(!phase && !message.agentResponseOutcome && Boolean(textContent(message.content))) ||
-		completedText?.has(textContent(message.content).trim()) === true
+function completedAssistantText(message: ApiMessage, completedText?: ReadonlySet<string>): string | undefined {
+	if (message.role !== "assistant") return undefined
+	const outcome = message.agentResponseOutcome
+	if (
+		outcome?.status === "cancelled" ||
+		outcome?.status === "failed" ||
+		outcome?.status === "incomplete" ||
+		outcome?.requiresContinuation
 	)
+		return undefined
+	const content = blocks(message)
+	if (content.some((block) => getToolCallId(block) !== undefined)) return undefined
+
+	// Task publishes only the last visible provider message. Empty trailing markers
+	// cannot change its phase, and earlier commentary is outside the UI receipt.
+	const items =
+		message.agentResponseItems?.filter((item) => item.type === "text") ??
+		content.flatMap((block) =>
+			block.type === "text" && typeof block.text === "string"
+				? [{ type: "text" as const, text: block.text, ...normalizeAssistantMessageMetadata(block) }]
+				: [],
+		)
+	const visible = items[lastIndex(items, (item) => Boolean(item.text.trim()))]
+	const phase = visible?.phase ?? message.phase
+	if (phase === "commentary" || phase === "partial_answer") return undefined
+	const hasBoundaries = items.some((item) => item.id || item.phase || item.outputIndex !== undefined)
+	const text =
+		visible && (message.agentResponseItems || hasBoundaries)
+			? getLastAssistantMessageText(createAgentResponse(items))
+			: textContent(message.content)
+	if (phase === "final_answer" || completedText?.has(text.trim())) return text
+	return (!outcome || outcome.status === "completed") && text ? text : undefined
 }
 
 function completionTexts(messages: readonly AlphaMessage[]): ReadonlySet<string> {
@@ -100,8 +116,7 @@ function responseTerminalStatus(
 	const outcome = message.agentResponseOutcome
 	if (outcome?.status === "cancelled") return "interrupted"
 	if (outcome?.status === "failed") return outcome.retryable ? undefined : "failed"
-	if (outcome?.status === "incomplete" || outcome?.requiresContinuation) return undefined
-	return isFinalResponse(message, completedText) ? "completed" : undefined
+	return completedAssistantText(message, completedText) !== undefined ? "completed" : undefined
 }
 
 function historyIdentity(taskId: string, identity: unknown[]): string {
@@ -436,9 +451,8 @@ export function forkTaskHistory(
 		for (let index = 0; index < apiMessages.length; index++) {
 			const message = apiMessages[index]
 			const content = blocks(message)
-			if (responseTerminalStatus(message) === "completed") {
-				addCandidate(textContent(message.content), index)
-			}
+			const answer = completedAssistantText(message)
+			if (answer !== undefined) addCandidate(answer, index)
 			for (const block of content) {
 				const callId = getToolCallId(block)
 				if (

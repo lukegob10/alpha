@@ -21,6 +21,8 @@ export type ModelRequestHookEvent =
 
 interface ModelRequestObserver {
 	signal: AbortSignal
+	/** Messages protocols report both cache counters outside the input token count. */
+	inputIncludesCache?: boolean
 	onEvent: (event: ModelRequestHookEvent) => Promise<void>
 	onError: (error: unknown, event: ModelRequestHookEvent) => void
 	/** The existing Task resource owner can fence unconfirmed hook cleanup. */
@@ -89,6 +91,9 @@ export async function* observeModelRequestStream(
 					total_tokens: 0,
 				}
 				usage.input_tokens += chunk.inputTokens
+				if (observer.inputIncludesCache === false) {
+					usage.input_tokens += (chunk.cacheReadTokens ?? 0) + (chunk.cacheWriteTokens ?? 0)
+				}
 				usage.cached_input_tokens += chunk.cacheReadTokens ?? 0
 				usage.output_tokens += chunk.outputTokens
 				usage.reasoning_output_tokens += chunk.reasoningTokens ?? 0

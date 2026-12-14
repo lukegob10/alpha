@@ -55,18 +55,18 @@ function schedulerFixture(mode: "code" | "architect") {
 		},
 	}
 	const surface = createTaskToolSurface({ schemas: getNativeTools({ planMode: mode === "architect" }), mode, cwd })
+	const dispatch = (args: unknown) =>
+		new ToolScheduler({
+			executionHost: host,
+			registry: surface.registry,
+			policy: surface.policy,
+			mode,
+		}).run([{ type: "tool_call", id: "parsed-stdin", name: "write_stdin", arguments: args }])
 	return {
 		host,
 		task,
-		run: (args: Record<string, unknown>) => {
-			const call = parse(args)
-			return new ToolScheduler({
-				executionHost: host,
-				registry: surface.registry,
-				policy: surface.policy,
-				mode,
-			}).run([{ type: "tool_call", id: "parsed-stdin", name: call.name, arguments: call.nativeArgs }])
-		},
+		dispatch,
+		run: (args: Record<string, unknown>) => dispatch(parse(args).nativeArgs),
 	}
 }
 
@@ -134,12 +134,15 @@ describe("native write_stdin argument branches", () => {
 		{ label: "zero session", args: { session_id: 0 } },
 		{ label: "fractional session", args: { session_id: 1.5 } },
 		{ label: "unsafe session integer", args: { session_id: Number.MAX_SAFE_INTEGER + 1 } },
+		{ label: "numeric input", args: { session_id: 17, chars: 42 } },
+		{ label: "array input", args: { session_id: 17, chars: [] } },
+		{ label: "unknown input key", args: { session_id: 17, input: "yes" } },
 		{ label: "oversized stdin", args: { session_id: 17, chars: "x".repeat(16_385) } },
 		{ label: "negative session yield", args: { session_id: 17, yield_time_ms: -1 } },
 		{ label: "excessive session yield", args: { session_id: 17, yield_time_ms: 300_001 } },
 		{ label: "negative token budget", args: { session_id: 17, max_output_tokens: -1 } },
 		{ label: "excessive token budget", args: { session_id: 17, max_output_tokens: 100_001 } },
-	])("rejects $label in complete and streaming provider calls", ({ args }) => {
+	])("rejects $label in preview and raw scheduler calls", async ({ args }) => {
 		vi.spyOn(console, "error").mockImplementation(() => undefined)
 		const encoded = JSON.stringify(args)
 		expect(
@@ -149,6 +152,16 @@ describe("native write_stdin argument branches", () => {
 		expect(NativeToolCallParser.processStreamingChunk("invalid-stream", encoded)?.nativeArgs).toBeUndefined()
 		expect(NativeToolCallParser.finalizeStreamingToolCall("invalid-stream")).toBeNull()
 		expect(NativeToolCallParser.hasActiveStreamingToolCalls()).toBe(false)
+
+		const fixture = schedulerFixture("code")
+		const resolveSession = vi.spyOn(commandSessionRegistry, "resolve")
+		const outcome = await fixture.dispatch(args)
+		expect(resolveSession).not.toHaveBeenCalled()
+		expect(fixture.host.askApproval).not.toHaveBeenCalled()
+		expect(outcome.results).toMatchObject([
+			{ callId: "parsed-stdin", status: "error", failure: { reason: "invalid_arguments", effectsStarted: "no" } },
+		])
+		expect(fixture.host.userMessageContent).toMatchObject([{ tool_use_id: "parsed-stdin", is_error: true }])
 	})
 })
 

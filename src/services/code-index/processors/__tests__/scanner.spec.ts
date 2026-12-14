@@ -181,6 +181,7 @@ describe("DirectoryScanner", () => {
 
 			expect(listFiles).toHaveBeenCalledWith("/test", true, MAX_LIST_FILES_LIMIT_CODE_INDEX, controller.signal, {
 				includeDirectories: false,
+				rejectOnError: true,
 			})
 			expect(filter).toHaveBeenCalledWith(["test/allowed.ts", "test/blocked.ts"])
 			expect(vscode.workspace.fs.readFile).toHaveBeenCalledTimes(1)
@@ -196,6 +197,19 @@ describe("DirectoryScanner", () => {
 			await expect(scanner.scanDirectory("/test")).rejects.toThrow("ignore read failed")
 			expect(dispose).toHaveBeenCalledOnce()
 			expect(vscode.workspace.fs.readFile).not.toHaveBeenCalled()
+		})
+
+		it("rejects incomplete discovery before pruning an omitted file from the index", async () => {
+			const { listFiles } = await import("../../../glob/list-files")
+			const error = new Error("ripgrep process exited with code 2")
+			vi.mocked(listFiles).mockImplementationOnce(async (_directory, _recursive, _limit, _signal, options) => {
+				if (options?.rejectOnError) throw error
+				return [["test/partial.ts"], false]
+			})
+			mockCacheManager.getAllHashes.mockReturnValue({ "test/omitted.ts": "hash" })
+			await expect(scanner.scanDirectory("/test")).rejects.toBe(error)
+			expect(mockVectorStore.deletePointsByFilePath).not.toHaveBeenCalled()
+			expect(mockCacheManager.deleteHash).not.toHaveBeenCalled()
 		})
 
 		it("propagates discovery cancellation without pruning cached files", async () => {

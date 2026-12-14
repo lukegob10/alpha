@@ -18,7 +18,6 @@ import {
 	isProcessAlive,
 	readProcessTreeObservation,
 	startNonCooperativeHttpStream,
-	terminateProcessTree,
 	writeProcessTreeFixture,
 	CancellationStreamAI,
 	CANCELLATION_PROCESS_STATE_ENV,
@@ -243,12 +242,9 @@ suite("Managed-agent cancellation Extension Host acceptance", function () {
 			await waitFor(() => stream.observation.clientClosed, {
 				description: "HTTP server to observe a client close",
 			})
-			await waitFor(
-				() =>
-					!isProcessAlive(processObservation.commandPid) &&
-					!isProcessAlive(processObservation.descendantActualPid),
-				{ description: "command Worker process tree to die" },
-			)
+			await waitFor(() => processFixture.observeExit(processObservation), {
+				description: "command Worker process tree to die",
+			})
 
 			for (const taskId of [rootId, ...workerIds]) {
 				assert.equal(abortedCounts.get(taskId), 1, `Task ${taskId} must emit exactly one abort event`)
@@ -309,9 +305,7 @@ suite("Managed-agent cancellation Extension Host acceptance", function () {
 						providerFetchStartedWithSignal:
 							model.observations.get(streamWorker.taskId)?.fetchStartedWithSignal === true,
 						streamClientClosed: stream.observation.clientClosed,
-						processTreeDead:
-							!isProcessAlive(processObservation.commandPid) &&
-							!isProcessAlive(processObservation.descendantActualPid),
+						processTreeDead: processFixture.observeExit(processObservation),
 						terminalResults: terminalResults.length,
 						capacity: projected.capacity,
 					},
@@ -323,13 +317,13 @@ suite("Managed-agent cancellation Extension Host acceptance", function () {
 		} finally {
 			api.off(AlphaCodeEventName.TaskAborted, onAborted)
 			api.off(AlphaCodeEventName.TaskCompleted, onCompleted)
-			await terminateProcessTree(processObservation)
 			model.dispose()
 			await stream.close()
 			await api.clearCurrentTask().catch(() => undefined)
 			await api.setConfiguration(previousConfiguration).catch(() => undefined)
 			if (previousProcessStatePath === undefined) delete process.env[CANCELLATION_PROCESS_STATE_ENV]
 			else process.env[CANCELLATION_PROCESS_STATE_ENV] = previousProcessStatePath
+			await processFixture.requestStop()
 		}
 	})
 })

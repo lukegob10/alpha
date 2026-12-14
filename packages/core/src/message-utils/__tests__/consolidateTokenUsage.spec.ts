@@ -399,6 +399,56 @@ describe("consolidateTokenUsage", () => {
 	})
 
 	describe("invalid data handling", () => {
+		it.each([NaN, Infinity, -1, "0.1", undefined])("ignores invalid summary costs %s field by field", (cost) => {
+			const messages = [
+				createApiReqMessage(1, { tokensIn: 20, tokensOut: 3, cost: 2 }),
+				{
+					ts: 2,
+					type: "say",
+					say: "reasoning",
+					reasoningSummaryUsage: { tokensIn: 4, tokensOut: -1, cacheWrites: 0, cacheReads: 0.5, cost },
+				},
+				{ ts: 3, type: "say", say: "condense_context", contextCondense: { cost, newContextTokens: Infinity } },
+				{ ts: 4, type: "say", say: "condense_context_error", contextCondenseErrorCost: cost },
+			] as AlphaMessage[]
+			expect(consolidateTokenUsage(messages)).toEqual({
+				totalTokensIn: 24,
+				totalTokensOut: 3,
+				totalCacheReads: undefined,
+				totalCacheWrites: 0,
+				totalCost: 2,
+				contextTokens: 23,
+			})
+		})
+
+		it("keeps aggregate counters representable when individual fields overflow their totals", () => {
+			const max = Number.MAX_SAFE_INTEGER
+			const result = consolidateTokenUsage([
+				createApiReqMessage(1, { tokensIn: max, cacheWrites: max, cost: Number.MAX_VALUE }),
+				{
+					ts: 2,
+					type: "say",
+					say: "reasoning",
+					reasoningSummaryUsage: {
+						tokensIn: 1,
+						tokensOut: 4,
+						cacheWrites: 1,
+						cacheReads: 3,
+						cost: Number.MAX_VALUE,
+					},
+				},
+				createApiReqMessage(3, { tokensIn: max, tokensOut: 1, cacheReads: max }),
+			])
+			expect(result).toEqual({
+				totalTokensIn: max,
+				totalTokensOut: 5,
+				totalCacheWrites: max,
+				totalCacheReads: 3,
+				totalCost: Number.MAX_VALUE,
+				contextTokens: max,
+			})
+		})
+
 		it.each([true, false])("keeps valid usage fields in a malformed request (partial=%s)", (partial) => {
 			const message: AlphaMessage = {
 				ts: 1,

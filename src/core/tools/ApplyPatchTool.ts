@@ -85,6 +85,16 @@ function assertSourceEditorClean(absolutePath: string, relPath: string): void {
 	}
 }
 
+async function reportRemovalFailure(task: Task, cause: unknown, message: string): Promise<void> {
+	try {
+		await task.say("error", message)
+	} catch (notificationError) {
+		// Task.say rejects during abort. The tool receipt must still identify the only recoverable copy.
+		if (!(cause instanceof PatchRemovalRecoveryError)) throw notificationError
+		if (!task.abort) console.warn("Could not display patch recovery instructions in the task")
+	}
+}
+
 export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 	readonly name = "apply_patch" as const
 
@@ -292,7 +302,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			for (const [index, entry] of prepared.entries()) {
 				if (!entry) continue
 				const file = files[index]
-				if (isPatchCancelled(task, callbacks)) {
+				if (!stopped && isPatchCancelled(task, callbacks)) {
 					stopped = "Patch cancelled"
 					status = "cancelled"
 				}
@@ -609,7 +619,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				return { status: "cancelled", result: t("tools:applyPatch.deleteCancelled") }
 			}
 			const errorMessage = `Failed to delete file '${relPath}': ${error instanceof Error ? error.message : String(error)}`
-			await task.say("error", errorMessage)
+			await reportRemovalFailure(task, error, errorMessage)
 			task.recordToolError("apply_patch")
 			return { status: "error", result: formatResponse.toolError(errorMessage) }
 		}
@@ -832,7 +842,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				const errorMessage = `Updated '${effectiveMovePath}', but failed to remove original '${relPath}': ${
 					error instanceof Error ? error.message : String(error)
 				}`
-				await task.say("error", errorMessage)
+				await reportRemovalFailure(task, error, errorMessage)
 				await task.diffViewProvider.reset()
 				task.processQueuedMessages()
 				return { status: "error", result: formatResponse.toolError(errorMessage) }
@@ -888,7 +898,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 	}
 }
 
-/** Codex 081295be checks repeated sources. Alpha snapshots every move destination too. */
+/** Beyond Codex 15ceac7aa9c6, Alpha preflights move destinations and their required directories before approval. */
 async function assertDistinctPatchTargets(cwd: string, hunks: Hunk[], isCancelled: () => boolean): Promise<void> {
 	const paths = hunks.flatMap((hunk) => {
 		if (hunk.type === "UpdateFile" && hunk.movePath) {
@@ -898,17 +908,26 @@ async function assertDistinctPatchTargets(cwd: string, hunks: Hunk[], isCancelle
 		return [hunk.path]
 	})
 	if (paths.length < 2) return
-	const seen = new Set<string>()
+	const targets = new Map<string, string>()
 	const identities = new Map<string, string>()
+	const requiredDirectories = new Set<string>()
 	for (const filePath of paths) {
 		if (isCancelled()) return
-		const key = await patchTargetIdentity(path.resolve(cwd, filePath), identities)
-		if (seen.has(key)) throw new Error(`Multiple operations target ${filePath}`)
-		seen.add(key)
+		const key = await patchTargetIdentity(path.resolve(cwd, filePath), identities, requiredDirectories)
+		if (targets.has(key)) throw new Error(`Multiple operations target ${filePath}`)
+		targets.set(key, filePath)
+	}
+	for (const key of requiredDirectories) {
+		const filePath = targets.get(key)
+		if (filePath !== undefined) throw new Error(t("tools:applyPatch.fileDirectoryConflict", { path: filePath }))
 	}
 }
 
-async function patchTargetIdentity(absolute: string, identities: Map<string, string>): Promise<string> {
+async function patchTargetIdentity(
+	absolute: string,
+	identities: Map<string, string>,
+	requiredDirectories: Set<string>,
+): Promise<string> {
 	const cached = identities.get(absolute)
 	if (cached !== undefined) return cached
 	let key: string
@@ -930,7 +949,8 @@ async function patchTargetIdentity(absolute: string, identities: Map<string, str
 			return undefined
 		})
 		if (entry) throw new Error(`Cannot create a patch target through an unresolved path: ${absolute}`)
-		const ancestor = await patchTargetIdentity(parent, identities)
+		const ancestor = await patchTargetIdentity(parent, identities, requiredDirectories)
+		requiredDirectories.add(ancestor)
 		const name = path.basename(absolute)
 		key = `${ancestor}\0${process.platform === "win32" ? name.toLowerCase() : name}`
 	}

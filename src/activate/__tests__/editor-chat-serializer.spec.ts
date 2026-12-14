@@ -81,9 +81,10 @@ function panelFixture() {
 function fixture(scheduledTaskService?: ScheduledTaskService) {
 	const context = { extensionUri: {}, subscriptions: [] } as unknown as vscode.ExtensionContext
 	const outputChannel = { appendLine: vi.fn() } as unknown as vscode.OutputChannel
-	registerEditorChatSerializer({ context, outputChannel, scheduledTaskService })
+	const observeEditor = vi.fn()
+	registerEditorChatSerializer({ context, outputChannel, scheduledTaskService, observeEditor })
 	const serializer = mocks.registerSerializer.mock.calls[0][1] as vscode.WebviewPanelSerializer
-	return { context, outputChannel, scheduledTaskService, serializer }
+	return { context, outputChannel, scheduledTaskService, serializer, observeEditor }
 }
 
 const savedTask = (taskId: string) => ({ alphaEditorChat: { version: 1, currentView: { type: "task", taskId } } })
@@ -134,6 +135,26 @@ describe("opening an editor chat", () => {
 		expect(mocks.providers[0].dispose).toHaveBeenCalledOnce()
 		expect(mocks.providers[1].dispose).not.toHaveBeenCalled()
 		expect(service.dispose).not.toHaveBeenCalled()
+	})
+
+	it("subscribes to API events before manual or restored editors can create a task", async () => {
+		const options = fixture()
+		const opened = panelFixture()
+		const restored = panelFixture()
+		mocks.createWebviewPanel.mockReturnValueOnce(opened.panel)
+		const opening = openAlphaInNewTab(options)
+		await vi.runAllTimersAsync()
+		await opening
+		await options.serializer.deserializeWebviewPanel(restored.panel, savedTask("existing"))
+		expect(options.observeEditor.mock.calls).toEqual(mocks.providers.map((provider) => [provider]))
+		expect(options.observeEditor.mock.invocationCallOrder[0]).toBeLessThan(
+			mocks.providers[0].resolveWebviewView.mock.invocationCallOrder[0],
+		)
+		expect(options.observeEditor.mock.invocationCallOrder[1]).toBeLessThan(
+			mocks.providers[1].restoreEditorTask.mock.invocationCallOrder[0],
+		)
+		opened.close()
+		restored.close()
 	})
 
 	it("leaves another active group unlocked while the chat opens", async () => {

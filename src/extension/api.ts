@@ -14,7 +14,6 @@ import {
 	type ProviderSettingsEntry,
 	type TaskEvent,
 	type TaskCommand,
-	type CreateTaskOptions,
 	AlphaCodeEventName,
 	assertPrimaryMode,
 	TaskCommandName,
@@ -48,6 +47,7 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 	private readonly modelProbeLifetime = new AbortController()
 	private readonly modelProbes = new Set<Promise<ModelProbeResult>>()
 	private nextNavigation = 0
+	private sidebarNavigation = 0
 	private selectedNavigation = 0
 	private apiEditor?: WeakRef<AlphaProvider>
 
@@ -262,22 +262,25 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 				: await this.sidebarProvider.resolveApiTaskConfiguration(configuration)
 		assertSupportedApiProvider(apiConfiguration.apiProvider)
 		let provider: AlphaProvider
+		const canFocusSidebar = () => navigation >= this.sidebarNavigation && navigation >= this.selectedNavigation
 
 		if (newTab) {
 			provider = await openAlphaInNewTab({
 				context: this.context,
 				outputChannel: this.outputChannel,
 				scheduledTaskService: this.sidebarProvider.getScheduledTaskService(),
+				observeEditor: (editor) => this.registerListeners(editor),
 			})
-			this.registerListeners(provider)
 		} else {
-			await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
-
+			if (canFocusSidebar()) await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
+			if (canFocusSidebar()) this.sidebarNavigation = navigation
 			provider = this.sidebarProvider
 		}
 
-		const options: CreateTaskOptions = {
+		const options: Parameters<AlphaProvider["createTask"]>[3] = {
 			preserveExisting: true,
+			// A superseded start still owns its task, but loses the right to select the sidebar.
+			...(!newTab && (canFocusSidebar() ? { shouldFocus: canFocusSidebar } : { background: true })),
 			consecutiveMistakeLimit: Number.MAX_SAFE_INTEGER,
 			workspacePath,
 			apiConfiguration,
@@ -297,8 +300,10 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 			}
 			throw error
 		}
-		this.selectTaskView(navigation, newTab ? provider : undefined)
-		await provider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
+		if (newTab || canFocusSidebar()) {
+			this.selectTaskView(navigation, newTab ? provider : undefined)
+			await provider.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
+		}
 		return task.taskId
 	}
 
@@ -310,6 +315,12 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 			this.log(`[API#waitForWebviewLaunch] webview did not launch within ${timeoutMs}ms`)
 		}
 
+		// showTaskWithId assigns its own generation on entry. A delayed focus must
+		// not turn an older API request into the provider's newest navigation.
+		if (navigation < this.sidebarNavigation || navigation < this.selectedNavigation) {
+			throw new Error("The requested task is no longer selected")
+		}
+		this.sidebarNavigation = navigation
 		const opened = await this.sidebarProvider.showTaskWithId(taskId)
 		if (!opened || this.sidebarProvider.getCurrentTask()?.taskId !== taskId) {
 			throw new Error("The requested task is no longer selected")
@@ -419,7 +430,8 @@ export class API extends EventEmitter<AlphaCodeEvents> implements AlphaCodeAPI {
 		return this.getCurrentTaskProvider()?.viewLaunched ?? false
 	}
 
-	private registerListeners(provider: AlphaProvider) {
+	/** @internal Called when a view starts owning tasks, before any restore. */
+	public registerListeners(provider: AlphaProvider) {
 		if (this.observedProviders.has(provider)) return
 		this.observedProviders.add(provider)
 		provider.on(AlphaCodeEventName.TaskCompleted, (...completion) => {

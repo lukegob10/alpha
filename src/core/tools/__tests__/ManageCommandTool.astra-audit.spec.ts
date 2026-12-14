@@ -465,6 +465,47 @@ describe.each(["vscode", "execa"] as const)("completed %s command receipts", (pr
 })
 
 describe("native command transaction consistency", () => {
+	it.each([
+		[1, "proc"],
+		[6, "process completed with 0"],
+	] as const)("applies the initial %i-token native budget to stdout alone", async (budget, expected) => {
+		const fixture = commandFixture()
+		const execution = fixture.run("small-output", "exec_command", { cmd: "node -v", max_output_tokens: budget })
+		expect(await Promise.race([fixture.launched.then(() => "launched"), execution])).toBe("launched")
+		await fixture.finish(0)
+		const receipt = (await execution).results[0]
+		expect(receipt.commandResult).toMatchObject({ output: expected, exit_code: 0 })
+		expect(receipt.content).toContain(`Process exited with code 0\nOutput:\n${expected}`)
+	})
+
+	it("keeps the original session pollable between shell exit and the final output chunk", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+		const fixture = commandFixture()
+		const sessionId = await startBackgroundCommand(fixture)
+		const poll = (id: string) => fixture.run(id, "write_stdin", { session_id: sessionId, yield_time_ms: 0 })
+		try {
+			const overlapping = poll("before-shell-exit")
+			await vi.advanceTimersByTimeAsync(0)
+			fixture.terminalProcess.emit("shell_execution_complete", { exitCode: 7 })
+			vi.mocked(TerminalRegistry.getTerminals).mockReturnValue([])
+			await vi.advanceTimersByTimeAsync(5_000)
+			expect((await overlapping).results[0]).toMatchObject({
+				status: "success",
+				commandResult: { session_id: sessionId },
+			})
+			const final = poll("during-output-drain")
+			await vi.advanceTimersByTimeAsync(0)
+			await fixture.finish(7)
+			expect((await final).results[0].commandResult).toMatchObject({
+				exit_code: 7,
+				output: "process completed with 7",
+			})
+			expect(commandSessionRegistry.resolve(fixture.task, sessionId)).toBeUndefined()
+		} finally {
+			commandSessionRegistry.releaseForTask(fixture.task)
+		}
+	})
+
 	it("exposes launcher exit at yield and poll until the session's final receipt", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
 		const fixture = commandFixture()

@@ -9,9 +9,7 @@ import { CodeIndexSearchService, isCodeIndexSearchReady } from "./search-service
 import { CodeIndexOrchestrator } from "./orchestrator"
 import { CacheManager } from "./cache-manager"
 import { AlphaIgnoreController } from "../../core/ignore/AlphaIgnoreController"
-import fs from "fs/promises"
 import ignore from "ignore"
-import path from "path"
 import { t } from "../../i18n"
 import { arePathsEqual, getNativeWorkspaceFolder } from "../../utils/path"
 import { withIndexingCancellation } from "./shared/file-indexing"
@@ -631,18 +629,6 @@ export class CodeIndexManager {
 			return
 		}
 
-		// Create .gitignore instance
-		const ignorePath = path.join(workspacePath, ".gitignore")
-		try {
-			const content = await fs.readFile(ignorePath, "utf8")
-			ignoreInstance.add(content)
-			ignoreInstance.add(".gitignore")
-		} catch (error) {
-			// Should never happen: reading file failed even though it exists
-			console.error("Unexpected error loading .gitignore:", error)
-		}
-		if (!isCurrent()) return
-
 		// Create AlphaIgnoreController instance
 		const alphaIgnoreController = new AlphaIgnoreController(workspacePath)
 		let disposeResources = () => alphaIgnoreController.dispose()
@@ -693,8 +679,7 @@ export class CodeIndexManager {
 				workspacePath,
 				parser,
 				pendingFiles: (limit) => fileWatcher.getPendingFilePaths?.(limit) ?? [],
-				validateAccess: (filePath) =>
-					!ignoreInstance.ignores(filePath) && alphaIgnoreController.validateAccess(filePath),
+				validateAccess: (filePath) => alphaIgnoreController.validateAccess(filePath),
 			})
 			this._orchestrator = orchestrator
 			this._searchService = searchService

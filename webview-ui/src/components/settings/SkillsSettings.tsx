@@ -92,6 +92,15 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 		handleRefresh()
 	}, [handleRefresh])
 
+	useEffect(() => {
+		if (skillsError) {
+			setDeleteDialogOpen(false)
+			setSkillToDelete(null)
+			setModeDialogOpen(false)
+			setSkillToEditModes(null)
+		}
+	}, [skillsError])
+
 	const handleDeleteClick = useCallback((skill: SkillMetadata) => {
 		setSkillToDelete(skill)
 		setDeleteDialogOpen(true)
@@ -220,6 +229,7 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 											variant="ghost"
 											size="icon"
 											aria-label={t("settings:skills.configureModes")}
+											disabled={!!skillsError}
 											onClick={() => handleOpenModeDialog(skill)}>
 											<Settings className="size-4" />
 										</Button>
@@ -230,6 +240,7 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 											variant="ghost"
 											size="icon"
 											aria-label={t("settings:skills.editSkill")}
+											disabled={!!skillsError}
 											onClick={() => handleEditClick(skill)}>
 											<Edit />
 										</Button>
@@ -240,6 +251,7 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 											variant="ghost"
 											size="icon"
 											aria-label={t("settings:skills.deleteSkill")}
+											disabled={!!skillsError}
 											onClick={() => handleDeleteClick(skill)}>
 											<Trash2 className="text-destructive" />
 										</Button>
@@ -257,6 +269,7 @@ export const SkillsSettings: React.FC<SkillsSettingsProps> = ({
 			handleOpenModeDialog,
 			handleEditClick,
 			handleDeleteClick,
+			skillsError,
 			disabledBuiltinSkills,
 			onDisabledBuiltinSkillsChange,
 		],

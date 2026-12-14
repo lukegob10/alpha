@@ -1105,8 +1105,13 @@ describe("official ChatGPT authentication", () => {
 		expect((await f.service.getStatus()).connected).toBe(true)
 	})
 
-	it.each([undefined, "oaiapp_one"])("joins a code exchange when signing out %s", async (accountId) => {
+	it.each([
+		{ accountId: undefined, confirmed: true },
+		{ accountId: "oaiapp_one", confirmed: true },
+		{ accountId: undefined, confirmed: false },
+	])("joins an exchange on sign-out ($accountId, revocation $confirmed)", async ({ accountId, confirmed }) => {
 		const f = fixture()
+		if (!confirmed) f.setRevokeHandler(() => json({ error: "denied" }, 403))
 		if (accountId) {
 			seedRefreshCredentials(f.secrets)
 			await f.service.getStatus()
@@ -1122,11 +1127,13 @@ describe("official ChatGPT authentication", () => {
 		const browser = await f.nextBrowser()
 		await f.callback(browser)
 		await entered.promise
-		const logout = f.service.signOut(accountId)
 		let signedOut = false
-		void logout.then(() => {
+		const logout = f.service.signOut(accountId).finally(() => {
 			signedOut = true
 		})
+		const outcome = confirmed
+			? expect(logout).resolves.toBeUndefined()
+			: expect(logout).rejects.toMatchObject({ code: "chatgpt_revocation_unconfirmed" })
 		await assertion
 		expect(signedOut).toBe(false)
 		response.resolve(
@@ -1139,7 +1146,7 @@ describe("official ChatGPT authentication", () => {
 				scope: "chatgpt.tokens.use.direct",
 			}),
 		)
-		await logout
+		await outcome
 		expect((await f.service.getStatus()).connected).toBe(false)
 		expect(f.stored().accounts.every((account: { tokens?: unknown }) => !account.tokens)).toBe(true)
 		expect(
@@ -1171,6 +1178,53 @@ describe("official ChatGPT authentication", () => {
 			first.browser.searchParams.get("ext_agent_host_id"),
 		)
 		expect(next.browser.searchParams.get("client_id")).toBe("dynamic_agent_client")
+	})
+
+	it("revokes a cancelled reconnect without restoring a signed-out registration", async () => {
+		const f = fixture({ observe: false })
+		seedRefreshCredentials(f.secrets)
+		await f.service.signOut()
+		const signedOut = f.stored()
+		f.secretStore.store.mockClear()
+		f.fetcher.mockClear()
+		const entered = deferred<void>()
+		const response = deferred<Response>()
+		f.setTokenHandler(() => {
+			entered.resolve()
+			return response.promise
+		})
+		const { operation, browser } = await f.login({ accountId: "oaiapp_one" })
+		await entered.promise
+		const cancelled = expect(operation).rejects.toMatchObject({ name: "AbortError" })
+		f.service.cancelSignIn()
+		await cancelled
+		const settled = deferred<void>()
+		const subscription = f.service.onDidChangeStatus(() => settled.resolve())
+		response.resolve(
+			json({
+				access_token: "access-late",
+				refresh_token: "refresh-late",
+				id_token: jwt({ aud: "oaiapp_one", nonce: browser.searchParams.get("nonce") }),
+				token_type: "Bearer",
+				expires_in: 3600,
+				scope: "chatgpt.tokens.use.direct",
+			}),
+		)
+		await settled.promise
+		subscription.dispose()
+		expect(f.secretStore.store).not.toHaveBeenCalled()
+		expect(f.stored()).toEqual(signedOut)
+		expect(
+			f.fetcher.mock.calls.some(
+				([url, request]) =>
+					String(url).endsWith("/revoke") &&
+					new URLSearchParams(String(request?.body)).get("token") === "refresh-late",
+			),
+		).toBe(true)
+		for (const service of [f.service, f.create()]) {
+			await expect(service.getStatus()).resolves.toMatchObject({ connected: false })
+			await expect(service.authorizeRequest()).rejects.toThrow("Sign in")
+		}
 	})
 
 	it("keeps a newer reconnect when an older cancelled exchange for the same registration finishes last", async () => {
@@ -1235,17 +1289,7 @@ describe("official ChatGPT authentication", () => {
 			await (
 				await f.login({ newAccount: true }, { client_id: "oaiapp_newer" })
 			).operation
-			const persisted = deferred<void>()
-			const store = f.secretStore.store.getMockImplementation()!
-			f.secretStore.store.mockImplementation(async (key, value) => {
-				await store(key, value)
-				if (
-					JSON.parse(value).accounts.some(
-						(account: { id: string; tokens?: unknown }) => account.id === "oaiapp_older" && account.tokens,
-					)
-				)
-					persisted.resolve()
-			})
+			f.secretStore.store.mockClear()
 			const started = deferred<void>()
 			f.service.onDidChangeStatus((status) => {
 				if (!status.connected) started.resolve()
@@ -1262,8 +1306,8 @@ describe("official ChatGPT authentication", () => {
 					scope: "chatgpt.tokens.use.direct",
 				}),
 			)
-			await persisted.promise
 			await cleanup
+			expect(f.secretStore.store.mock.calls.some(([, value]) => value.includes("refresh-older"))).toBe(false)
 			expect((await f.service.getStatus()).connected).toBe(false)
 			if (action === "resetAccounts") expect(f.secrets.has(SECRET_KEY)).toBe(false)
 			else expect(f.stored().accounts.every((account: { tokens?: unknown }) => !account.tokens)).toBe(true)

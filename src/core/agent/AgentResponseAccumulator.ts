@@ -111,6 +111,7 @@ export class AgentResponseAccumulator {
 	private geminiResponseItem: Extract<AgentResponseItem, { type: "reasoning" }> | undefined
 	private nextToolOrder = 0
 	private nextSyntheticId = 0
+	private toolIdentityConflict = false
 	private finished = false
 	private finishPromise: Promise<AgentResponse> | undefined
 	private responseOutcome: AgentResponseOutcome | undefined
@@ -140,6 +141,25 @@ export class AgentResponseAccumulator {
 	): Promise<void> {
 		if (this.finished) {
 			throw new Error("Cannot add a response chunk after the accumulator has finished.")
+		}
+
+		// Once an index is ambiguous, no further tool fragments may alter accepted receipts.
+		if (this.toolIdentityConflict && chunk.type.startsWith("tool_call")) return
+		if (chunk.type === "tool_call_partial" || chunk.type === "tool_call") {
+			const index = chunk.type === "tool_call_partial" ? chunk.index : chunk.outputIndex
+			const id = asString(chunk.id)
+			const indexedId = index === undefined ? undefined : this.pendingToolIndexes.get(index)
+			const indexed = indexedId === undefined ? undefined : this.pendingTools.get(indexedId)
+			if (indexed && id) {
+				if (indexed.syntheticId) {
+					this.migratePendingId(indexed, id)
+				} else if (indexed.id !== id) {
+					this.toolIdentityConflict = true
+					const message = `Tool call at output index ${index} changed its stable ID.`
+					this.recordOutcome({ status: "failed", reason: message, retryable: false })
+					return this.emit({ type: "error", message, callId: id, retryable: false }, onItem)
+				}
+			}
 		}
 
 		switch (chunk.type) {
@@ -357,8 +377,6 @@ export class AgentResponseAccumulator {
 						chunk.index,
 						!idFromChunk,
 					)
-				} else if (idFromChunk && pending.id !== idFromChunk) {
-					pending = this.migratePendingId(pending, idFromChunk)
 				}
 
 				if (pending.index === undefined) {
@@ -584,6 +602,7 @@ export class AgentResponseAccumulator {
 	}
 
 	private migratePendingId(pending: PendingToolCall, newId: string): PendingToolCall {
+		pending.syntheticId = false
 		if (pending.id === newId) return pending
 
 		const existing = this.pendingTools.get(newId)
@@ -609,7 +628,6 @@ export class AgentResponseAccumulator {
 				const oldPrimaryId = primary.id
 				this.pendingTools.delete(oldPrimaryId)
 				primary.id = newId
-				primary.syntheticId = false
 				this.pendingTools.set(newId, primary)
 			}
 			primary.slot.id = primary.id
@@ -625,7 +643,6 @@ export class AgentResponseAccumulator {
 		this.pendingTools.delete(oldId)
 		pending.id = newId
 		pending.slot.id = newId
-		pending.syntheticId = false
 		pending.preflightAnnounced = false
 		this.pendingTools.set(newId, pending)
 		for (const [index, mappedId] of this.pendingToolIndexes) {

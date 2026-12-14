@@ -500,6 +500,8 @@ type PendingApiDraftSend = {
 type ManagedCreateTaskOptions = CreateTaskOptions & {
 	initialHandoffDelegation?: boolean
 	isAdmissionCurrent?: () => boolean
+	/** A newer API navigation can take focus without cancelling this task. */
+	shouldFocus?: () => boolean
 	goalAccountingBinding?: Promise<GoalAccountingBinding | undefined>
 	subagentInitialContext?: string
 	subagentFrozenInstructions?: string
@@ -1237,7 +1239,7 @@ export class AlphaProvider
 		finish: (opened: boolean) => void
 	}
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "december-2026-v3.2.52-ux-diagrams"
+	public readonly latestAnnouncementId = "december-2026-v3.2.53-chat-and-checkpoint-recovery"
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 
@@ -1639,25 +1641,7 @@ export class AlphaProvider
 			}
 		}
 
-		let task: Task | undefined = this.taskSessions?.unregister(currentTask.taskId, currentTask) ?? currentTask
-		this.taskStack = (this.taskStack ?? []).filter((alphaTask) => alphaTask.taskId !== currentTask.taskId)
-		// Unregister changes every view's registry focus. Keep the visible selection
-		// with that change before resource cleanup can suspend this operation.
-		for (const provider of this.getHostProviders()) {
-			provider.publishedTaskTranscriptRevisions.delete(currentTask.taskId)
-			if (provider.currentView.type === "task" && provider.currentView.taskId === currentTask.taskId) {
-				const nextTaskId = provider.getActiveTaskId()
-				provider.setCurrentView(
-					nextTaskId
-						? { type: "task", taskId: nextTaskId }
-						: { type: "newTaskDraft", draftId: crypto.randomUUID() },
-				)
-				// Reset only views entering a fresh draft, in the same synchronous
-				// projection that closes their task. Later metadata repair must not
-				// overwrite a mode the user selects after this transition.
-				if (!nextTaskId) provider.resetNewTaskDraftMode()
-			}
-		}
+		let task: Task | undefined = this.unregisterOwnedTask(currentTask)
 		await this.releaseScopedSkillsManager(currentTask.taskId)
 
 		if (task) {
@@ -1715,6 +1699,29 @@ export class AlphaProvider
 		}
 
 		await this.postTaskSessionStateToWebview()
+	}
+
+	private unregisterOwnedTask(currentTask: Task): Task {
+		const task = this.taskSessions?.unregister(currentTask.taskId, currentTask) ?? currentTask
+		this.taskStack = (this.taskStack ?? []).filter((alphaTask) => alphaTask.taskId !== currentTask.taskId)
+		// Unregister changes every view's registry focus. Keep the visible selection
+		// with that change before resource cleanup can suspend this operation.
+		for (const provider of this.getHostProviders()) {
+			provider.publishedTaskTranscriptRevisions.delete(currentTask.taskId)
+			if (provider.currentView.type === "task" && provider.currentView.taskId === currentTask.taskId) {
+				const nextTaskId = provider.getActiveTaskId()
+				provider.setCurrentView(
+					nextTaskId
+						? { type: "task", taskId: nextTaskId }
+						: { type: "newTaskDraft", draftId: crypto.randomUUID() },
+				)
+				// Reset only views entering a fresh draft, in the same synchronous
+				// projection that closes their task. Later metadata repair must not
+				// overwrite a mode the user selects after this transition.
+				if (!nextTaskId) provider.resetNewTaskDraftMode()
+			}
+		}
+		return task
 	}
 
 	getTaskStackSize(): number {
@@ -2197,6 +2204,8 @@ export class AlphaProvider
 			requireExplicitResume?: boolean
 			/** A restored editor may close or change selection while storage is loading. */
 			isRestoreCurrent?: () => boolean
+			/** Navigation borrows a runtime that appeared during the saved-history lookup. */
+			reuseLiveTask?: boolean
 			preserveExisting?: boolean
 			background?: boolean
 			/** Agent-driven restoration must not change the selected view's mode or profile. */
@@ -2245,13 +2254,25 @@ export class AlphaProvider
 					assertRestoreAdmission()
 					const existing = this.getLiveTask(historyItem.id)
 					const owner = this.getTaskOwner(historyItem.id)
-					// A view opened while hydration was pending borrows the canonical runtime.
-					if (existing && ((owner && owner !== this) || existing !== observedTask)) {
+					// Like Codex 15ceac7a's resume_running_thread, attach to a live thread under
+					// the ownership lock. This provider may have started it during the history lookup.
+					if (
+						existing &&
+						(options?.reuseLiveTask || (owner && owner !== this) || existing !== observedTask)
+					) {
 						if (!options?.background)
 							await this.focusTask(historyItem.id, options?.navigationGeneration, {
 								underOwnership: true,
 							})
 						assertRestoreAdmission()
+						if (
+							options?.reuseLiveTask &&
+							!options.deferTranscript &&
+							options.navigationGeneration !== undefined &&
+							this.webviewAcceptsTaskMessages
+						) {
+							this.scheduleVisibleTranscript(historyItem.id, options.navigationGeneration)
+						}
 						return existing
 					}
 					return this.createTaskWithHistoryItemUnderOwnership(historyItem, options, assertRestoreAdmission)
@@ -2552,9 +2573,12 @@ export class AlphaProvider
 		const ownsRestoredTask = () => this.getLiveTask(task.taskId) === task
 		if (!ownsRestoredTask()) return this.getLiveTask(task.taskId) ?? task
 		if (focusThisRestore() && !existingTask && options?.isRestoreCurrent) {
-			void this.postOpeningReadPreview(task, historyItem, options.isRestoreCurrent, !options.deferTranscript).catch(
-				(error) => this.log(`[task-navigation] Could not display chat preview: ${String(error)}`),
-			)
+			void this.postOpeningReadPreview(
+				task,
+				historyItem,
+				options.isRestoreCurrent,
+				!options.deferTranscript,
+			).catch((error) => this.log(`[task-navigation] Could not display chat preview: ${String(error)}`))
 		}
 
 		if (existingTask) {
@@ -4177,12 +4201,15 @@ export class AlphaProvider
 			if (!isCurrent()) return false
 			const { historyItem } = await this.getTaskWithId(id, { includeApiConversationHistory: false })
 			if (!isCurrent()) return false
-			await this.createTaskWithHistoryItem(historyItem, {
+			const task = await this.createTaskWithHistoryItem(historyItem, {
 				requireExplicitResume: true,
+				reuseLiveTask: true,
 				preserveExisting: true,
 				navigationGeneration: generation,
 				isRestoreCurrent: isCurrent,
 			})
+			// Editor attachment must not wait for hydration before launching its renderer.
+			void task.historyHydrationReady?.catch(() => this.retireFailedHistoryRestore(task))
 			return isCurrent()
 		} catch (error) {
 			if (!isCurrent()) return false
@@ -4210,6 +4237,7 @@ export class AlphaProvider
 			return false
 		}
 		let publishTranscript = false
+		let hydratingTask: Task | undefined
 		try {
 			// Selection is installed before its state publication can finish. A
 			// repeated open must take over publication, even when already selected.
@@ -4226,6 +4254,7 @@ export class AlphaProvider
 				if (!stillCurrent()) return reportSuperseded()
 				task = await this.createTaskWithHistoryItem(historyItem, {
 					preserveExisting: true,
+					reuseLiveTask: true,
 					deferTranscript: true,
 					navigationGeneration: generation,
 					isRestoreCurrent: stillCurrent,
@@ -4241,20 +4270,70 @@ export class AlphaProvider
 					this.publishedTaskTranscriptRevisions.get(id) !== transcriptRevision
 			}
 
-			if (!stillCurrent()) return reportSuperseded()
-			await this.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
-			if (!ownsOpen()) return reportSuperseded()
+			if (stillCurrent()) await this.postMessageToWebview({ type: "action", action: "chatButtonClicked" })
+			if (!ownsOpen()) {
+				const superseded = task
+				if (superseded) {
+					void superseded.historyHydrationReady?.catch(() => this.retireFailedHistoryRestore(superseded))
+				}
+				return reportSuperseded()
+			}
 			// The shell and UI transcript can paint while the runtime prepares the resume boundary.
-			if (task?.historyHydrationReady) await task.historyHydrationReady
+			if (task?.historyHydrationReady) {
+				hydratingTask = task
+				await task.historyHydrationReady
+				hydratingTask = undefined
+			}
 			if (!ownsOpen()) return reportSuperseded()
 			await postResult(true)
 			if (!ownsOpen()) return false
 			if (publishTranscript) this.scheduleVisibleTranscript(id, generation)
 			return true
 		} catch (error) {
-			if (!ownsOpen()) return reportSuperseded()
+			const ownedAtFailure = ownsOpen()
+			if (hydratingTask) await this.retireFailedHistoryRestore(hydratingTask)
+			if (!ownedAtFailure || !stillCurrent()) return reportSuperseded()
 			await postResult(false)
 			throw error
+		}
+	}
+
+	private async retireFailedHistoryRestore(task: Task): Promise<void> {
+		const id = task.taskId
+		const owner = this.getTaskOwner(id)
+		if (!owner) return
+		try {
+			await owner.taskSessions.runOwnershipOperation(id, async () => {
+				// Cancellation, replacement and deletion each have their own persistence boundary.
+				if (
+					owner._disposed ||
+					owner.getLiveTask(id) !== task ||
+					task.isInitialized ||
+					task.abort ||
+					task.abandoned ||
+					owner.taskSessions.isHistoryDeleting(id)
+				)
+					return
+				const peers = owner.getHostProviders().filter((provider) => !provider._disposed)
+				const affected = peers.filter((provider) => provider.isTaskSelected(id))
+				// abortTask saves the partially hydrated UI and records an interruption. A failed
+				// read must leave the saved chat and its command artifacts intact for a fresh retry.
+				task.dispose({ preserveCommandOutputArtifacts: true })
+				owner.unregisterOwnedTask(task)
+				owner.taskEventListeners.delete(task)
+				for (const provider of peers) {
+					const publication = affected.includes(provider)
+						? provider.postTaskStateToWebview({ clearManagedAgentTree: true })
+						: provider.postLocalTaskSessionStateToWebview({ includeManagedAgentTree: false })
+					void publication.catch((error) => {
+						provider.log(`Failed to refresh the selection after chat recovery failed: ${String(error)}`)
+					})
+				}
+				await owner.releaseScopedSkillsManager(id)
+				await task.waitForTermination()
+			})
+		} catch (error) {
+			owner.log(`Failed to release task ${id} after history recovery failed: ${String(error)}`)
 		}
 	}
 
@@ -6531,7 +6610,7 @@ export class AlphaProvider
 			soundEnabled: stateValues.soundEnabled ?? false,
 			enableCheckpoints: stateValues.enableCheckpoints ?? true,
 			checkpointTimeout: stateValues.checkpointTimeout ?? DEFAULT_CHECKPOINT_TIMEOUT_SECONDS,
-			soundVolume: stateValues.soundVolume,
+			soundVolume: stateValues.soundVolume ?? 0.5,
 			writeDelayMs: stateValues.writeDelayMs ?? DEFAULT_WRITE_DELAY_MS,
 			terminalShellIntegrationTimeout:
 				stateValues.terminalShellIntegrationTimeout ?? Terminal.defaultShellIntegrationTimeout,
@@ -9832,7 +9911,7 @@ export class AlphaProvider
 		assertSupportedApiProvider(apiConfiguration.apiProvider)
 
 		const preserveExisting = options.preserveExisting !== false
-		if (!parentTask && preserveExisting && !options.background) {
+		if (!parentTask && preserveExisting && !options.background && options.shouldFocus?.() !== false) {
 			await this.finalizeActiveCompletionCandidate()
 			this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 		}
@@ -9842,7 +9921,8 @@ export class AlphaProvider
 		this.assertTaskAdmissionOpen(options.isAdmissionCurrent)
 
 		const {
-			background,
+			background: requestedBackground,
+			shouldFocus,
 			isAdmissionCurrent,
 			apiConfiguration: _optionApiConfiguration,
 			taskApiConfigName: _optionTaskApiConfigName,
@@ -9906,6 +9986,9 @@ export class AlphaProvider
 				this.assertTaskAdmissionOpen()
 			}
 
+			const background = requestedBackground || shouldFocus?.() === false
+			// Supersede older history opens at the point this API start commits selection.
+			if (shouldFocus && !background) this.taskNavigationGeneration++
 			const modePersistence =
 				!parentTask && !background
 					? this.updateGlobalState("mode", topLevelTaskMode ?? defaultModeSlug).catch((error) => {
@@ -15442,9 +15525,8 @@ export class AlphaProvider
 		try {
 			return await this.executeSubagentEnvelope(envelope, signal, acceptCompletion)
 		} catch (error) {
-			if (signal.aborted && error === signal.reason) throw error
-			// A managed-agent control record exists before its Task. Preserve the
-			// distinction so presentation never advertises an unresolvable task ID.
+			// A cancelled checkout can leave a control record without a Task. Keep
+			// the abort cause for status, and mark the missing task for UI and follow-up.
 			if (this.getLiveTask(envelope.id) || this.taskHistoryStore.get(envelope.id)) throw error
 			const message = error instanceof Error ? error.message : String(error)
 			throw new InternalTaskNeverLaunchedError(message, { cause: error })
@@ -17252,7 +17334,9 @@ export class AlphaProvider
 				const location = { taskId: id, globalStoragePath: this.context.globalStorageUri.fsPath }
 				void this.taskSessions
 					.primeRecentStoredReadPreview(id, () => readStoredTaskReadPreview(location))
-					.catch((error) => this.log(`[task-navigation] Could not cache completed chat preview: ${String(error)}`))
+					.catch((error) =>
+						this.log(`[task-navigation] Could not cache completed chat preview: ${String(error)}`),
+					)
 				this.taskSessions.clearLifecycleSnapshot(id)
 				this.taskSessions.clearLifecycleDegraded(id)
 				for (const detach of this.taskEventListeners.get(task) ?? []) detach()

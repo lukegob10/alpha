@@ -82,6 +82,9 @@ export function invalidPersistedApiMessages(value: unknown): string | undefined 
 		if (candidate.reasoning_content !== undefined && typeof candidate.reasoning_content !== "string") {
 			return `${location} has invalid reasoning content`
 		}
+		if (candidate.agentResponseItems !== undefined && !hasReplayableResponseItems(candidate.agentResponseItems)) {
+			return `${location} has invalid agent response items`
+		}
 		if (candidate.native_compaction !== undefined) {
 			const checkpoint = nativeCompactionCheckpointSchema.safeParse(candidate.native_compaction)
 			if (
@@ -190,6 +193,22 @@ export function invalidPersistedApiMessages(value: unknown): string | undefined 
 
 function isTypedContentBlock(value: unknown): value is Record<string, unknown> {
 	return isRecord(value) && hasNonemptyId(value.type)
+}
+
+/** Thread history and mail recovery read these strings directly. Preserve unfamiliar item variants. */
+function hasReplayableResponseItems(value: unknown): boolean {
+	if (!Array.isArray(value)) return false
+	for (const item of value) {
+		if (!isTypedContentBlock(item)) return false
+		if ((item.type === "text" || item.type === "reasoning") && typeof item.text !== "string") return false
+		if (item.type === "tool_call" && (typeof item.id !== "string" || typeof item.name !== "string")) return false
+		if (item.type === "reasoning") {
+			for (const field of ["signature", "encryptedContent", "redactedData"]) {
+				if (item[field] !== undefined && typeof item[field] !== "string") return false
+			}
+		}
+	}
+	return true
 }
 
 function invalidTextOrImageBlock(block: Record<string, unknown>): string | undefined {

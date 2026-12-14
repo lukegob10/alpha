@@ -309,6 +309,30 @@ describe("listFiles cancellation and strict execution", () => {
 		},
 	)
 
+	it.each(["timeout", "error exit", "unexpected signal"])(
+		"rejects partial recursive file discovery after %s without disabling Git ignore rules",
+		async (failure) => {
+			vi.useFakeTimers()
+			const ripgrep = createMockRipgrepProcess()
+			vi.mocked(childProcess.spawn).mockReturnValue(ripgrep.process as any)
+			const listing = listFiles("/test/project", true, 10, undefined, {
+				includeDirectories: false,
+				rejectOnError: true,
+			})
+			const rejection = expect(listing).rejects.toThrow(
+				failure === "timeout" ? "File listing timed out" : "ripgrep process exited",
+			)
+			await waitForRipgrepSpawn()
+			expect(vi.mocked(childProcess.spawn).mock.calls[0][1]).not.toContain("--no-ignore")
+			ripgrep.emitData("partial.ts\n")
+			if (failure === "timeout") await vi.advanceTimersByTimeAsync(10_000)
+			if (failure === "error exit") ripgrep.emitClose(2)
+			else ripgrep.emitClose(null, "SIGTERM")
+			await rejection
+			expect(vi.getTimerCount()).toBe(0)
+		},
+	)
+
 	it("preserves legacy partial results on a nonzero process exit", async () => {
 		const ripgrep = createMockRipgrepProcess()
 		vi.mocked(childProcess.spawn).mockReturnValue(ripgrep.process as any)

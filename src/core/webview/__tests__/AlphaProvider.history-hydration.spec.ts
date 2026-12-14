@@ -7,8 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { Task } from "../../task/Task"
 import * as apiMessages from "../../task-persistence/apiMessages"
-import { saveTaskMessages } from "../../task-persistence/taskMessages"
+import { readTaskMessages, saveTaskMessages } from "../../task-persistence/taskMessages"
 import { AlphaProvider } from "../AlphaProvider"
+import { TaskSessionRegistry } from "../TaskSessionRegistry"
 
 vi.mock("vscode", async (importOriginal) => ({
 	...(await importOriginal<typeof import("vscode")>()),
@@ -58,15 +59,18 @@ describe("foreground task history hydration", () => {
 		vi.spyOn(console, "error").mockImplementation(() => undefined)
 		const post = vi.fn(async (_message: ExtensionMessage) => undefined)
 		const scheduleVisibleTranscript = vi.fn()
+		const taskSessions = new TaskSessionRegistry()
 		let task!: Task
 		const provider: AlphaProvider = Object.assign(Object.create(AlphaProvider.prototype), {
 			context: { globalStorageUri: { fsPath: storage } },
 			taskNavigationGeneration: 0,
 			currentView: { type: "newTaskDraft" },
 			taskHistoryStoreReady: Promise.resolve(),
+			taskSessions,
+			taskStack: [],
+			taskEventListeners: new WeakMap(),
+			publishedTaskTranscriptRevisions: new Map(),
 			focusTask: vi.fn(async () => false),
-			getCurrentTask: () => task,
-			getLiveTask: () => task,
 			getTaskWithId: vi.fn(async () => ({ historyItem })),
 			postMessageToWebview: post,
 			postTaskStateToWebview: vi.fn(async () => preview.resolve()),
@@ -78,6 +82,10 @@ describe("foreground task history hydration", () => {
 					historyItem,
 					workspacePath: storage,
 					apiConfiguration: { apiProvider: "openai", openAiApiKey: "test-key" },
+					onCreated: (instance) => {
+						taskSessions.register(instance)
+						Object.assign(provider, { currentView: { type: "task", taskId: instance.taskId } })
+					},
 				})
 				return task
 			},
@@ -93,6 +101,8 @@ describe("foreground task history hydration", () => {
 			expect(post).not.toHaveBeenCalledWith({ type: "taskOpenResult", taskId: task.taskId, success: true })
 			providerRead.reject(failure)
 			await failed
+			expect(provider.getLiveTask(historyItem.id)).toBeUndefined()
+			expect(await readTaskMessages({ taskId: historyItem.id, globalStoragePath: storage })).toEqual(messages)
 			expect(post).toHaveBeenCalledWith({ type: "taskOpenResult", taskId: task.taskId, success: false })
 			expect(scheduleVisibleTranscript).not.toHaveBeenCalled()
 			expect(ask).not.toHaveBeenCalled()
@@ -100,7 +110,7 @@ describe("foreground task history hydration", () => {
 			providerRead.resolve([])
 			await opening.catch(() => undefined)
 			await task?.messageQueueService.ready
-			task?.dispose({ preserveCommandOutputArtifacts: true })
+			if (provider.getLiveTask(historyItem.id)) task.dispose({ preserveCommandOutputArtifacts: true })
 		}
 	})
 })

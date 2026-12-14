@@ -124,7 +124,7 @@ export class BoundedDelegationManager {
 
 	private abortRun(taskId: string, kind: InternalTaskCancellationKind, reason: string | Error): boolean {
 		const run = this.activeRuns.get(taskId)
-		if (!run || run.controller.signal.aborted || (kind === "interrupted" && run.completionAccepted)) return false
+		if (!run || run.controller.signal.aborted || run.completionAccepted) return false
 
 		run.controller.abort(
 			new InternalTaskCancellationError(kind, cancellationMessage(reason, "Internal task cancelled by user")),
@@ -164,8 +164,11 @@ export class BoundedDelegationManager {
 		const run = { controller, completionAccepted: false }
 		this.activeRuns.set(envelope.id, run)
 		const cancelFromParent = () => {
+			// Codex 15ceac7a derives the outcome from TurnComplete. Alpha may still
+			// be committing that outcome to child history and the parent mailbox.
+			if (run.completionAccepted) return
 			if (parentSignal?.reason instanceof HostShutdownInterruption) {
-				if (!run.completionAccepted) controller.abort(parentSignal.reason)
+				controller.abort(parentSignal.reason)
 				return
 			}
 			controller.abort(
@@ -220,10 +223,12 @@ export class BoundedDelegationManager {
 				requiresParentVerification: result.changedFiles.length > 0,
 			}
 		} catch (error) {
+			const neverLaunched = error instanceof InternalTaskNeverLaunchedError
+			const cause = neverLaunched ? error.cause : error
 			const cancellationError =
-				error === controller.signal.reason ||
-				error instanceof InternalTaskCancellationError ||
-				(error instanceof Error && error.name === "AbortError")
+				cause === controller.signal.reason ||
+				cause instanceof InternalTaskCancellationError ||
+				(cause instanceof Error && cause.name === "AbortError")
 			const status =
 				controller.signal.aborted && cancellationError
 					? this.getCancellationStatus(controller.signal)
@@ -239,10 +244,10 @@ export class BoundedDelegationManager {
 				usage: { durationMs: Date.now() - started },
 				modelRouteId: envelope.modelRoute.id,
 				requiresParentVerification: false,
-				stopReason: controller.signal.aborted
-					? this.getCancellationStopReason(controller.signal)
-					: error instanceof InternalTaskNeverLaunchedError
-						? "never_launched"
+				stopReason: neverLaunched
+					? "never_launched"
+					: controller.signal.aborted
+						? this.getCancellationStopReason(controller.signal)
 						: "failed",
 			}
 		} finally {

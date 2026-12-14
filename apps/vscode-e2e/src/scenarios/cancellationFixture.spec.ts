@@ -6,10 +6,10 @@ import * as path from "node:path"
 import { test } from "node:test"
 
 import {
+	CANCELLATION_PROCESS_STATE_ENV,
 	isProcessAlive,
 	readProcessTreeObservation,
 	startNonCooperativeHttpStream,
-	terminateProcessTree,
 	writeProcessTreeFixture,
 	CancellationStreamAI,
 } from "./cancellationFixture"
@@ -76,11 +76,39 @@ test("provider fixture observes the task signal and aborts its held HTTP read", 
 	}
 })
 
+test("confirmed exit retires the fixture PIDs before recovery can reuse them", async (context) => {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "alpha-cancel-reuse-")))
+	try {
+		const fixture = await writeProcessTreeFixture(root)
+		const observation = { commandPid: 123, descendantActualPid: 456 }
+		let reused = false
+		const probe = context.mock.method(process, "kill", (_pid: number, signal?: number | NodeJS.Signals) => {
+			assert.equal(signal, 0)
+			if (reused) return true as const
+			throw Object.assign(new Error("gone"), { code: "ESRCH" })
+		})
+		assert.equal(fixture.observeExit({}), false)
+		assert.equal(fixture.observeExit(observation), true)
+		reused = true
+		assert.equal(fixture.observeExit(observation), true)
+		await fixture.requestStop()
+		assert.equal(probe.mock.callCount(), 2)
+		assert.ok(!(await fs.readdir(fixture.directory)).some((file) => file.endsWith(".stop")))
+	} finally {
+		await fs.rm(root, { recursive: true, force: true })
+	}
+})
+
 test("process fixture has a real command and grandchild that can be terminated", async () => {
 	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "alpha-cancel-fixture-")))
 	const fixture = await writeProcessTreeFixture(root)
 	let observation = await readProcessTreeObservation(fixture.statePath)
-	const child = spawn(process.execPath, [fixture.commandPath], { cwd: root, stdio: "ignore", windowsHide: true })
+	const child = spawn(process.execPath, [fixture.commandPath], {
+		cwd: root,
+		stdio: "ignore",
+		windowsHide: true,
+		env: { ...process.env, [CANCELLATION_PROCESS_STATE_ENV]: fixture.statePath },
+	})
 	try {
 		await waitFor(async () => {
 			observation = await readProcessTreeObservation(fixture.statePath)
@@ -90,14 +118,15 @@ test("process fixture has a real command and grandchild that can be terminated",
 				observation.descendantReadyAt !== undefined
 			)
 		})
+		assert.equal(observation.commandPid, child.pid)
 		assert.equal(isProcessAlive(observation.commandPid), true)
 		assert.equal(isProcessAlive(observation.descendantActualPid), true)
 		assert.equal(observation.descendantActualPid, observation.descendantPid)
 		assert.equal(observation.descendantParentPid, observation.commandPid)
 	} finally {
 		observation = await readProcessTreeObservation(fixture.statePath)
-		await terminateProcessTree(observation)
-		child.kill()
+		await fixture.requestStop()
+		await fixture.requestStop()
 		await waitFor(
 			() => !isProcessAlive(observation.commandPid) && !isProcessAlive(observation.descendantActualPid),
 		).catch(() => undefined)

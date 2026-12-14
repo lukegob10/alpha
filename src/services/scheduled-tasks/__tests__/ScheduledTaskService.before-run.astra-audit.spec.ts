@@ -102,6 +102,7 @@ describe("before-run notifications remain advisory", () => {
 		const provider = Object.assign(new EventEmitter(), {
 			createTask: vi.fn(async () => ({
 				taskId: `alpha-${++count}`,
+				getTaskLifetimeCancellationSignal: () => new AbortController().signal,
 				prepareReasoningForAdmission: vi.fn(async () => undefined),
 				start,
 				abortTask,

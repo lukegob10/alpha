@@ -216,8 +216,14 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 		}),
 	)
 
-	registerCommands({ context, outputChannel, provider, scheduledTaskService })
-	registerEditorChatSerializer({ context, outputChannel, scheduledTaskService })
+	const editorOptions = {
+		context,
+		outputChannel,
+		scheduledTaskService,
+		observeEditor: (editor: AlphaProvider) => api.registerListeners(editor),
+	}
+	registerCommands({ ...editorOptions, provider })
+	registerEditorChatSerializer(editorOptions)
 	registerHtmlDocumentViewer(context)
 
 	/**

@@ -70,6 +70,7 @@ type EditorPanelOptions = {
 	context: vscode.ExtensionContext
 	outputChannel: vscode.OutputChannel
 	scheduledTaskService?: ScheduledTaskService
+	observeEditor?: (provider: AlphaProvider) => void
 }
 
 export type RegisterCommandOptions = EditorPanelOptions & {
@@ -96,6 +97,7 @@ const getCommandsMap = ({
 	outputChannel,
 	provider,
 	scheduledTaskService,
+	observeEditor,
 }: RegisterCommandOptions): Record<CommandId, any> => ({
 	activationCompleted: () => {},
 	diffReviewActions: showDiffReviewActions,
@@ -136,8 +138,8 @@ const getCommandsMap = ({
 			action: "newChatButtonClicked",
 		})
 	},
-	popoutButtonClicked: () => openAlphaInNewTab({ context, outputChannel, scheduledTaskService }),
-	openInNewTab: () => openAlphaInNewTab({ context, outputChannel, scheduledTaskService }),
+	popoutButtonClicked: () => openAlphaInNewTab({ context, outputChannel, scheduledTaskService, observeEditor }),
+	openInNewTab: () => openAlphaInNewTab({ context, outputChannel, scheduledTaskService, observeEditor }),
 	settingsButtonClicked: () => {
 		const visibleProvider = getVisibleProviderOrLog(outputChannel)
 
@@ -273,7 +275,7 @@ const getCommandsMap = ({
 class EditorPanelClosedError extends Error {}
 
 async function attachAlphaEditorPanel(
-	{ context, outputChannel, scheduledTaskService }: EditorPanelOptions,
+	{ context, outputChannel, scheduledTaskService, observeEditor }: EditorPanelOptions,
 	panel: vscode.WebviewPanel,
 	state?: EditorChatState,
 ): Promise<{ provider: AlphaProvider; isOpen: () => boolean }> {
@@ -292,6 +294,8 @@ async function attachAlphaEditorPanel(
 		if (closed) throw new EditorPanelClosedError()
 		provider = new AlphaProvider(context, outputChannel, "editor", contextProxy)
 		if (scheduledTaskService) provider.setScheduledTaskService(scheduledTaskService)
+		// Restore can create the canonical runtime before the webview launches.
+		observeEditor?.(provider)
 		panel.iconPath = {
 			light: vscode.Uri.joinPath(context.extensionUri, "assets", "icons", "panel-light.svg"),
 			dark: vscode.Uri.joinPath(context.extensionUri, "assets", "icons", "panel-dark.svg"),

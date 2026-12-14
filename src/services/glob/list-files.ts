@@ -84,8 +84,8 @@ async function listFilesWithinBudget(
 	if (limit === 0) {
 		return [[], false]
 	}
-	if (options.rejectOnError && recursive) {
-		throw new Error("Strict file listings support only nonrecursive directories.")
+	if (options.rejectOnError && recursive && options.includeDirectories !== false) {
+		throw new Error("Strict recursive listings support only files.")
 	}
 
 	// Handle special directories
@@ -93,11 +93,15 @@ async function listFilesWithinBudget(
 	signal?.throwIfAborted()
 
 	if (specialResult) {
+		if (options.rejectOnError && recursive) {
+			throw new Error("Cannot enumerate all files in the home or root directory.")
+		}
 		return specialResult
 	}
-	const strictIgnore = options.rejectOnError
-		? await createStrictIgnoreInstance(dirPath, options.workspaceRoot ?? dirPath, signal)
-		: undefined
+	const strictIgnore =
+		options.rejectOnError && !recursive
+			? await createStrictIgnoreInstance(dirPath, options.workspaceRoot ?? dirPath, signal)
+			: undefined
 
 	// Get ripgrep path
 	const rgPath = await getRipgrepPath()
@@ -285,7 +289,7 @@ async function listFilesWithRipgrep(
 	options: ListFilesOptions = {},
 ): Promise<string[]> {
 	const rgArgs = buildRipgrepArgs(dirPath, recursive, options.followSymlinks)
-	if (options.rejectOnError) {
+	if (options.rejectOnError && !recursive) {
 		// The top-level -g * include already overrides ignore rules for files.
 		// Keep rg from independently reading unbounded ignore or config files;
 		// directory filtering uses the bounded workspace rules loaded above.

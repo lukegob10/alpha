@@ -18,6 +18,24 @@ describe("OpenAI compatible reasoning details transport", () => {
 
 	beforeEach(() => mockCreate.mockReset())
 
+	it("isolates late reasoning deltas from the next R1 request", async () => {
+		const handler = new OpenAiHandler({ openAiModelId: "deepseek-reasoner" })
+		const delta = (text: string) => ({ choices: [{ delta: { reasoning_content: text } }] })
+		mockCreate.mockResolvedValueOnce([delta("old"), delta("late")]).mockResolvedValueOnce([delta("current")])
+		const previous = handler.createMessage("", [])
+		const current = handler.createMessage("", [])
+		try {
+			await previous.next()
+			expect(handler.getR1ReasoningContent()).toBe("old")
+			await current.next()
+			await previous.next()
+			expect(handler.getR1ReasoningContent()).toBe("current")
+		} finally {
+			await previous.return(undefined)
+			await current.return(undefined)
+		}
+	})
+
 	it.each([false, true])("replays response state and the matching tool result (streaming=%s)", async (streaming) => {
 		mockCreate.mockImplementationOnce(async () =>
 			streaming

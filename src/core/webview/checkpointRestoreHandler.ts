@@ -77,6 +77,16 @@ async function reopenRewoundTask(
 	if (requester !== owner && requester.getCurrentTask() === restored) await requester.postTaskStateToWebview()
 }
 
+// A cold history has checkpoint rows but no service. Initialization needs the live task's cancellation signal.
+async function prepareCheckpointRestore(task: Task, isCurrent: () => boolean): Promise<void> {
+	await task.historyHydrationReady
+	if (!isCurrent()) return
+	const { getCheckpointService } = await import("../checkpoints")
+	if (!isCurrent()) return
+	const service = await getCheckpointService(task)
+	if (!service && isCurrent()) throw new Error("The checkpoint is no longer available")
+}
+
 export async function handleDirectCheckpointRestore(
 	requester: AlphaProvider,
 	{ task, owner }: CheckpointRestoreTarget,
@@ -90,14 +100,8 @@ export async function handleDirectCheckpointRestore(
 
 	let failed = false
 	try {
-		await task.historyHydrationReady
+		await prepareCheckpointRestore(task, isRestoreCurrent)
 		if (!isRestoreCurrent()) return
-		// Initialization can use the task's lifetime only until we stop it.
-		const { getCheckpointService } = await import("../checkpoints")
-		if (!isRestoreCurrent()) return
-		const service = await getCheckpointService(task)
-		if (!isRestoreCurrent()) return
-		if (!service) throw new Error("The checkpoint is no longer available")
 
 		ownsCancellation = await owner.cancelTask(task.taskId, "checkpoint_restore", undefined, task)
 		if (!ownsCancellation || !isCurrentTask()) return
@@ -146,6 +150,10 @@ export async function restartTaskFromMessage(
 	pendingRestarts.add(task)
 	try {
 		assertCurrentTask()
+		if (checkpoint) {
+			await prepareCheckpointRestore(task, () => owner.getLiveTask(task.taskId) === task)
+			assertCurrentTask()
+		}
 		const abortResult = task.abort ? undefined : await task.abortTask()
 		await awaitTaskCancellationBoundary(task, abortResult)
 		const rewind = async () => {
@@ -200,6 +208,8 @@ export async function handleCheckpointRestoreOperation(config: CheckpointRestore
 			if (owner.getLiveTask(currentAlpha.taskId) !== currentAlpha)
 				throw new Error("The task changed before its checkpoint could be restored")
 		}
+		assertCurrentTask()
+		await prepareCheckpointRestore(currentAlpha, () => owner.getLiveTask(currentAlpha.taskId) === currentAlpha)
 		assertCurrentTask()
 		const abortResult = currentAlpha.abort ? undefined : await currentAlpha.abortTask()
 		await awaitTaskCancellationBoundary(currentAlpha, abortResult)

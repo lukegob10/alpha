@@ -47,6 +47,7 @@ import { formatResponse } from "../prompts/responses"
 import { getModeBySlug } from "../../shared/modes"
 import { sanitizeToolUseId } from "../../utils/tool-id"
 import { AskIgnoredError } from "../task/AskIgnoredError"
+import { WorkspaceMutationCancelledError } from "../task/WorkspaceMutationGate"
 import { AlphaProtectedController } from "../protect/AlphaProtectedController"
 import type { Task } from "../task/Task"
 import { validateToolUse } from "../tools/validateToolUse"
@@ -559,6 +560,7 @@ interface PreparedCall {
 	mcpApprovalPrepared?: boolean
 	mcpReadPrepared?: boolean
 	commandCollector?: ToolResultCollector
+	commandRunStarted?: boolean
 	commandApproval?: { command: string; response: ToolApprovalResponse }
 	preparationResult?: ToolSchedulerResult
 	preparationDurationMs?: number
@@ -1389,7 +1391,9 @@ export class ToolScheduler {
 		if (rejectedOwner) {
 			// A rejected run never returns its presentation finalizer. Its real
 			// process/archive owner must still join before any receipt or next window.
-			const rejected = rejectedOwner.settleRejectedRun?.()
+			// A command held at its launch gate has only an approval collector. Replaying
+			// that empty collector would replace its pre-dispatch cancellation with success.
+			const rejected = item.commandRunStarted ? rejectedOwner.settleRejectedRun?.() : undefined
 			if (rejected) item.finalizeCommand = rejected.finalize
 			const [cleanup] = await Promise.allSettled([rejected?.cleanup ?? this.disposeCommandReads([item])])
 			assertOwnership?.()
@@ -1953,8 +1957,9 @@ export class ToolScheduler {
 		return { results, ...(failure ? { failure } : {}) }
 	}
 
-	private cancelledResultFor(call: AgentToolCall): ToolSchedulerResult {
-		const effectMayHaveStarted = this.effectStartedCallIds.has(sanitizeToolUseId(call.id))
+	private cancelledResultFor(call: AgentToolCall, stage?: "before_dispatch"): ToolSchedulerResult {
+		const effectMayHaveStarted =
+			stage !== "before_dispatch" && this.effectStartedCallIds.has(sanitizeToolUseId(call.id))
 		return {
 			callId: call.id,
 			name: call.name,
@@ -2457,6 +2462,14 @@ export class ToolScheduler {
 			reject("policy_denied", "capability")
 		}
 
+		// Mode policy takes precedence, including Plan's artifact-only write_stdin contract.
+		if (!prepared.validationError && descriptor.argumentError) {
+			const error = descriptor.argumentError(rawArguments, call.name)
+			if (error) {
+				prepared.validationError = error
+				reject("invalid_arguments")
+			}
+		}
 		prepared.descriptor = descriptor
 		prepared.toolCall = toolCall
 		return prepared
@@ -3209,6 +3222,7 @@ export class ToolScheduler {
 			toolCallId: prepared.call.id,
 			capturePostToolUse: this.options.postToolUse !== undefined,
 			signal: toolSignal,
+			admissionSignal: this.admissionSignal,
 			resolveCommandTimeoutMs: (requestedTimeoutMs, command) =>
 				resolveCommandTimeoutMs(this.options.policy, requestedTimeoutMs ?? 0, command),
 		}
@@ -3270,6 +3284,7 @@ export class ToolScheduler {
 					prepared.usageRecorded = true
 				}
 				executionAdmitted = true
+				if (startsAuditedCommandRead) prepared.commandRunStarted = true
 				execution = prepareCommand
 					? (preparation.preflight
 							? preparation.preflight.then((approve) => {
@@ -3312,9 +3327,14 @@ export class ToolScheduler {
 				void execution.catch(() => {})
 			})
 			await execution
-			if (!executionAdmitted && this.admissionClosed()) return this.cancelledResultFor(prepared.call)
+			if (!executionAdmitted && this.admissionClosed())
+				return this.cancelledResultFor(prepared.call, "before_dispatch")
 			if (this.effectFenceFailure?.call.id === prepared.call.id) throw this.effectFenceFailure
 		} catch (error) {
+			// Like Codex 15ceac7a tools/parallel.rs, cancellation at an execution gate
+			// is pre-dispatch even if approval already recorded a durable effect intent.
+			if (error instanceof WorkspaceMutationCancelledError && this.admissionSignal.aborted)
+				return this.cancelledResultFor(prepared.call, "before_dispatch")
 			const fence = this.effectFenceFailure
 			// Node abortable APIs reject with an AbortError whose cause is the supplied signal reason.
 			const interruptedBySiblingFence =

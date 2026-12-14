@@ -6,10 +6,11 @@ import type { AlphaMessage } from "@alpha-code/types"
 
 import { vscode } from "@src/utils/vscode"
 import { Button } from "@src/components/ui"
-import { useShellState } from "@src/context/ExtensionStateContext"
 
 type AutoApprovedRequestLimitWarningProps = {
 	message: AlphaMessage
+	taskId?: string
+	activeAskTs?: number | null
 }
 
 const approvalLimitSchema = z.object({
@@ -17,9 +18,9 @@ const approvalLimitSchema = z.object({
 	type: z.enum(["requests", "cost"]).default("requests"),
 })
 
-export const AutoApprovedRequestLimitWarning = memo(({ message }: AutoApprovedRequestLimitWarningProps) => {
+export const AutoApprovedRequestLimitWarning = memo((props: AutoApprovedRequestLimitWarningProps) => {
+	const { message, taskId, activeAskTs } = props
 	const [buttonClicked, setButtonClicked] = useState(false)
-	const { currentTaskId } = useShellState()
 	if (buttonClicked || !message.text) return null
 
 	let payload: unknown
@@ -64,19 +65,22 @@ export const AutoApprovedRequestLimitWarning = memo(({ message }: AutoApprovedRe
 				<div className="flex justify-between items-center">
 					<Trans i18nKey={descriptionKey} ns="chat" values={{ count }} />
 				</div>
-				<Button
-					style={{ width: "100%", padding: "6px", borderRadius: "4px" }}
-					onClick={(e) => {
-						e.preventDefault()
-						setButtonClicked(true)
-						vscode.postMessage({
-							type: "askResponse",
-							askResponse: "yesButtonClicked",
-							...(currentTaskId ? { taskId: currentTaskId } : {}),
-						})
-					}}>
-					<Trans i18nKey={buttonKey} ns="chat" />
-				</Button>
+				{taskId && activeAskTs === message.ts && !message.partial && !message.isAnswered && (
+					<Button
+						style={{ width: "100%", padding: "6px", borderRadius: "4px" }}
+						onClick={(e) => {
+							e.preventDefault()
+							setButtonClicked(true)
+							vscode.postMessage({
+								type: "askResponse",
+								askResponse: "yesButtonClicked",
+								taskId,
+								askMessageTs: message.ts,
+							})
+						}}>
+						<Trans i18nKey={buttonKey} ns="chat" />
+					</Button>
+				)}
 			</div>
 		</>
 	)

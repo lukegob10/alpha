@@ -110,6 +110,80 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 		})
 
 		describe(`${klass.name}#initShadowGit`, () => {
+			it("does not replace a competing service's published first snapshot", async () => {
+				const shadowDir = await fs.mkdtemp(path.join(tmpDir, "competing-"))
+				const winner = new klass(taskId, shadowDir, service.workspaceDir, () => {})
+				class SlowerService extends RepoPerTaskCheckpointService {
+					protected override async writeExcludeFile(dotGitDir = this.dotGitDir) {
+						await super.writeExcludeFile(dotGitDir)
+						await winner.initShadowGit()
+						await fs.writeFile(testFile, "changed after the first commit")
+					}
+				}
+				const slower = new SlowerService(taskId, shadowDir, service.workspaceDir, () => {})
+				await expect(slower.initShadowGit()).rejects.toThrow()
+				expect(slower.isInitialized).toBe(false)
+				expect(await simpleGit(shadowDir).revparse(["HEAD"])).toBe(winner.baseHash)
+				expect(await fs.readdir(shadowDir)).toEqual([".git"])
+			})
+
+			it("recovers if the first cancelled add strands its index lock", async () => {
+				const shadowDir = await fs.mkdtemp(path.join(tmpDir, "cancelled-"))
+				const controller = new AbortController()
+				class CancelAtFirstSnapshot extends RepoPerTaskCheckpointService {
+					protected override async writeExcludeFile(dotGitDir = this.dotGitDir) {
+						// Simulate a killed Git process that cannot clean up its own lock.
+						await fs.writeFile(path.join(dotGitDir, "index.lock"), "", { flag: "wx" })
+						controller.abort(new Error("stop before staging"))
+					}
+				}
+				const interrupted = new CancelAtFirstSnapshot(taskId, shadowDir, service.workspaceDir, () => {})
+				await expect(interrupted.initShadowGit(undefined, controller.signal)).rejects.toThrow(
+					"stop before staging",
+				)
+				const reopened = new klass(taskId, shadowDir, service.workspaceDir, () => {})
+				await expect(reopened.initShadowGit()).resolves.toMatchObject({ created: true })
+				expect(await fs.readdir(shadowDir)).toEqual([".git"])
+			})
+
+			it.each([false, true])("recovers an interrupted first snapshot (configured = %s)", async (configured) => {
+				const shadowDir = await fs.mkdtemp(path.join(tmpDir, "interrupted-"))
+				const git = simpleGit(shadowDir)
+				await git.init()
+				if (configured) {
+					await git.addConfig("core.worktree", service.workspaceDir)
+					await fs.writeFile(path.join(service.workspaceDir, "stale.log"), "partial stage")
+					await git.add(["-f", "stale.log"])
+				}
+				const reopened = new klass(taskId, shadowDir, service.workspaceDir, () => {})
+				await expect(reopened.initShadowGit()).resolves.toMatchObject({ created: true })
+				expect(await git.raw(["ls-files", "--", "stale.log"])).toBe("")
+				await fs.writeFile(testFile, "second snapshot")
+				expect((await reopened.saveCheckpoint("after recovery"))?.commit).toBeTruthy()
+				await reopened.restoreCheckpoint(reopened.baseHash!)
+				expect(await fs.readFile(testFile, "utf8")).toBe("Hello, world!")
+			})
+
+			it("preserves existing history if HEAD points at a missing branch", async () => {
+				const git = simpleGit(service.checkpointsDir)
+				await git.raw(["symbolic-ref", "HEAD", "refs/heads/missing"])
+				const reopened = new klass(taskId, service.checkpointsDir, service.workspaceDir, () => {})
+				await expect(reopened.initShadowGit()).rejects.toThrow()
+				expect(await git.raw(["rev-list", "--all"])).toBe(service.baseHash + "\n")
+				expect(await git.raw(["symbolic-ref", "HEAD"])).toBe("refs/heads/missing\n")
+			})
+
+			it("does not adopt an unfinished snapshot from another workspace", async () => {
+				const shadowDir = await fs.mkdtemp(path.join(tmpDir, "different-workspace-"))
+				const git = simpleGit(shadowDir)
+				await git.init()
+				await git.addConfig("core.worktree", service.workspaceDir)
+				const other = await fs.mkdtemp(path.join(tmpDir, "other-"))
+				const reopened = new klass(taskId, shadowDir, other, () => {})
+				await expect(reopened.initShadowGit()).rejects.toThrow("original workspace")
+				expect((await git.getConfig("core.worktree")).value).toBe(service.workspaceDir)
+			})
+
 			it("logs the phases needed to attribute shadow repository initialization time", async () => {
 				const workspaceDir = path.join(tmpDir, `phase-workspace-${Date.now()}`)
 				await initWorkspaceRepo({ workspaceDir })
@@ -280,6 +354,39 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 		})
 
 		describe(`${klass.name} checkpoint transactions`, () => {
+			it("refuses to clean a nested repository created after initialization", async () => {
+				const nested = await initWorkspaceRepo({ workspaceDir: path.join(service.workspaceDir, "new-repo") })
+				const head = await nested.git.revparse(["HEAD"])
+				await fs.writeFile(nested.testFile, "uncommitted nested edit")
+				await fs.writeFile(testFile, "workspace edit")
+				await expect(service.restoreCheckpoint(service.baseHash!)).rejects.toThrow(/nested git repository/i)
+				expect(await nested.git.revparse(["HEAD"])).toBe(head)
+				expect(await fs.readFile(nested.testFile, "utf8")).toBe("uncommitted nested edit")
+				expect(await fs.readFile(testFile, "utf8")).toBe("workspace edit")
+			})
+
+			it("protects linked worktrees with a .git file during restore", async () => {
+				const linked = path.join(service.workspaceDir, "linked")
+				await workspaceGit.raw(["worktree", "add", "--detach", linked, "HEAD"])
+				const gitfile = path.join(linked, ".git")
+				const marker = await fs.readFile(gitfile, "utf8")
+				await expect(service.restoreCheckpoint(service.baseHash!)).rejects.toThrow(
+					/nested git repository.*linked/i,
+				)
+				expect(await fs.readFile(gitfile, "utf8")).toBe(marker)
+			})
+
+			it("does not mutate the workspace if the restore expires during the nested repository scan", async () => {
+				await fs.writeFile(testFile, "current edit")
+				let current = true
+				vitest.spyOn(fileSearch, "executeRipgrep").mockImplementationOnce(async () => {
+					current = false
+					return []
+				})
+				await expect(service.restoreCheckpoint(service.baseHash!, () => current)).resolves.toBe(false)
+				expect(await fs.readFile(testFile, "utf8")).toBe("current edit")
+			})
+
 			it("does not restore while a checkpoint save is inspecting staged changes", async () => {
 				const checkpointGit = (service as unknown as { git: SimpleGit }).git
 				const diffStarted = deferred()

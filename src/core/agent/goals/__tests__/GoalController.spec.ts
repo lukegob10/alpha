@@ -20,6 +20,7 @@ function barrier() {
 class MemoryStore implements GoalStateStore {
 	state: TaskGoalEnvelope
 	beforeNextTransaction: (() => Promise<void>) | undefined
+	afterNextCommit: (() => Promise<void>) | undefined
 
 	constructor(taskId = "task-1") {
 		this.state = { schemaVersion: 1, taskId, usageReceipts: [] }
@@ -36,6 +37,9 @@ class MemoryStore implements GoalStateStore {
 		const working = structuredClone(this.state)
 		const result = operation(working)
 		this.state = working
+		const after = this.afterNextCommit
+		this.afterNextCommit = undefined
+		await after?.()
 		return structuredClone(result)
 	}
 }
@@ -673,6 +677,42 @@ describe("native goal state and idle admission", () => {
 		expect(await pending).toBeUndefined()
 		expect((await goal.get())?.continuationCount).toBe(0)
 	})
+
+	it.each(["steering", "idle fence", "new owner"])(
+		"does not charge a continuation refused during the write after %s",
+		async (reason) => {
+			const store = new MemoryStore()
+			const goal = controller(store)
+			const created = await goal.create({ objective: "Ship", maxContinuations: 1 }, "user")
+			const reservation = (await goal.reserveContinuation(idle))!
+			const entered = barrier()
+			const release = barrier()
+			store.afterNextCommit = async () => {
+				entered.resolve()
+				await release.promise
+			}
+			let admissible = true
+			const result = goal.consumeContinuation(reservation, { ...idle, isStillAdmissible: () => admissible })
+			await entered.promise
+			const other = controller(store)
+			if (reason === "steering") goal.invalidateContinuation()
+			else admissible = false
+			if (reason === "new owner") {
+				await other.resume()
+				await admit(other)
+			} else {
+				await other.recordUsage("child", 3, 0, created.goalId)
+			}
+			release.resolve()
+			expect(await result).toBeUndefined()
+			if (reason === "new owner") {
+				expect(await other.get()).toMatchObject({ continuationCount: 1, controlVersion: 2 })
+			} else {
+				expect(await goal.get()).toMatchObject({ continuationCount: 0, tokensUsed: 3 })
+				expect(await admit(goal)).toMatchObject({ continuationCount: 1, status: "active" })
+			}
+		},
+	)
 
 	it("consumes a reservation once, admits harmless accounting and rejects budget exhaustion", async () => {
 		const goal = controller()

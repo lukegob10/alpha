@@ -33,6 +33,7 @@ import { McpServerManager } from "../../../services/mcp/McpServerManager"
 import { safeWriteJson } from "../../../utils/safeWriteJson"
 
 import { AlphaProvider } from "../AlphaProvider"
+import { handleSettingsUpdate } from "../settingsSaveHandler"
 import { MessageManager } from "../../message-manager"
 import { MessageQueueService } from "../../message-queue/MessageQueueService"
 import { TaskSessionRegistry } from "../TaskSessionRegistry"
@@ -2434,6 +2435,22 @@ describe("AlphaProvider", () => {
 		expect(state).toHaveProperty("writeDelayMs")
 	})
 
+	test("saves a first volume edit against the displayed default and preserves zero", async () => {
+		const { soundEnabled, soundVolume } = await provider.getStateToPostToWebview()
+		expect(soundVolume).toBe(0.5)
+		const post = vi.spyOn(provider, "postMessageToWebview").mockResolvedValue(undefined)
+		await handleSettingsUpdate(provider, {
+			type: "updateSettings",
+			updatedSettings: { soundEnabled: true, soundVolume: 0 },
+			settingsSave: { requestId: "volume", expectedSettings: { soundEnabled, soundVolume } },
+		})
+		expect(post).toHaveBeenCalledWith({
+			type: "settingsSaved",
+			settingsSaveResult: { requestId: "volume", status: "success" },
+		})
+		expect(await provider.getStateToPostToWebview()).toMatchObject({ soundEnabled: true, soundVolume: 0 })
+	})
+
 	test("keeps the selected profile name and provider settings from one snapshot", async () => {
 		const first = {
 			currentApiConfigName: "first",
@@ -3148,6 +3165,20 @@ describe("AlphaProvider", () => {
 		expect(activate).not.toHaveBeenCalled()
 		expect(provider.contextProxy.getValue("currentApiConfigName")).toBe("Coding")
 		expect(provider.contextProxy.getValue("apiProvider")).toBe("anthropic")
+	})
+
+	test("preserves the newer selection when a sidebar start loses focus during admission", async () => {
+		const selected = Object.assign(new Task(defaultTaskOptions), { taskId: "newer" })
+		await provider.addTaskToStack(selected)
+		const generation = provider.getTaskNavigationGeneration()
+		const shouldFocus = vi.fn().mockReturnValueOnce(true).mockReturnValue(false)
+		const started = await provider.createTask("Older request", undefined, undefined, {
+			shouldFocus,
+			startTask: false,
+		})
+		expect(provider.getCurrentTask()).toBe(selected)
+		expect(provider.getLiveTask(started.taskId)).toBe(started)
+		expect(provider.getTaskNavigationGeneration()).toBe(generation)
 	})
 
 	test("a background task does not resend the visible transcript", async () => {

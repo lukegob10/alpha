@@ -12,8 +12,14 @@ import { prepareTestProfile } from "../testProfile"
 import type { HostLaunchOptions } from "../hostLaunch"
 import { writeLiveHostReceipt, LIVE_HOST_COMPLETION, type LiveHostReceipt } from "../liveHostProtocol"
 
-const writeHostPreflight = async (options: HostLaunchOptions, version = "1.141.0", code?: string) => {
+const writeHostPreflight = async (
+	options: HostLaunchOptions,
+	version = "1.141.0",
+	code?: string,
+	overrides?: Record<string, unknown>,
+) => {
 	const env = options.extensionTestsEnv!
+	const requireAllTests = env.ALPHA_E2E_REQUIRE_ALL_TESTS === "1"
 	await fs.writeFile(
 		path.join(env.ALPHA_E2E_ARTIFACTS_DIR!, "host-preflight.json"),
 		JSON.stringify({
@@ -22,6 +28,17 @@ const writeHostPreflight = async (options: HostLaunchOptions, version = "1.141.0
 			actualVSCodeVersion: version,
 			status: code ? "blocked" : "passed",
 			ownershipGate: env.ALPHA_E2E_PROFILE_DIR ? "verified" : undefined,
+			requireAllTests,
+			...(!code &&
+				env.ALPHA_E2E_SETUP !== "1" && {
+					stage: "suite-complete",
+					testSelection: {
+						testFile: env.TEST_FILE || null,
+						grep: env.TEST_GREP || null,
+						forbidOnly: requireAllTests,
+					},
+					testCounts: { total: 1, passed: 1, pending: 0, executed: 1, failed: 0 },
+				}),
 			...(env.ALPHA_E2E_PROVIDER_MODE === "live-copilot"
 				? {
 						providerIdentity: {
@@ -33,6 +50,7 @@ const writeHostPreflight = async (options: HostLaunchOptions, version = "1.141.0
 					}
 				: {}),
 			code,
+			...overrides,
 		}),
 	)
 }
@@ -81,6 +99,48 @@ test("actual disposable completion cannot pass without observed host ownership",
 		assert.equal(await fs.realpath(path.dirname(result.temporaryRoot!)), await fs.realpath(os.tmpdir()))
 		assert.match(path.basename(result.temporaryRoot!), /^alpha-vscode-e2e-/)
 		await fs.rm(result.temporaryRoot!, { recursive: true, force: true })
+	}
+})
+
+test("focused launches require a completed suite even when the host exits successfully", async () => {
+	for (const variant of ["preflight", "empty", "pending-and-passed", "wrong-grep"] as const) {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "alpha-focused-runner-")))
+		try {
+			const result = await runExtensionTests(
+				{
+					providerMode: "scripted",
+					vscodeVersion: "1.141.0",
+					profileDir: path.join(root, "profile"),
+					workspace: path.join(root, "workspace"),
+					artifactsDir: path.join(root, "artifacts"),
+					initializeProfile: true,
+					testFile: "extension.test",
+					testGrep: "focused",
+				},
+				{
+					launch: async (options) => {
+						const overrides = {
+							preflight: { stage: undefined, testSelection: undefined, testCounts: undefined },
+							empty: { testCounts: { total: 1, passed: 0, pending: 1, executed: 0, failed: 0 } },
+							"pending-and-passed": {
+								testCounts: { total: 2, passed: 1, pending: 1, executed: 1, failed: 0 },
+							},
+							"wrong-grep": {
+								testSelection: { testFile: "extension.test", grep: "other", forbidOnly: false },
+							},
+						}
+						await writeHostPreflight(options, "1.141.0", undefined, overrides[variant])
+						return 0
+					},
+				},
+			)
+			assert.equal(result.status, variant === "pending-and-passed" ? "passed" : "blocked", variant)
+			assert.equal(result.exitCode, variant === "pending-and-passed" ? 0 : 1)
+			if (variant !== "pending-and-passed")
+				assert.equal(result.failure, variant === "empty" ? "no-tests-executed" : "host-preflight-missing")
+		} finally {
+			await fs.rm(root, { recursive: true, force: true })
+		}
 	}
 })
 
@@ -283,13 +343,18 @@ test("installed VS Code LM runs isolate the fixture and load Alpha from the owne
 	}
 })
 
-test("live Copilot and explicit scripted diagnostics use the normal sidecar with protected correlation and shared storage", async () => {
-	for (const providerMode of ["live-copilot", "scripted"] as const) {
+test("live Copilot, interactive setup and scripted diagnostics use the normal sidecar with protected correlation and shared storage", async () => {
+	for (const [providerMode, setup] of [
+		["live-copilot", false],
+		["live-copilot", true],
+		["scripted", false],
+	] as const) {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "alpha-normal-runner-")))
 		try {
 			const result = await runExtensionTests(
 				{
 					providerMode,
+					setup,
 					vscodeVersion: "1.141.0",
 					modelId: "exact-model-id",
 					profileDir: path.join(root, "profile"),
@@ -338,6 +403,7 @@ test("live Copilot and explicit scripted diagnostics use the normal sidecar with
 				},
 			)
 			assert.equal(result.status, "passed", `Synthetic run failed: ${result.failure}`)
+			assert.equal(result.testCounts?.executed, setup ? undefined : 1)
 			assert.equal(result.completionStatus, "passed")
 			assert.equal(result.execution, "test-seam")
 			assert.equal(result.hostExitObserved, false)

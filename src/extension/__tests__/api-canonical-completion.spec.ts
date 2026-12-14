@@ -129,7 +129,7 @@ describe("API canonical completion", () => {
 
 	it("registers a provider once and classifies a fork's first real completion as primary", async () => {
 		const { provider, api, completed } = harness()
-		Reflect.get(API.prototype, "registerListeners").call(api, provider)
+		api.registerListeners(provider as unknown as AlphaProvider)
 		const taskId = "fork"
 		const idleFork = Object.assign(new EventEmitter(), { taskId })
 		provider.emit(AlphaCodeEventName.TaskCreated, idleFork)
@@ -164,6 +164,34 @@ describe("API canonical completion", () => {
 
 describe("API task event delivery", () => {
 	beforeEach(() => vi.clearAllMocks())
+
+	it("observes the original editor runtime exactly once after sidebar resume", async () => {
+		const { api, provider, completed } = harness()
+		const editor = new EventEmitter()
+		api.registerListeners(editor as unknown as AlphaProvider)
+		const task = Object.assign(new EventEmitter(), { taskId: "editor-chat", submitUserMessage: vi.fn() })
+		editor.emit(AlphaCodeEventName.TaskCreated, task)
+		Object.assign(provider, {
+			waitForWebviewLaunch: vi.fn().mockResolvedValue(true),
+			showTaskWithId: vi.fn().mockResolvedValue(true),
+			getCurrentTask: () => task,
+		})
+		await api.resumeTask(task.taskId)
+		await api.sendMessage("Follow up")
+		expect(task.submitUserMessage).toHaveBeenCalledExactlyOnceWith("Follow up", undefined)
+		const received = vi.fn()
+		api.on(AlphaCodeEventName.Message, received)
+		ipc.broadcast.mockClear()
+		const reply = { action: "created", message: { ts: 1, type: "say", text: "Reply" } }
+		task.emit(AlphaCodeEventName.Message, reply)
+		editor.emit(AlphaCodeEventName.TaskCompleted, task.taskId, tokenUsage, toolUsage, { isSubtask: false })
+		expect(received).toHaveBeenCalledExactlyOnceWith({ taskId: task.taskId, ...reply })
+		expect(completed).toHaveBeenCalledExactlyOnceWith(task.taskId, tokenUsage, toolUsage, { isSubtask: false })
+		expect(ipc.broadcast.mock.calls.map(([message]) => message.data.eventName)).toEqual([
+			AlphaCodeEventName.Message,
+			AlphaCodeEventName.TaskCompleted,
+		])
+	})
 
 	it.each([
 		{ event: AlphaCodeEventName.TaskDelegated, payload: ["parent", "child"] },

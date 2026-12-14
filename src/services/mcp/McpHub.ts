@@ -1669,23 +1669,8 @@ export class McpHub {
 		const prefix = `${source}:`
 		const finishWork = this.beginConnectionWork()
 		try {
-			const closingWatchers: Promise<void>[] = []
-			// Pending startup owns resources before a connection appears in the catalog.
-			for (const key of this.connectionAttempts.keys()) {
-				if (key.startsWith(prefix) && !newNames.has(key.slice(prefix.length))) {
-					this.cancelConnectionAttempt(key)
-					closingWatchers.push(this.removeFileWatchersForServer(key.slice(prefix.length), source))
-				}
-			}
-			await Promise.all([
-				...closingWatchers,
-				this.disconnectConnections(
-					({ server }) => (server.source ?? "global") === source && !newNames.has(server.name),
-				),
-			])
-
+			const replacements = new Map<string, z.infer<typeof ServerConfigSchema>>()
 			for (const [name, config] of Object.entries(newServers)) {
-				if (!isCurrent()) return
 				const currentConnection = this.findConnection(name, source)
 				let validatedConfig: z.infer<typeof ServerConfigSchema>
 				try {
@@ -1705,6 +1690,28 @@ export class McpHub {
 				) {
 					continue
 				}
+				replacements.set(name, validatedConfig)
+			}
+
+			// Revoke the whole configuration delta before any teardown or handshake can block.
+			// Pending startup owns resources before a connection appears in the catalog.
+			const retiring = (name: string) => !newNames.has(name) || replacements.has(name)
+			const closingWatchers: Promise<void>[] = []
+			for (const key of this.connectionAttempts.keys()) {
+				if (key.startsWith(prefix) && retiring(key.slice(prefix.length))) {
+					this.cancelConnectionAttempt(key)
+					closingWatchers.push(this.removeFileWatchersForServer(key.slice(prefix.length), source))
+				}
+			}
+			await Promise.all([
+				...closingWatchers,
+				this.disconnectConnections(
+					({ server }) => (server.source ?? "global") === source && retiring(server.name),
+				),
+			])
+
+			for (const [name, validatedConfig] of replacements) {
+				if (!isCurrent()) return
 				try {
 					await this.connectToServer(name, validatedConfig, source, undefined, undefined, projectWorkspace)
 				} catch (error) {

@@ -1073,6 +1073,70 @@ describe("AlphaProvider host ownership", () => {
 		expect(task.abortTask).not.toHaveBeenCalled()
 	})
 
+	it.each(["history", "editor"])("borrows a same-owner task started during %s lookup", async (view) => {
+		const provider = makeProvider(storage())
+		const entered = barrier()
+		const release = barrier()
+		const task = makeTask(history.id)
+		const publish = vi.fn()
+		Object.assign(provider, {
+			webviewAcceptsTaskMessages: true,
+			scheduleVisibleTranscript: publish,
+			getTaskWithId: async () => {
+				entered.resolve()
+				await release.promise
+				return { historyItem: history }
+			},
+		})
+		const opening =
+			view === "history"
+				? provider.showTaskWithId(history.id)
+				: provider.restoreEditorTask(history.id, () => true)
+		await entered.promise
+		await provider.addTaskToStack(task, { focus: false })
+		release.resolve()
+		await expect(opening).resolves.toBe(true)
+		expect(task.abortTask).not.toHaveBeenCalled()
+		expect(provider.getCurrentTask()).toBe(task)
+		expect(provider.getLiveTask(history.id)).toBe(task)
+		expect(publish).toHaveBeenCalledExactlyOnceWith(task.taskId, 1)
+	})
+
+	it("releases the failed restore and reads the saved chat again on retry", async () => {
+		const provider = makeProvider(storage())
+		const error = new Error("history read failed")
+		const entered = barrier()
+		const release = barrier()
+		const failed = Object.assign(makeTask(history.id), {
+			historyHydrationReady: release.promise.then(() => {
+				throw error
+			}),
+			dispose: vi.fn(),
+			waitForTermination: vi.fn(async () => undefined),
+		})
+		const retry = makeTask(history.id)
+		Object.assign(provider, { getTaskWithId: async () => ({ historyItem: history }) })
+		vi.mocked(Task).mockImplementationOnce(function (options) {
+			options.onCreated?.(failed)
+			entered.resolve()
+			return failed
+		})
+		const opening = provider.showTaskWithId(history.id)
+		await entered.promise
+		release.resolve()
+		await expect(opening).rejects.toBe(error)
+		expect(failed.abortTask).not.toHaveBeenCalled()
+		expect(failed.dispose).toHaveBeenCalledOnce()
+		expect(provider.getLiveTask(history.id)).toBeUndefined()
+		expect(provider.getTaskStackSize()).toBe(0)
+		vi.mocked(Task).mockImplementationOnce(function (options) {
+			options.onCreated?.(retry)
+			return retry
+		})
+		await expect(provider.showTaskWithId(history.id)).resolves.toBe(true)
+		expect(provider.getCurrentTask()).toBe(retry)
+	})
+
 	it("registers a restored task before its constructor can start a history loop", async () => {
 		const provider = makeProvider(storage())
 		const task = makeTask(history.id)

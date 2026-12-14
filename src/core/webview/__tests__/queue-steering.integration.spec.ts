@@ -452,6 +452,53 @@ it("steers queued messages in FIFO order, skipping claimed input and leaving an 
 	}
 })
 
+it.each(["before selection", "during handoff"])(
+	"rejects Steer Next when a pending edit blocks the FIFO head %s",
+	async (timing) => {
+		const saved = barrier()
+		const { task, queue, provider, requestController } = queuedSteeringFixture()
+		await queue.addMessageDurably("first", [], "first")
+		await queue.addMessageDurably("second", [], "second")
+		vi.spyOn(queue, "flush").mockImplementationOnce(() => saved.promise)
+		let editing: Promise<boolean> | undefined
+		const edit = () => {
+			editing = queue.updateMessageDurably("first", "edited first")
+		}
+		if (timing === "before selection") edit()
+		else {
+			const steer = task.steerQueuedUserMessage.bind(task)
+			vi.spyOn(task, "steerQueuedUserMessage").mockImplementationOnce((...args) => {
+				edit()
+				return steer(...args)
+			})
+		}
+		const request = {
+			type: "steerNextQueuedMessage" as const,
+			taskId: task.taskId,
+			requestId: "press",
+			expectedTurnId: "original",
+		}
+		try {
+			await webviewMessageHandler(provider, request)
+			expect(vi.mocked(provider.postMessageToWebview).mock.lastCall?.[0].chatCommandResult).toMatchObject({
+				status: "rejected",
+				errorCode: "steer_pending",
+			})
+			expect(requestController.signal.aborted).toBe(false)
+			expect(queue.getClaimedMessageIds()).toEqual([])
+			saved.resolve()
+			await editing
+			await webviewMessageHandler(provider, { ...request, requestId: "retry" })
+			expect(task["pendingSteerMessage"]?.text).toBe("edited first")
+			expect(queue.messages.map(({ id }) => id)).toEqual(["second"])
+		} finally {
+			saved.resolve()
+			await editing
+			queue.dispose()
+		}
+	},
+)
+
 it("uses the real durable steering boundary for the oldest queued input", async () => {
 	const { task, queue, provider, requestController } = queuedSteeringFixture()
 	try {

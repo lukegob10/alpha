@@ -1,4 +1,6 @@
 {
+	"approvalRequired": "Scheduled task “{{name}}” needs your approval.",
+	"review": "Review",
 	"duplicateTaskRecords": "Resolve duplicate saved task records before continuing.",
 	"duplicateRunRecords": "Resolve duplicate saved run records before continuing.",
 	"duplicateOrInvalidTaskRecords": "{{count}} invalid or duplicate scheduled task records retained for recovery",

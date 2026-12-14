@@ -45,11 +45,14 @@ const terminalCases = [
 ] as const
 
 function makeAlphaTask(taskId: string, onStart: () => void) {
+	const lifetime = new AbortController()
 	return {
 		taskId,
+		interactiveAsk: undefined as Awaited<ReturnType<AlphaProvider["createTask"]>>["interactiveAsk"],
+		getTaskLifetimeCancellationSignal: () => lifetime.signal,
 		prepareReasoningForAdmission: vi.fn(async () => undefined),
 		start: vi.fn(onStart),
-		abortTask: vi.fn(async () => undefined),
+		abortTask: vi.fn(async () => lifetime.abort()),
 	}
 }
 
@@ -71,6 +74,8 @@ describe("scheduled terminal result durability", () => {
 		let taskCount = 0
 		const tasks = new Map<string, AlphaTask>()
 		return Object.assign(new EventEmitter(), {
+			getLiveTask: (taskId: string) => tasks.get(taskId),
+			showTaskWithId: vi.fn(async (_taskId: string) => true),
 			createTask: vi.fn(async () => {
 				let task: AlphaTask
 				task = makeAlphaTask(`background-task-${++taskCount}`, () => onStart?.(task))
@@ -643,6 +648,64 @@ describe("scheduled terminal result durability", () => {
 		expect(alphaTask.abortTask).not.toHaveBeenCalled()
 	})
 
+	it("notifies once per scheduled agent approval and opens the waiting agent for review", async () => {
+		const schedule = await service.createTask(payload({ notificationPreference: "approval_required" }))
+		const { alphaTask } = await launch(schedule.id)
+		const other = await launch((await service.createTask(payload())).id)
+		const warning = vi.spyOn(vscode.window, "showWarningMessage")
+		const focus = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined)
+		const interactive = () => provider.emit(AlphaCodeEventName.TaskInteractive, alphaTask.taskId)
+		other.alphaTask.interactiveAsk = { ts: 1, type: "ask", ask: "command" }
+		provider.emit(AlphaCodeEventName.TaskInteractive, other.alphaTask.taskId)
+		alphaTask.interactiveAsk = { ts: 2, type: "ask", ask: "followup" }
+		interactive()
+		expect(warning).not.toHaveBeenCalled()
+
+		const review = deferred<void>()
+		warning.mockImplementationOnce(
+			async <T extends string | vscode.MessageItem>(
+				_message: string,
+				...items: Array<T | vscode.MessageOptions>
+			): Promise<T | undefined> => {
+				await review.promise
+				return items.find((item): item is T => item === "scheduledTasks:review")
+			},
+		)
+		alphaTask.interactiveAsk = { ts: 3, type: "ask", ask: "command" }
+		interactive()
+		interactive()
+		expect(warning).toHaveBeenCalledExactlyOnceWith("scheduledTasks:approvalRequired", "scheduledTasks:review")
+		review.resolve()
+		await vi.advanceTimersByTimeAsync(0)
+		expect(focus).toHaveBeenCalledOnce()
+		expect(provider.showTaskWithId).toHaveBeenCalledExactlyOnceWith(alphaTask.taskId)
+
+		alphaTask.interactiveAsk = { ts: 4, type: "ask", ask: "tool" }
+		interactive()
+		expect(warning).toHaveBeenCalledTimes(2)
+		await service.dispose()
+		expect(provider.listenerCount(AlphaCodeEventName.TaskInteractive)).toBe(0)
+	})
+
+	it("ignores a stale approval review after sidebar focus", async () => {
+		const schedule = await service.createTask(payload({ notificationPreference: "approval_required" }))
+		const { alphaTask } = await launch(schedule.id)
+		vi.spyOn(vscode.window, "showWarningMessage").mockImplementationOnce(
+			async <T extends string | vscode.MessageItem>(
+				_message: string,
+				...items: Array<T | vscode.MessageOptions>
+			): Promise<T | undefined> => items.find((item): item is T => item === "scheduledTasks:review"),
+		)
+		const focus = vi.spyOn(vscode.commands, "executeCommand").mockImplementationOnce(async () => {
+			alphaTask.interactiveAsk = undefined
+		})
+		alphaTask.interactiveAsk = { ts: 1, type: "ask", ask: "use_mcp_server" }
+		provider.emit(AlphaCodeEventName.TaskInteractive, alphaTask.taskId)
+		await vi.advanceTimersByTimeAsync(0)
+		expect(focus).toHaveBeenCalledOnce()
+		expect(provider.showTaskWithId).not.toHaveBeenCalled()
+	})
+
 	it.each(terminalCases)("keeps approval-only notifications quiet after %s", async (event, expectedStatus) => {
 		const schedule = await service.createTask(payload({ notificationPreference: "approval_required" }))
 		const { alphaTask, run } = await launch(schedule.id)
@@ -751,6 +814,41 @@ describe("scheduled terminal result durability", () => {
 			await runningTick
 			await nextStarted.promise
 		}
+	})
+
+	it("settles cancellation while the agent launch record is being saved and allows another run", async () => {
+		const schedule = await service.createTask(payload())
+		const writing = deferred()
+		const release = deferred()
+		const upsert = ScheduledTaskStore.prototype.upsertRun
+		vi.spyOn(ScheduledTaskStore.prototype, "upsertRun").mockImplementationOnce(async function (
+			this: ScheduledTaskStore,
+			run,
+		) {
+			const state = await upsert.call(this, run)
+			writing.resolve()
+			await release.promise
+			return state
+		})
+		const processQueue = vi.spyOn(service as unknown as { processQueue: () => Promise<void> }, "processQueue")
+		await service.runNow(schedule.id)
+		await writing.promise
+		const alphaTask = await provider.createTask.mock.results[0].value
+		try {
+			await alphaTask.abortTask()
+			await terminal(AlphaCodeEventName.TaskAborted, alphaTask.taskId)
+		} finally {
+			release.resolve()
+			await processQueue.mock.results[0].value
+		}
+		expect(alphaTask.start).not.toHaveBeenCalled()
+		const reloaded = new ScheduledTaskStore(tmpDir)
+		await reloaded.initialize()
+		expect(reloaded.getRunsForTask(schedule.id)).toMatchObject([
+			{ status: "canceled", alphaTaskId: alphaTask.taskId },
+		])
+		const next = await launch(schedule.id)
+		expect(next.alphaTask.taskId).not.toBe(alphaTask.taskId)
 	})
 
 	it.each(["profile", "reasoning", "launch"] as const)(

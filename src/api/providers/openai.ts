@@ -89,6 +89,7 @@ function hasOpenAiResponsesUsage(usage: unknown): boolean {
 }
 
 type UsageObserver = (usage: ApiStreamUsageChunk) => void
+type R1ReasoningState = { content?: string }
 
 const PERMANENT_OPENAI_ERROR_CODES = new Set([
 	"insufficient_quota",
@@ -356,6 +357,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 	protected readonly providerId: string = "openai"
 	private readonly usesLegacyAzureInference: boolean
 	private lastReasoningDetails?: unknown[]
+	private r1Reasoning?: R1ReasoningState
 	private responsesResponseId?: string
 	private responsesEncryptedContent?: { encrypted_content: string; id?: string }
 	private responsesReasoningItems = new Map<number, OpenAiResponsesReasoningItem>()
@@ -363,6 +365,10 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 
 	getReasoningDetails(): unknown[] | undefined {
 		return this.lastReasoningDetails
+	}
+
+	getR1ReasoningContent(): string | undefined {
+		return this.r1Reasoning?.content
 	}
 
 	constructor(options: ApiHandlerOptions) {
@@ -450,6 +456,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		metadata?: ApiHandlerCreateMessageMetadata,
 	): ApiStream {
 		this.lastReasoningDetails = undefined
+		this.r1Reasoning = undefined
 		const control =
 			metadata && (metadata.signal || metadata.deadline) ? createLinkedAbortController(metadata) : undefined
 		const reportsLifecycle = this.reportsResponsesLifecycle()
@@ -573,6 +580,9 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			yield* this.handleO3FamilyMessage(modelId, systemPrompt, messages, onUsageObserved, metadata)
 			return
 		}
+		// A cancelled iterator can drain late deltas after its successor has started.
+		const r1Reasoning: R1ReasoningState | undefined = deepseekReasoner ? {} : undefined
+		this.r1Reasoning = r1Reasoning
 		const instructionFragments = metadata?.instructionFragments
 
 		let systemMessage: OpenAI.Chat.ChatCompletionSystemMessageParam = {
@@ -707,7 +717,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 						yield { type: "text", text: delta.refusal }
 					}
 
-					const reasoningChunks = [...this.readReasoning(delta)]
+					const reasoningChunks = [...this.readReasoning(delta, r1Reasoning)]
 					if (reasoningChunks.length > 0) semanticOutputObserved = true
 					for (const reasoningChunk of reasoningChunks) yield reasoningChunk
 					this.onChatFinishReason(chunkFinishReason)
@@ -777,7 +787,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			)
 			if (outcome.status !== "completed") yield outcome
 
-			yield* this.readReasoning(message)
+			yield* this.readReasoning(message, r1Reasoning)
 			this.onChatFinishReason(finishReason)
 
 			if (message?.tool_calls) {
@@ -1606,10 +1616,15 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		}
 	}
 
-	protected *readReasoning(value: unknown): Generator<{ type: "reasoning"; text: string }> {
+	protected *readReasoning(value: unknown, r1?: R1ReasoningState): Generator<{ type: "reasoning"; text: string }> {
 		if (!value || typeof value !== "object") return
 		const record = value as Record<string, unknown>
 		if (Array.isArray(record.reasoning_details)) this.captureReasoningDetails(record.reasoning_details)
+		// Only provider-supplied reasoning_content belongs on the next R1 request.
+		// Display reasoning may also include <think> text and other compatible fields.
+		if (r1 && typeof record.reasoning_content === "string") {
+			r1.content = (r1.content ?? "") + record.reasoning_content
+		}
 		const text =
 			typeof record.reasoning_content === "string" && record.reasoning_content
 				? record.reasoning_content

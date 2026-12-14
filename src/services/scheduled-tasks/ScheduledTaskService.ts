@@ -124,6 +124,7 @@ type ActiveScheduledAlphaTask = {
 	task: ScheduledTask
 	run: ScheduledTaskRun
 	started: boolean
+	lastApprovalTs?: number
 	closing?: Promise<void>
 }
 
@@ -187,6 +188,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 		if (this.disposed) return
 		this.provider.on(AlphaCodeEventName.TaskCompleted, this.handleTaskCompleted)
 		this.provider.on(AlphaCodeEventName.TaskAborted, this.handleTaskAborted)
+		this.provider.on(AlphaCodeEventName.TaskInteractive, this.handleTaskInteractive)
 		this.workspaceListener = vscode.workspace.onDidChangeWorkspaceFolders(() => {
 			void this.store
 				.refresh()
@@ -272,6 +274,7 @@ export class ScheduledTaskService implements vscode.Disposable {
 		this.waitingCommandApprovals.clear()
 		this.provider.off(AlphaCodeEventName.TaskCompleted, this.handleTaskCompleted)
 		this.provider.off(AlphaCodeEventName.TaskAborted, this.handleTaskAborted)
+		this.provider.off(AlphaCodeEventName.TaskInteractive, this.handleTaskInteractive)
 		this.workspaceListener?.dispose()
 		this.workspaceListener = undefined
 		const taskCompletions = activeTasks.map(async (active) => {
@@ -761,6 +764,9 @@ export class ScheduledTaskService implements vscode.Disposable {
 			})
 			if (this.disposed) throw new Error("Scheduled task service stopped before launch")
 			this.requireOpenRunWorkspace(startedRun)
+			// Stop may have finished while the launch record was being persisted.
+			// Admission still owns the terminal result until start() takes over.
+			alphaTask.getTaskLifetimeCancellationSignal().throwIfAborted()
 			activeTask.started = true
 			alphaTask.start()
 			taskStarted = true
@@ -774,7 +780,9 @@ export class ScheduledTaskService implements vscode.Disposable {
 						: String(error)
 			const activeTask = alphaTask && this.activeAlphaTasks.get(alphaTask.taskId)
 			if (activeTask && !taskStarted) {
+				const canceled = !this.disposed && activeTask.alphaTask.getTaskLifetimeCancellationSignal().aborted
 				await this.closeAlphaTask(activeTask)
+				if (canceled) return this.cancelUnstartedRun(activeTask)
 			}
 			const failedRun: ScheduledTaskRun = {
 				...startedRun,
@@ -994,6 +1002,44 @@ export class ScheduledTaskService implements vscode.Disposable {
 		}
 	}
 
+	private handleTaskInteractive = async (alphaTaskId: string): Promise<void> => {
+		const active = this.activeAlphaTasks.get(alphaTaskId)
+		if (!active?.started || active.task.notificationPreference !== "approval_required") return
+		const { alphaTask, task, run } = active
+		const ask = alphaTask.interactiveAsk
+		if (
+			!ask ||
+			(ask.ask !== "command" && ask.ask !== "tool" && ask.ask !== "use_mcp_server") ||
+			active.lastApprovalTs === ask.ts
+		)
+			return
+
+		const stillWaiting = () =>
+			!this.disposed &&
+			this.activeAlphaTasks.get(alphaTaskId) === active &&
+			!this.pendingRunCompletions.has(run.id) &&
+			this.provider.getLiveTask(alphaTaskId) === alphaTask &&
+			!alphaTask.getTaskLifetimeCancellationSignal().aborted &&
+			alphaTask.interactiveAsk?.ts === ask.ts &&
+			!ask.isAnswered
+		if (!stillWaiting()) return
+		active.lastApprovalTs = ask.ts
+		try {
+			const review = t("scheduledTasks:review")
+			const choice = await vscode.window.showWarningMessage(
+				t("scheduledTasks:approvalRequired", { name: task.name }),
+				review,
+			)
+			if (choice !== review || !stillWaiting()) return
+			await this.focusSidebar()
+			if (stillWaiting()) await this.provider.showTaskWithId(alphaTaskId)
+		} catch (error) {
+			this.outputChannel.appendLine(
+				`[ScheduledTaskService] Could not present approval for run ${run.id}: ${String(error)}`,
+			)
+		}
+	}
+
 	private handleTaskCompleted = async (alphaTaskId: string): Promise<void> => {
 		await this.finishRunByAlphaTask(alphaTaskId, "succeeded", "Scheduled task completed.")
 	}
@@ -1180,13 +1226,17 @@ export class ScheduledTaskService implements vscode.Disposable {
 		}
 	}
 
-	private async openScheduledTask(taskId: string, runId?: string): Promise<void> {
-		if (this.disposed) return
+	private async focusSidebar(): Promise<void> {
 		try {
 			await vscode.commands.executeCommand(`${Package.name}.SidebarProvider.focus`)
 		} catch {
-			// The webview message below still selects the task if the view is already available.
+			// The existing sidebar may still be available for task selection.
 		}
+	}
+
+	private async openScheduledTask(taskId: string, runId?: string): Promise<void> {
+		if (this.disposed) return
+		await this.focusSidebar()
 		if (this.disposed) return
 		await this.provider.postMessageToWebview({
 			type: "action",

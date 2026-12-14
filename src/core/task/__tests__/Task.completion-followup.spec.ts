@@ -666,6 +666,45 @@ it("retains accepted completed-task input in FIFO when retained preparation and 
 	expect(task.alphaMessages.some((message) => message.queuedMessageIds?.includes("request-1"))).toBe(false)
 })
 
+it("preserves a concurrent Stop while preparing retained queue input", async () => {
+	const { task, queue } = createTask()
+	task.markCompleted()
+	await queue.addMessageDurably("Follow up", [], "queued")
+	const saving = deferred()
+	const saved = deferred()
+	const cleanup = deferred()
+	vi.spyOn(queue, "flush").mockImplementationOnce(async () => {
+		saving.resolve()
+		await saved.promise
+	})
+	const abort = vi.fn(async () => {
+		task.abort = true
+		task["taskCancellationController"].abort()
+		await cleanup.promise
+	})
+	Object.assign(task, {
+		performAbortTask: abort,
+		finalizeTerminationAfterAbort: (aborting: Promise<void>) => aborting,
+	})
+	const admission = task.resumeCompletedTaskFollowup("Follow up", [], "human", ["queued"])
+	await saving.promise
+	const stop = task.beginTaskCancellation()
+	try {
+		saved.resolve()
+		await expect(admission).rejects.toThrow(/cancelled/i)
+		expect(task.beginTaskCancellation()).toBe(stop)
+		expect(abort).toHaveBeenCalledOnce()
+		expect(queue.messages.map(({ id }) => id)).toEqual(["queued"])
+		const joined = task.waitForTermination().then(() => "terminated")
+		expect(await Promise.race([joined, new Promise((resolve) => setImmediate(resolve, "held"))])).toBe("held")
+		cleanup.resolve()
+		await expect(joined).resolves.toBe("terminated")
+	} finally {
+		cleanup.resolve()
+		await stop.termination
+	}
+})
+
 it("does not clear a newer lifecycle owner when an older lifecycle settles", async () => {
 	const { task } = createTask()
 	const old = deferred()

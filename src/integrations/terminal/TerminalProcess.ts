@@ -22,6 +22,17 @@ const INITIAL_TERMINAL_OUTPUT_CLEANUP_STATE: TerminalOutputCleanupState = {
 const MAX_CSI_PREFIX_CHARACTERS = MAX_TERMINAL_OUTPUT_RECEIPT_CARRY_CHARACTERS
 const INTERRUPT_GRACE_MS = 250
 const TERMINAL_CLOSE_TIMEOUT_MS = 5_000
+const END_MARKER_633 = "\x1b]633;D"
+const END_MARKER_133 = "\x1b]133;D"
+
+// A yield can snapshot this transcript before the next chunk arrives. Hold only a possible split end marker.
+function pendingEndMarker(input: string): string {
+	const tail = input.slice(-END_MARKER_633.length)
+	const escape = tail.lastIndexOf("\x1b")
+	if (escape === -1) return ""
+	const suffix = tail.slice(escape)
+	return END_MARKER_633.startsWith(suffix) || END_MARKER_133.startsWith(suffix) ? suffix : ""
+}
 
 export class TerminalProcess extends BaseTerminalProcess {
 	private terminalRef: WeakRef<Terminal>
@@ -357,11 +368,8 @@ export class TerminalProcess extends BaseTerminalProcess {
 					transcriptMarkerCarry = ""
 					transcriptEnded = true
 				} else {
-					// Detect short D markers across chunk boundaries before output
-					// truncation can drop their position and retain shell prompt text.
-					const carryLength = Math.min(7, markerInput.length)
-					transcriptChunk = markerInput.slice(0, markerInput.length - carryLength)
-					transcriptMarkerCarry = markerInput.slice(-carryLength)
+					transcriptMarkerCarry = pendingEndMarker(markerInput)
+					transcriptChunk = markerInput.slice(0, markerInput.length - transcriptMarkerCarry.length)
 				}
 			}
 			await this.appendOutput(data, transcriptChunk)
@@ -525,8 +533,8 @@ export class TerminalProcess extends BaseTerminalProcess {
 
 		// Check for VSCE command end markers without copying the complete unread
 		// buffer. Receipt captures are bounded by maxCharacters below.
-		const index633 = this.fullOutput.indexOf("\x1b]633;D", startIndex)
-		const index133 = this.fullOutput.indexOf("\x1b]133;D", startIndex)
+		const index633 = this.fullOutput.indexOf(END_MARKER_633, startIndex)
+		const index133 = this.fullOutput.indexOf(END_MARKER_133, startIndex)
 		let endIndex = -1
 
 		if (index633 !== -1 && index133 !== -1) {
@@ -817,8 +825,8 @@ export class TerminalProcess extends BaseTerminalProcess {
 	}
 
 	private matchBeforeVsceEndMarkers(data: string): string | undefined {
-		const marker633 = data.indexOf("\x1b]633;D")
-		const marker133 = data.indexOf("\x1b]133;D")
+		const marker633 = data.indexOf(END_MARKER_633)
+		const marker133 = data.indexOf(END_MARKER_133)
 		if (marker633 === -1) return marker133 === -1 ? undefined : data.slice(0, marker133)
 		return data.slice(0, marker133 === -1 ? marker633 : Math.min(marker633, marker133))
 	}

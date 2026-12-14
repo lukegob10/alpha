@@ -536,6 +536,25 @@ describe("ticket editor", () => {
 		expect(screen.getByRole("button", { name: /Original/ })).toBeVisible()
 		expect(screen.queryByRole("alert")).not.toBeInTheDocument()
 	})
+	it("retries a partially unavailable project without discarding its restored draft", async () => {
+		vi.mocked(vscode.getState).mockReturnValue({
+			project: "damaged",
+			ticket,
+			draft: { ...draft, name: "Unsaved" },
+			editing: true,
+		})
+		vi.mocked(vscode.postTicketMessage).mockImplementation(() => {})
+		render(<TicketsView />)
+		reply({ ...projectsMessage, error: "Alpha Tickets could not load Damaged." })
+		fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "reload" }))
+		expect(vscode.postTicketMessage).toHaveBeenCalledTimes(2)
+		expect(vscode.postTicketMessage).toHaveBeenLastCalledWith({ type: "ticketsReady" })
+		reply({ ...projectsMessage, projects: [{ id: "damaged", name: "Recovered" }] })
+		expect(screen.getByRole("combobox", { name: "project" })).toHaveValue("damaged")
+		expect(screen.getByLabelText("name")).toHaveValue("Unsaved")
+		expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+	})
+
 	it("lets a restored unavailable project switch to a healthy sibling and keeps the notice visible", async () => {
 		vi.mocked(vscode.getState).mockReturnValue({ project: "damaged" })
 		render(<TicketsView />)

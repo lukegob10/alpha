@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.2.53
+
+### Patch Changes
+
+- Protect nested Git repositories and linked worktrees during checkpoint restores. Recover from an interrupted first
+  checkpoint without overwriting existing history.
+- Keep drafts and images when retrying a request. Prevent older approval prompts from answering a newer request.
+- Keep the selected chat in focus when background tasks start, and allow saved chats to reopen after a failed load.
+- Honor Stop while a request is starting or a command is queued. Keep final terminal output available after shell exit.
+- Notify you when a scheduled task needs approval, and open the waiting chat from the notification.
+- Respect account changes during sign-in, MCP requests, and context compaction. Preserve usage totals across partial
+  provider responses.
+
 ## 3.2.52
 
 ### Patch Changes

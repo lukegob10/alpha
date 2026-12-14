@@ -104,7 +104,10 @@ vi.mock("vscode", () => ({
 }))
 
 // Document transactions have real-file/version coverage in SkillsManager.mutation.spec.ts.
-vi.mock("../skillMutation", () => ({ updateSkillModesInDocument: mockUpdateSkillModesInDocument }))
+vi.mock("../skillMutation", async (original) => ({
+	...(await original<typeof import("../skillMutation")>()),
+	updateSkillModesInDocument: mockUpdateSkillModesInDocument,
+}))
 
 // @alpha-code/types imports provider defaults as value exports; keep this unit test independent
 // of optional provider package resolution.
@@ -242,6 +245,18 @@ describe("SkillsManager", () => {
 				await expect(skillsManager.getExplicitSkillContent("test-skill", "code")).rejects.toThrow(
 					"skills:errors.catalog_unavailable",
 				)
+				await expect(skillsManager.deleteSkill("test-skill", "global")).rejects.toThrow(
+					"skills:errors.catalog_unavailable",
+				)
+				await expect(skillsManager.moveSkill("test-skill", "global", undefined, "code")).rejects.toThrow(
+					"skills:errors.catalog_unavailable",
+				)
+				await expect(skillsManager.updateSkillModes("test-skill", "global", ["code"])).rejects.toThrow(
+					"skills:errors.catalog_unavailable",
+				)
+				expect(mockRm).not.toHaveBeenCalled()
+				expect(mockRename).not.toHaveBeenCalled()
+				expect(mockUpdateSkillModesInDocument).not.toHaveBeenCalled()
 
 				// A genuine deletion is a complete scan and makes the surviving global skill selectable again.
 				mockReaddir.mockImplementation(async (dir: string) => {
@@ -273,6 +288,10 @@ describe("SkillsManager", () => {
 			const refreshing = skillsManager.discoverSkills()
 			await started
 			expect(skillsManager.getSkillsForMode("code").map(({ description }) => description)).toEqual(["Published"])
+			await expect(skillsManager.deleteSkill("test-skill", "global")).rejects.toThrow(
+				"skills:errors.catalog_unavailable",
+			)
+			expect(mockRm).not.toHaveBeenCalled()
 			release(skillText("Refreshed"))
 			await refreshing
 			expect(skillsManager.getSkillsForMode("code").map(({ description }) => description)).toEqual(["Refreshed"])

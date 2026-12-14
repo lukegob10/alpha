@@ -190,6 +190,27 @@ describe("AutoApprovalHandler", () => {
 			mockState.allowedMaxCost = 5.0
 		})
 
+		it("still asks for known spending after reopening incomplete summary usage", async () => {
+			const actual = await vi.importActual<typeof import("../../../shared/getApiMetrics")>(
+				"../../../shared/getApiMetrics",
+			)
+			vi.mocked(getApiMetrics).mockImplementationOnce(actual.getApiMetrics)
+			mockAskForApproval.mockResolvedValue({ response: "noButtonClicked" })
+			const messages: AlphaMessage[] = JSON.parse(
+				JSON.stringify([
+					{ ts: 1, type: "say", say: "api_req_started", text: '{"cost":6}' },
+					{ ts: 2, type: "say", say: "reasoning", reasoningSummaryUsage: { tokensIn: 1 } },
+					{ ts: 3, type: "say", say: "condense_context", contextCondense: { cost: -2 } },
+				]),
+			)
+			expect(await handler.checkAutoApprovalLimits(mockState, messages, mockAskForApproval)).toMatchObject({
+				shouldProceed: false,
+				requiresApproval: true,
+				approvalType: "cost",
+			})
+			expect(handler.getApprovalState().currentCost).toBe(6)
+		})
+
 		it("should calculate cost from messages", async () => {
 			const messages: AlphaMessage[] = []
 

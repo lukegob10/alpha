@@ -103,18 +103,20 @@ const ApiOptions = ({
 		settings: apiConfiguration,
 	})
 
-	// Update `apiModelId` whenever `selectedModelId` changes.
 	useEffect(() => {
-		if (isUnsupportedSelectedProvider) {
-			return
-		}
+		// Vertex already stores its selection in apiModelId. Catalog normalization is display-only here.
+		if (isUnsupportedSelectedProvider || (selectedProvider === "vertex" && apiConfiguration.apiModelId)) return
 
 		if (selectedModelId && apiConfiguration.apiModelId !== selectedModelId) {
-			// Pass false as third parameter to indicate this is not a user action
-			// This is an internal sync, not a user-initiated change
 			setApiConfigurationField("apiModelId", selectedModelId, false)
 		}
-	}, [selectedModelId, setApiConfigurationField, apiConfiguration.apiModelId, isUnsupportedSelectedProvider])
+	}, [
+		selectedProvider,
+		selectedModelId,
+		setApiConfigurationField,
+		apiConfiguration.apiModelId,
+		isUnsupportedSelectedProvider,
+	])
 
 	const { openAiBaseUrl, openAiApiKey, openAiHeaders } = apiConfiguration
 	const modelConnection = useMemo(

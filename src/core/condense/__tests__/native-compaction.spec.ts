@@ -308,6 +308,38 @@ describe("native compaction at the shared compactor", () => {
 		expect(messages).toEqual(before)
 	})
 
+	it("anchors the local fallback before the original mixed record when the native archive reopens", async () => {
+		const { options, handler, compact, createMessage } = fixture()
+		const correction = { type: "text" as const, text: "<user_message>Keep the interface.</user_message>" }
+		const mixed: ApiMessage = {
+			role: "user",
+			content: [{ type: "tool_result", tool_use_id: "stale", content: "orphan" }, correction],
+			ts: 5,
+		}
+		const response: ApiMessage = { role: "assistant", content: "Checking.", ts: 6 }
+		const first = await summarizeConversation({ ...options, messages: [...options.messages, mixed, response] })
+		expect(first.status).toBe("reduced")
+		expect(compact.mock.calls[0][1].slice(-2)).toEqual([{ ...mixed, content: [correction] }, response])
+		const archived: ApiMessage[] = JSON.parse(JSON.stringify(first.messages))
+		expect(archived).toContainEqual({ ...mixed, condenseParent: first.condenseId })
+		compact.mockRejectedValueOnce(new NativeCompactionUnavailableError())
+		const fallback = await summarizeConversation({
+			...options,
+			messages: archived,
+			recentTailTokenBudget: 512,
+			forceCompaction: true,
+		})
+		expect(fallback.status).toBe("reduced")
+		expect(JSON.stringify(createMessage.mock.calls[0][1])).not.toContain(correction.text)
+		const reloaded: ApiMessage[] = JSON.parse(JSON.stringify(fallback.messages))
+		expect(getEffectiveApiHistory(reloaded, handler.nativeCompaction!.scope)).toEqual([
+			expect.objectContaining({ isSummary: true, condenseId: fallback.condenseId }),
+			{ ...mixed, content: [correction], condenseParent: first.condenseId },
+			{ ...response, condenseParent: first.condenseId },
+		])
+		expect(reloaded.filter((message) => message.condenseId !== fallback.condenseId)).toEqual(archived)
+	})
+
 	it("replays the local fallback with its exact archived tool exchange until a newer native checkpoint", async () => {
 		const { options, handler, compact } = fixture()
 		const tail: ApiMessage[] = [

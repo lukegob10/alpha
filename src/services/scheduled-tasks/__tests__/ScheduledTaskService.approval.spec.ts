@@ -95,6 +95,7 @@ describe("scheduled task approval grants", () => {
 			})
 			const createTask = vi.fn().mockResolvedValue({
 				taskId: "alpha-task-1",
+				getTaskLifetimeCancellationSignal: () => new AbortController().signal,
 				prepareReasoningForAdmission: vi.fn().mockResolvedValue(undefined),
 				start: vi.fn(),
 				abortTask: vi.fn().mockResolvedValue(undefined),

@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Chat keeps your reading position and focus as history and background work load. Diagram previews trim empty space, and the new Mermaid design skill helps create readable diagrams."
+		"Retry keeps your draft and attached images. Checkpoint restores stop if they find a nested Git repository. Scheduled tasks can now notify you when they need approval."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

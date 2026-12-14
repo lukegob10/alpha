@@ -98,6 +98,8 @@ export class DirectoryScanner implements IDirectoryScanner {
 			signal,
 			{
 				includeDirectories: false,
+				// A partial listing cannot establish which cached files were deleted.
+				rejectOnError: true,
 			},
 		)
 

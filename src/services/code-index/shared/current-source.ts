@@ -4,6 +4,7 @@ import { createHash } from "crypto"
 import type { ICodeParser, VectorStoreSearchResult } from "../interfaces"
 import { MAX_FILE_SIZE_BYTES } from "../constants"
 import { createIndexPoint, relativeIndexPath } from "./embedding-input"
+import { resolveIndexFilePath } from "./get-relative-path"
 import { codeTerms, lexicalText } from "./lexical"
 import { scannerExtensions } from "./supported-extensions"
 import { isPathInIgnoredDirectory } from "../../glob/ignore-utils"
@@ -45,23 +46,30 @@ export class CurrentSource {
 		return !scope || scope === "." || relative === scope || relative.startsWith(scope + "/")
 	}
 
-	private async read(filePath: string, prefix?: string): Promise<SourceFile | null> {
+	private async read(filePath: string, prefix?: string, signal?: AbortSignal): Promise<SourceFile | null> {
 		try {
+			signal?.throwIfAborted()
 			const relative = relativeIndexPath(filePath, this.source.workspacePath)
-			if (!this.inScope(relative, prefix) || !this.source.validateAccess(relative)) return null
+			if (
+				!this.inScope(relative, prefix) ||
+				isPathInIgnoredDirectory(relative) ||
+				!this.source.validateAccess(relative)
+			)
+				return null
 			if (!this.files.has(relative)) {
 				if (this.files.size >= 8) this.files.delete(this.files.keys().next().value!)
 				const load = async () => {
-					const real = await fs.realpath(path.join(this.root, relative))
-					const realRelative = relativeIndexPath(real, this.root)
-					const stats = await fs.stat(real)
+					const resolved = await resolveIndexFilePath(relative, this.root, signal)
 					if (
-						!this.source.validateAccess(realRelative) ||
-						!stats.isFile() ||
-						stats.size > MAX_FILE_SIZE_BYTES
+						!resolved ||
+						isPathInIgnoredDirectory(resolved.relativePath) ||
+						!this.source.validateAccess(resolved.relativePath)
 					)
 						return null
-					const content = await fs.readFile(real, "utf8")
+					const stats = await fs.stat(resolved.absolutePath)
+					signal?.throwIfAborted()
+					if (!stats.isFile() || stats.size > MAX_FILE_SIZE_BYTES) return null
+					const content = await fs.readFile(resolved.absolutePath, { encoding: "utf8", signal })
 					if (Buffer.byteLength(content) > MAX_FILE_SIZE_BYTES) return null
 					return { content, hash: createHash("sha256").update(content).digest("hex") }
 				}
@@ -69,6 +77,7 @@ export class CurrentSource {
 			}
 			return await this.files.get(relative)!
 		} catch (error) {
+			signal?.throwIfAborted()
 			// Concurrent removal and unsafe paths cannot expose stale or out-of-workspace source.
 			if (
 				error instanceof Error &&
@@ -80,10 +89,10 @@ export class CurrentSource {
 		}
 	}
 
-	async accept(result: VectorStoreSearchResult, prefix?: string): Promise<boolean> {
+	async accept(result: VectorStoreSearchResult, prefix?: string, signal?: AbortSignal): Promise<boolean> {
 		const payload = result.payload
 		if (!payload) return false
-		const file = await this.read(payload.filePath, prefix)
+		const file = await this.read(payload.filePath, prefix, signal)
 		return (
 			!!file &&
 			file.hash === payload.fileHash &&
@@ -121,12 +130,8 @@ export class CurrentSource {
 					} catch {
 						continue
 					}
-					if (
-						isPathInIgnoredDirectory(relative) ||
-						!scannerExtensions.includes(path.extname(relative).toLowerCase())
-					)
-						continue
-					const file = await this.read(filePath, prefix)
+					if (!scannerExtensions.includes(path.extname(relative).toLowerCase())) continue
+					const file = await this.read(filePath, prefix, signal)
 					if (!file) continue
 					const blocks = await parser.parseFile(path.join(this.root, relative), {
 						content: file.content,

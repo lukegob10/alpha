@@ -1,4 +1,6 @@
 import { auth } from "@modelcontextprotocol/sdk/client/auth.js"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { CallToolResultSchema, JSONRPCMessageSchema, LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js"
 import type { SecretStorage } from "vscode"
 import * as vscode from "vscode"
 import { createMcpOAuthFetch } from "../McpOAuth"
@@ -120,6 +122,73 @@ it("rejects cancellation before network access", async () => {
 	await expect(request("https://mcp.example/tools")).rejects.toThrow("connection replaced")
 	expect(fetcher).not.toHaveBeenCalled()
 })
+
+it.each(["abort", "timeout"])(
+	"suppresses a credential-blocked SDK call on %s without interrupting another call",
+	async (cause) => {
+		const { rawRequest, fetcher, secrets } = fixture()
+		const dispatched: unknown[] = []
+		fetcher.mockImplementation(async (_input, init) => {
+			if (typeof init?.body !== "string") return new Response(null, { status: 405 })
+			const message = JSONRPCMessageSchema.parse(JSON.parse(init.body))
+			if (!("method" in message && "id" in message)) return new Response(null, { status: 202 })
+			const { method, id, params } = message
+			if (method === "initialize") {
+				return Response.json({
+					jsonrpc: "2.0",
+					id,
+					result: {
+						protocolVersion: LATEST_PROTOCOL_VERSION,
+						capabilities: { tools: {} },
+						serverInfo: { name: "fixture", version: "1" },
+					},
+				})
+			}
+			if (method === "tools/call") {
+				dispatched.push(params?.name)
+				return Response.json({ jsonrpc: "2.0", id, result: { content: [] } })
+			}
+			return new Response(null, { status: 202 })
+		})
+		const client = new Client({ name: "fixture", version: "1" })
+		const transport = new StreamableHTTPClientTransport(new URL("https://mcp.example/tools"), { fetch: rawRequest })
+		let release!: () => void
+		let started!: () => void
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		const waiting = new Promise<void>((resolve) => {
+			started = resolve
+		})
+		try {
+			await client.connect(transport)
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+			const send = vi.spyOn(transport, "send")
+			vi.mocked(secrets.get).mockImplementationOnce(async () => {
+				started()
+				await blocked
+				return undefined
+			})
+			const controller = new AbortController()
+			const write = client.request({ method: "tools/call", params: { name: "write" } }, CallToolResultSchema, {
+				signal: controller.signal,
+				timeout: 100,
+			})
+			const rejected = expect(write).rejects.toThrow(cause === "abort" ? "stop write" : "Request timed out")
+			await waiting
+			if (cause === "abort") controller.abort(new Error("stop write"))
+			else await vi.advanceTimersByTimeAsync(100)
+			await rejected
+			await client.request({ method: "tools/call", params: { name: "read" } }, CallToolResultSchema)
+			release()
+			await Promise.allSettled(send.mock.results.map(({ value }) => value))
+			expect(dispatched).toEqual(["read"])
+		} finally {
+			release()
+			await client.close()
+		}
+	},
+)
 
 it("does not start an SDK discovery request after disconnect", async () => {
 	const { request, fetcher, controller } = fixture()

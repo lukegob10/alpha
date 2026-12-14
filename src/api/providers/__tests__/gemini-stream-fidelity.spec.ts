@@ -585,6 +585,50 @@ describe("Gemini stream fidelity", () => {
 			},
 		)
 
+		it.runIf(route !== "Vertex nonstreaming").each([
+			{ final: { promptTokenCount: 17 }, output: 8, reasoning: 3 },
+			{ final: { candidatesTokenCount: 7 }, output: 10, reasoning: 3 },
+			{ final: { thoughtsTokenCount: 0 }, output: 5, reasoning: 0 },
+			{ final: {}, output: 8, reasoning: 3 },
+		])("preserves cumulative usage across a partial STOP frame $final", async ({ final, output, reasoning }) => {
+			const onEvent = vi.fn()
+			const chunks = await collect(
+				[
+					{
+						candidates: [{ content: { parts: [{ text: "Done" }] } }],
+						usageMetadata: {
+							promptTokenCount: 17,
+							candidatesTokenCount: 5,
+							thoughtsTokenCount: 3,
+							cachedContentTokenCount: 2,
+						},
+					},
+					{ candidates: [{ finishReason: "STOP" }], usageMetadata: final },
+				],
+				onEvent,
+			)
+			expect(chunks.filter((chunk) => chunk.type === "usage")).toEqual([
+				expect.objectContaining({
+					usageSource: "provider",
+					inputTokens: 17,
+					outputTokens: output,
+					reasoningTokens: reasoning,
+					cacheReadTokens: 2,
+				}),
+			])
+			expect(onEvent).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					token_usage: {
+						input_tokens: 17,
+						cached_input_tokens: 2,
+						output_tokens: output,
+						reasoning_output_tokens: reasoning,
+						total_tokens: 17 + output,
+					},
+				}),
+			)
+		})
+
 		it.each([
 			{ name: "empty reply", frames: [] },
 			{ name: "usage without a candidate", frames: [{ usageMetadata: { promptTokenCount: 17 } }] },

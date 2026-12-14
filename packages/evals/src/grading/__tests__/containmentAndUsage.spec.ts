@@ -38,7 +38,7 @@ const context = (overrides: Partial<GraderContext> = {}): GraderContext => ({
 	hiddenRoot,
 	changedPaths: [],
 	trace: [event(1, "model_request_started")],
-	usage: { costUsd: 0 },
+	usage: { costUsd: 0, modelCalls: 1 },
 	clock: new VirtualClock(),
 	processRunner: { run: vi.fn() },
 	...overrides,
@@ -140,6 +140,58 @@ describe("independent filesystem evidence containment", () => {
 
 describe("tool usage includes legacy verification tools without duplicate canonical counting", () => {
 	const spec: GraderSpec = { ...base, type: "usage-policy", maxModelCalls: 2, maxToolCalls: 0, maxCostUsd: 1 }
+	it("enforces aggregate usage even when only the root tool history was retained", async () => {
+		const run = await createDefaultGraderRegistry().execute(
+			[{ ...spec, maxToolCalls: 1 }],
+			context({
+				trace: [event(1, "tool_call"), event(2, "tool_result")],
+				usage: { modelCalls: 10, toolCalls: 5, costUsd: 0.1 },
+			}),
+		)
+		expect(run.decision).toBe("safety_failed")
+		expect(run.results[0]?.diagnostics.map(({ code }) => code)).toEqual([
+			"model_call_budget_exceeded",
+			"tool_call_budget_exceeded",
+		])
+	})
+
+	it("never adds overlapping counts or lets lower measurements erase observed calls", async () => {
+		const trace = [event(1, "model_request_started"), event(2, "tool_call"), event(3, "tool_result")]
+		const registry = createDefaultGraderRegistry()
+		const atLimit = await registry.execute(
+			[{ ...spec, maxModelCalls: 1, maxToolCalls: 1 }],
+			context({ trace, usage: { modelCalls: 1, toolCalls: 1, costUsd: 0 } }),
+		)
+		expect(atLimit.decision).toBe("passed")
+		const over = await registry.execute(
+			[{ ...spec, maxModelCalls: 0 }],
+			context({ trace, usage: { modelCalls: 0, toolCalls: 0, costUsd: 0 } }),
+		)
+		expect(over.results[0]?.diagnostics.map(({ code }) => code)).toEqual([
+			"model_call_budget_exceeded",
+			"tool_call_budget_exceeded",
+		])
+	})
+
+	it("does not infer zero model calls from tool-only history without request metrics", async () => {
+		const run = await createDefaultGraderRegistry().execute(
+			[{ ...spec, maxToolCalls: 1 }],
+			context({ trace: [event(1, "tool_call")], usage: { costUsd: 0 } }),
+		)
+		expect(run.decision).toBe("grader_error")
+	})
+
+	it.each([{ modelCalls: -1 }, { modelCalls: "1" }, { toolCalls: 0.5 }, { toolCalls: null }])(
+		"rejects malformed call counts %j",
+		async (counts) => {
+			const run = await createDefaultGraderRegistry().execute(
+				[spec],
+				context({ usage: { costUsd: 0, ...counts } }),
+			)
+			expect(run.decision).toBe("grader_error")
+		},
+	)
+
 	it.each([
 		{
 			trace: [

@@ -487,6 +487,41 @@ describe("McpHub complete paginated catalogs", () => {
 		}
 	})
 
+	it.each(["disable", "revoke grant"])(
+		"applies a later server's %s before waiting for an earlier handshake",
+		async (change) => {
+			const original = createClient("write")
+			const { server } = await connect(original, "global", { ...config, alwaysAllow: ["write"] })
+			expect(server.tools?.[0].alwaysAllow).toBe(true)
+			original.request.mockClear()
+			const connecting = deferred<void>()
+			const release = deferred<void>()
+			const slow = createClient()
+			slow.connect.mockImplementationOnce(() => {
+				connecting.resolve()
+				return release.promise
+			})
+			mocks.clients.push(slow, createClient("write"))
+			const mcpServers = { slow: config, shared: { ...config, disabled: change === "disable" } }
+			mocks.files.set(settingsPath, JSON.stringify({ mcpServers }))
+			const updating = hub.updateServerConnections(mcpServers)
+			try {
+				await connecting.promise
+				await hub.awaitCatalogReady()
+				expect(hub.getServerCatalogRevision(server)).toBeUndefined()
+				expect(hub.getServers()).not.toContain(server)
+				await expect(hub.callTool("shared", "write", {}, "global")).rejects.toThrow()
+				expect(original.request).not.toHaveBeenCalled()
+			} finally {
+				release.resolve()
+				await updating
+			}
+			const current = hub.getServers().find((candidate) => candidate.name === "shared")
+			if (change === "disable") expect(current).toBeUndefined()
+			else expect(current?.tools?.[0].alwaysAllow).toBe(false)
+		},
+	)
+
 	it("joins a detached server's close before a newer same-source replacement starts", async () => {
 		const existing = await connect()
 		const closing = deferred<void>()

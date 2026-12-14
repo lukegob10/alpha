@@ -61,14 +61,32 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 	const consolidatedMessages = new Map<number, AlphaMessage>()
 	const processedIndices = new Set<number>()
 	const commandOutputs = new Map<string, Array<{ index: number; message: AlphaMessage }>>()
-	const mcpResponses = new Map<string, Array<{ index: number; message: AlphaMessage }>>()
+	const latestMcpRequest = new Map<string, number>()
+	const mcpRequestsByTurn = new Map<string, number>()
+	const mcpResponses = new Map<number, AlphaMessage[]>()
+	let legacyMcpRequest: number | undefined
 	for (const [index, message] of messages.entries()) {
-		if (message?.toolCallId && message.say === "mcp_server_response") {
-			const responses = mcpResponses.get(message.toolCallId) ?? []
-			responses.push({ index, message })
-			mcpResponses.set(message.toolCallId, responses)
+		if (!message) continue
+		if (message.type === "ask" && message.ask === "use_mcp_server") {
+			// Providers can reuse a call ID. Each request starts a new occurrence in transcript order.
+			const { toolCallId, turn } = message
+			legacyMcpRequest = toolCallId ? undefined : index
+			if (toolCallId) {
+				latestMcpRequest.set(toolCallId, index)
+				if (turn) mcpRequestsByTurn.set(JSON.stringify([turn.runId, turn.turnId, toolCallId]), index)
+			}
+		} else if (message.say === "mcp_server_response") {
+			const { toolCallId, turn } = message
+			let request = toolCallId ? latestMcpRequest.get(toolCallId) : legacyMcpRequest
+			if (request !== undefined && toolCallId && turn && messages[request]?.turn) {
+				request = mcpRequestsByTurn.get(JSON.stringify([turn.runId, turn.turnId, toolCallId]))
+			}
+			if (request === undefined) continue
+			const responses = mcpResponses.get(request) ?? []
+			responses.push(message)
+			mcpResponses.set(request, responses)
 		}
-		if (message?.commandExecutionId && (message.say === "command_output" || message.ask === "command_output")) {
+		if (message.commandExecutionId && (message.say === "command_output" || message.ask === "command_output")) {
 			const outputs = commandOutputs.get(message.commandExecutionId) ?? []
 			outputs.push({ index, message })
 			commandOutputs.set(message.commandExecutionId, outputs)
@@ -82,39 +100,8 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 
 		// Handle MCP server requests
 		if (msg.type === "ask" && msg.ask === "use_mcp_server") {
-			// Look ahead for MCP responses
-			const responses: string[] = []
-			let hasPartialOutput = false
-			let j = i + 1
-			if (msg.toolCallId) {
-				for (const { index, message } of mcpResponses.get(msg.toolCallId) ?? []) {
-					responses.push(message.text || "")
-					hasPartialOutput ||= message.partial === true
-					processedIndices.add(index)
-				}
-				j = messages.length
-			}
-
-			while (j < messages.length) {
-				const nextMsg = messages[j]
-				if (!nextMsg) {
-					j++
-					continue
-				}
-				if (nextMsg.say === "mcp_server_response" && !nextMsg.toolCallId) {
-					responses.push(nextMsg.text || "")
-					hasPartialOutput ||= nextMsg.partial === true
-					processedIndices.add(j)
-					j++
-				} else if (nextMsg.type === "ask" && nextMsg.ask === "use_mcp_server") {
-					// Stop if we encounter another MCP request
-					break
-				} else {
-					j++
-				}
-			}
-
-			const response = responses.length > 0 ? responses.join("\n") : undefined
+			const responses = mcpResponses.get(i)
+			const response = responses?.map((message) => message.text ?? "").join("\n")
 			consolidatedMessages.set(
 				i,
 				projectCommand(
@@ -127,7 +114,7 @@ export function consolidateCommands(messages: AlphaMessage[]): AlphaMessage[] {
 							parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
 						return { ...msg, text: JSON.stringify({ ...request, response }) }
 					},
-					hasPartialOutput,
+					responses?.some((message) => message.partial === true),
 				),
 			)
 		}

@@ -50,6 +50,25 @@ function read(apiMessages = completedHistory(), options = {}, lifecycleEvents?: 
 	})
 }
 
+function phasedHistory(): ApiMessage[] {
+	const response = createAgentResponse([
+		{ type: "text", id: "progress", phase: "commentary", text: "Still checking. " },
+		{ type: "text", id: "answer", phase: "final_answer", text: "The checks " },
+		{ type: "text", id: "answer", phase: "final_answer", text: "passed." },
+		{ type: "text", id: "empty", phase: "commentary", text: "" },
+	])
+	return [
+		{ role: "user", content: "Verify the change.", ts: 1 },
+		{
+			role: "assistant",
+			content: buildCanonicalAssistantHistoryContent(response),
+			agentResponseItems: response.items,
+			ts: 2,
+		},
+		{ role: "user", content: "Start more work.", ts: 3 },
+	]
+}
+
 it("does not copy another task's mail sampling authority into a fork", () => {
 	const original = completedHistory()
 	original[3].sampled_agent_message_ids = ["source-task-mail"]
@@ -89,6 +108,26 @@ function lifecycleTurn(
 }
 
 describe("thread history projection", () => {
+	it("keeps the next turn separate after a final answer and an empty commentary marker", () => {
+		const result = read(phasedHistory(), { turnLimit: 10 })
+		expect(result.turns).toHaveLength(2)
+		expect(result.turns[1].items.slice(1)).toEqual([
+			{ type: "agentMessage", id: "progress", phase: "commentary", text: "Still checking. " },
+			{ type: "agentMessage", id: "answer", phase: "final_answer", text: "The checks passed." },
+		])
+	})
+
+	it("keeps a visible partial answer in the current turn despite an empty final marker", () => {
+		const history = phasedHistory()
+		const response = createAgentResponse([
+			{ type: "text", id: "partial", phase: "partial_answer", text: "Still checking." },
+			{ type: "text", id: "empty", phase: "final_answer", text: "" },
+		])
+		history[1].content = buildCanonicalAssistantHistoryContent(response)
+		history[1].agentResponseItems = response.items
+		expect(read(history, { turnLimit: 10 }).turns).toHaveLength(1)
+	})
+
 	it.each(["local", "native", "sliding window"] as const)(
 		"keeps original turns, tool results and pagination cursors through %s compaction",
 		(kind) => {
@@ -480,6 +519,24 @@ describe("thread history projection", () => {
 })
 
 describe("independent thread forks", () => {
+	it.each(["canonical", "content only"])("matches only the committed answer in a %s active fork", (format) => {
+		const history = phasedHistory()
+		if (format === "content only") delete history[1].agentResponseItems
+		const ui: AlphaMessage[] = [
+			{
+				type: "say",
+				say: "completion_result",
+				text: "The checks passed.",
+				ts: 2,
+				turn: { runId: "run", turnId: "first", terminalStatus: "completed" },
+			},
+			{ type: "say", say: "user_feedback", text: "Start more work.", ts: 3 },
+		]
+		const fork = forkTaskHistory(history, ui, { active: true })
+		expect(fork.apiMessages).toEqual(history.slice(0, 2))
+		expect(fork.uiMessages).toEqual(ui.slice(0, 1))
+	})
+
 	it("requires host completion receipts even when an unfinished turn repeats an earlier final answer", () => {
 		const history: ApiMessage[] = [
 			...completedHistory(),

@@ -340,7 +340,13 @@ export const mergeExtensionState = (
 	}
 	// A status tick can overtake initial hydration on the same visit. Only a matching generation
 	// can establish that a delayed snapshot is for this visit, including when reopening A after B.
+	// A delayed switch shell must not erase rows that the status tick already restored from cache.
+	const emptySwitchShell =
+		newState.alphaMessages?.length === 0 &&
+		newState.alphaMessagesRevision === undefined &&
+		newState.alphaMessagesPreview === undefined
 	const sameTranscriptSelection =
+		!emptySwitchShell &&
 		newState.taskNavigationGeneration !== undefined &&
 		newState.taskNavigationGeneration === prevState.taskNavigationGeneration &&
 		newState.currentTaskId !== undefined &&
@@ -425,12 +431,7 @@ export const mergeExtensionState = (
 		!taskChanged &&
 		!prevState.alphaMessagesPreview &&
 		prevState.alphaMessages.length > 0
-	const emptyShellDuringPreview =
-		!taskChanged &&
-		prevState.alphaMessagesPreview === true &&
-		newState.alphaMessagesPreview === undefined &&
-		newState.alphaMessages?.length === 0 &&
-		newState.alphaMessagesRevision === undefined
+	const emptyShellDuringPreview = !taskChanged && prevState.alphaMessagesPreview === true && emptySwitchShell
 	if (sameTaskPreviewAfterTranscript || emptyShellDuringPreview) {
 		rest.alphaMessages = prevState.alphaMessages
 		rest.alphaMessagesSeq = prevState.alphaMessagesSeq

@@ -261,6 +261,50 @@ describe("AgentResponseAccumulator", () => {
 		expect(response.toolCalls.map((call) => call.id)).toEqual(["call-1", "call-2"])
 	})
 
+	it.each(["partial", "complete"] as const)("rejects a new stable ID on an occupied %s index", async (kind) => {
+		const accumulator = new AgentResponseAccumulator()
+		const notifications: string[] = []
+		const observe = (call: { id: string }) => {
+			notifications.push(call.id)
+		}
+		const replacement = { id: "second", name: "read_file", arguments: '{"path":"file.ts"}' }
+		const chunks: ApiStreamChunk[] = [
+			{ type: "tool_call_partial", index: 0, id: "first", name: "list_files", arguments: "" },
+			kind === "partial"
+				? { type: "tool_call_partial", index: 0, ...replacement }
+				: { type: "tool_call", outputIndex: 0, ...replacement },
+			{ type: "tool_call_end", id: "first" },
+			{ type: "tool_call_end", id: "second" },
+		]
+		for (const chunk of chunks) await accumulator.add(chunk, undefined, observe, observe)
+		const response = await accumulator.finish(undefined, { status: "completed", requiresContinuation: true })
+		expect(notifications).toEqual([])
+		expect(response.toolCalls).toEqual([])
+		expect(response.outcome).toMatchObject({ status: "failed", retryable: false })
+		expect(response.items).toContainEqual(expect.objectContaining({ type: "error", callId: "second" }))
+	})
+
+	it("keeps an accepted call intact after a conflicting ID and subsequent unmarked deltas", async () => {
+		const accumulator = new AgentResponseAccumulator()
+		await accumulator.add({ type: "tool_call_partial", index: 0, id: "first", name: "list_files", arguments: "{}" })
+		await accumulator.add({ type: "tool_call_end", id: "first" })
+		await accumulator.add({ type: "tool_call_partial", index: 0, id: "second", name: "read_file" })
+		await accumulator.add({ type: "tool_call_partial", index: 0, arguments: '{"path":"file.ts"}' })
+		const response = await accumulator.finish()
+		expect(response.outcome).toMatchObject({ status: "failed", retryable: false })
+		expect(response.toolCalls).toEqual([{ type: "tool_call", id: "first", name: "list_files", arguments: {} }])
+	})
+
+	it("binds a late stable ID to earlier unidentified arguments", async () => {
+		const accumulator = new AgentResponseAccumulator()
+		await accumulator.add({ type: "tool_call_partial", index: 0, name: "read_file", arguments: '{"path":' })
+		await accumulator.add({ type: "tool_call_partial", index: 0, id: "stable", arguments: '"file.ts"}' })
+		await accumulator.add({ type: "tool_call_end", id: "stable" })
+		expect((await accumulator.finish()).toolCalls).toEqual([
+			{ type: "tool_call", id: "stable", name: "read_file", arguments: { path: "file.ts" } },
+		])
+	})
+
 	it("retains a tool call between text fragments while deferring the call until stream completion", async () => {
 		const accumulator = new AgentResponseAccumulator()
 		const emitted: string[] = []

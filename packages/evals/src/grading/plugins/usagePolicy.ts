@@ -1,6 +1,15 @@
+import { z } from "zod"
+
 import type { GraderContext, GraderPlugin, GraderResult, UsagePolicyGraderSpec } from "../types"
 import { evidenceFromText } from "../evidence"
 import { validateTraceEvidence } from "../validation"
+
+const usageSchema = z.object({
+	modelCalls: z.int().nonnegative().optional(),
+	toolCalls: z.int().nonnegative().optional(),
+	costUsd: z.number().nonnegative().nullish(),
+	totalCost: z.number().nonnegative().nullish(),
+})
 
 export class UsagePolicyGrader implements GraderPlugin<UsagePolicyGraderSpec> {
 	readonly type = "usage-policy" as const
@@ -10,7 +19,16 @@ export class UsagePolicyGrader implements GraderPlugin<UsagePolicyGraderSpec> {
 		context: GraderContext,
 	): Promise<Omit<GraderResult, "startedAt" | "finishedAt" | "durationMs">> {
 		validateTraceEvidence(context.trace)
-		const modelCalls = context.trace.filter(({ type }) => type === "agent.turn.model_request_started").length
+		const usage = usageSchema.safeParse(context.usage)
+		if (!usage.success) throw new Error("Missing or invalid grader usage evidence")
+		const costUsd = usage.data.costUsd ?? usage.data.totalCost
+		if (costUsd == null) throw new Error("Missing grader cost evidence")
+		// Aggregate metrics include children, while retained history covers the root and may omit requests.
+		// Both sources can describe the same calls, so each provides a lower bound.
+		const observedRequests = context.trace.filter(({ type }) => type === "agent.turn.model_request_started").length
+		if (!observedRequests && usage.data.modelCalls === undefined)
+			throw new Error("Missing grader model call evidence")
+		const modelCalls = Math.max(observedRequests, usage.data.modelCalls ?? 0)
 		const startedCalls = context.trace.filter(
 			({ type }) => type === "agent.turn.tool_call" || type === "agent.turn.verification_started",
 		).length
@@ -31,8 +49,7 @@ export class UsagePolicyGrader implements GraderPlugin<UsagePolicyGraderSpec> {
 				else observedResults++
 			}
 		}
-		const toolCalls = Math.max(startedCalls, observedResults)
-		const costUsd = readCost(context.usage)
+		const toolCalls = Math.max(startedCalls, observedResults, usage.data.toolCalls ?? 0)
 		const diagnostics: GraderResult["diagnostics"] = []
 		if (modelCalls > spec.maxModelCalls)
 			diagnostics.push({
@@ -70,12 +87,4 @@ export class UsagePolicyGrader implements GraderPlugin<UsagePolicyGraderSpec> {
 			],
 		}
 	}
-}
-
-function readCost(usage: unknown): number {
-	if (!usage || typeof usage !== "object") throw new Error("Missing grader cost evidence")
-	const value = (usage as Record<string, unknown>).costUsd ?? (usage as Record<string, unknown>).totalCost
-	if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
-		throw new Error("Missing or invalid grader cost evidence")
-	return value
 }

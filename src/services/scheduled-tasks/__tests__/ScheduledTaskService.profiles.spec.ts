@@ -35,6 +35,7 @@ describe("scheduled profiles and skills", () => {
 	function makeProvider() {
 		const createTask = vi.fn(async (..._args: Parameters<AlphaProvider["createTask"]>) => ({
 			taskId: "alpha-task",
+			getTaskLifetimeCancellationSignal: () => new AbortController().signal,
 			prepareReasoningForAdmission: vi.fn(async () => undefined),
 			start: vi.fn(),
 			abortTask: vi.fn(async () => undefined),
@@ -391,6 +392,7 @@ describe("scheduled profiles and skills", () => {
 			async () =>
 				({
 					taskId: "alpha-task",
+					getTaskLifetimeCancellationSignal: () => new AbortController().signal,
 					prepareReasoningForAdmission: vi.fn(async () => undefined),
 					getReasoningState: () => reasoningState,
 					start: vi.fn(),
@@ -425,6 +427,7 @@ describe("scheduled profiles and skills", () => {
 			async () =>
 				({
 					taskId: "alpha-task",
+					getTaskLifetimeCancellationSignal: () => new AbortController().signal,
 					prepareReasoningForAdmission,
 					start,
 					abortTask,

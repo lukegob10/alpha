@@ -130,6 +130,7 @@ export type ChatRowDisclosureState = Partial<Record<ChatRowDisclosureFacet, bool
 
 interface ChatRowProps {
 	message: AlphaMessage
+	activeAskTs?: number | null
 	/** The persisted opening prompt is say/text, but displays as a user message. */
 	isTaskPrompt?: boolean
 	/** The composer dock can present these canonical groups instead of repeating them in the transcript. */
@@ -225,6 +226,7 @@ export const ChatRowContent = (props: ChatRowContentProps) => {
 
 const ChatRowContentInner = ({
 	message,
+	activeAskTs,
 	isTaskPrompt = false,
 	hideSubagentGroups = false,
 	environment,
@@ -1983,14 +1985,12 @@ const ChatRowContentInner = ({
 							return null
 					}
 				case "image":
-					// Parse the JSON to get imageUri and imagePath
-					const imageInfo = safeJsonParse<{ imageUri: string; imagePath: string }>(message.text || "{}")
-					if (!imageInfo) {
-						return null
-					}
+					const imageInfo = safeJsonParse<{ imageUri?: unknown; imagePath?: unknown }>(message.text)
+					if (typeof imageInfo?.imageUri !== "string" || !imageInfo.imageUri.trim()) return null
+					const imagePath = typeof imageInfo.imagePath === "string" ? imageInfo.imagePath : undefined
 					return (
 						<div style={{ marginTop: "10px" }}>
-							<ImageBlock imageUri={imageInfo.imageUri} imagePath={imageInfo.imagePath} />
+							<ImageBlock imageUri={imageInfo.imageUri} imagePath={imagePath} />
 						</div>
 					)
 				case "too_many_tools_warning": {
@@ -2200,7 +2200,13 @@ const ChatRowContentInner = ({
 						</>
 					)
 				case "auto_approval_max_req_reached": {
-					return <AutoApprovedRequestLimitWarning message={message} />
+					return (
+						<AutoApprovedRequestLimitWarning
+							message={message}
+							taskId={currentTaskId}
+							activeAskTs={activeAskTs}
+						/>
+					)
 				}
 				default:
 					return null

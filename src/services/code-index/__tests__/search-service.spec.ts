@@ -375,6 +375,56 @@ describe("hybrid code search", () => {
 			await fs.rm(directory, { recursive: true, force: true })
 		}
 	})
+	it("checks nested Git ignore rules before parsing pending files and again before returning matches", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-search-"))
+		try {
+			const nested = path.join(directory, "src")
+			await fs.mkdir(nested)
+			const rules = path.join(nested, ".gitignore")
+			await fs.writeFile(rules, "/private.ts\n")
+			for (const name of ["private.ts", "current.ts"]) {
+				await fs.writeFile(path.join(nested, name), "export const freshIdentifier = 1")
+			}
+			const parseFile = vi.fn<ICodeParser["parseFile"]>(async (file, options) => {
+				const blocks = await chunkSource(file, options!.content!, options!.fileHash!)
+				await fs.writeFile(rules, "*.ts\n")
+				return blocks
+			})
+			let pending = "src/private.ts"
+			const service = new CodeIndexSearchService(config, state, embedder, store, {
+				workspacePath: directory,
+				validateAccess: () => true,
+				pendingFiles: () => [pending],
+				parser: { parseFile },
+			})
+			expect(await service.searchIndex("freshIdentifier")).toEqual([])
+			expect(parseFile).not.toHaveBeenCalled()
+			pending = "src/current.ts"
+			expect(await service.searchIndex("freshIdentifier")).toEqual([])
+			expect(parseFile).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/current\.ts$/), expect.anything())
+		} finally {
+			await fs.rm(directory, { recursive: true, force: true })
+		}
+	})
+
+	it("applies edits to root Git ignore rules to already indexed matches", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-search-"))
+		try {
+			const match = result("current")
+			await fs.writeFile(path.join(directory, "current.ts"), match.payload!.codeChunk)
+			vi.mocked(store.search).mockResolvedValue([match])
+			const service = new CodeIndexSearchService(config, state, embedder, store, {
+				workspacePath: directory,
+				validateAccess: () => true,
+			})
+			expect(await service.searchIndex("ready")).toHaveLength(1)
+			await fs.writeFile(path.join(directory, ".gitignore"), "/current.ts\n")
+			expect(await service.searchIndex("ready")).toEqual([])
+		} finally {
+			await fs.rm(directory, { recursive: true, force: true })
+		}
+	})
+
 	it("filters pending files by scope, ignores and real workspace boundaries before parsing", async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-fresh-search-"))
 		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "alpha-fresh-outside-"))

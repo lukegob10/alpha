@@ -2444,7 +2444,8 @@ export const webviewMessageHandler = async (
 
 			const { taskId, requestId: validRequestId } = parsed.data
 			const result =
-				options?.approvalTarget && (!options.approvalTarget.task || options.approvalTarget.task !== provider.getLiveTask(taskId))
+				options?.approvalTarget &&
+				(!options.approvalTarget.task || options.approvalTarget.task !== provider.getLiveTask(taskId))
 					? { requestId: validRequestId, taskId, status: "targetUnavailable" as const }
 					: await provider.updateTaskApprovalMode(parsed.data)
 			await provider.postMessageToWebview({
@@ -3582,7 +3583,8 @@ export const webviewMessageHandler = async (
 						: task.messageQueueService.getMessage(message.text ?? "")
 
 				if (!queued) {
-					return command === "steerNextQueuedMessage" ? undefined : "message_not_found"
+					if (command !== "steerNextQueuedMessage") return "message_not_found"
+					return task.messageQueueService.isEmpty() ? undefined : "steer_pending"
 				}
 				const resumeCompletedFollowup = canResumeCompletedFollowup()
 				if (
@@ -3607,7 +3609,7 @@ export const webviewMessageHandler = async (
 							return isStaleTurn() ? "stale_turn" : "task_unavailable"
 						}
 					} else {
-						await task.steerQueuedUserMessage(
+						return await task.steerQueuedUserMessage(
 							command === "steerNextQueuedMessage" ? undefined : queued.id,
 							expectedTurnId,
 						)

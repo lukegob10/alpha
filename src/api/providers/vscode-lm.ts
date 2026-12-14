@@ -151,12 +151,20 @@ const VSCODE_COPILOT_THINKING_MIN_VERSION = "1.136.1"
 const VSCODE_LM_TOKEN_COUNT_TIMEOUT_MS = 5_000
 const VSCODE_LM_CLIENT_CACHE_MAX_ENTRIES = 32
 const VSCODE_LM_MAX_PENDING_SELECTIONS = 64
+const VSCODE_LM_ABANDONED_SELECTION_GRACE_MS = 5_000
 
 type VsCodeLmSelectionResult = { models: vscode.LanguageModelChat[] } | { error: unknown }
 type VsCodeLmSelectionWaiter = (result: VsCodeLmSelectionResult) => void
+type VsCodeLmSelection = {
+	waiters: Set<VsCodeLmSelectionWaiter>
+	reuseUntil?: number
+	expiry?: ReturnType<typeof setTimeout>
+}
+const staleSelection = Symbol("stale VS Code LM selection")
 
 const vsCodeLmClientCache = new Map<string, vscode.LanguageModelChat>()
-const pendingVsCodeLmSelections = new Map<string, Set<VsCodeLmSelectionWaiter>>()
+const pendingVsCodeLmSelections = new Map<string, VsCodeLmSelection>()
+let outstandingVsCodeLmSelections = 0
 const vsCodeLmClientOwners = new Set<() => void>()
 let vsCodeLmCatalogObservers: vscode.Disposable[] | undefined
 let vsCodeLmClientCacheGeneration = 0
@@ -173,7 +181,11 @@ function getVsCodeLmClientCacheKey(selector: vscode.LanguageModelChatSelector): 
 function invalidateVsCodeLmClientCache(): void {
 	vsCodeLmClientCacheGeneration++
 	vsCodeLmClientCache.clear()
+	pendingVsCodeLmModels = undefined
 	for (const reset of vsCodeLmClientOwners) reset()
+	for (const [key, selection] of pendingVsCodeLmSelections) {
+		finishVsCodeLmSelection(key, selection, { error: staleSelection })
+	}
 }
 
 function observeVsCodeLmCatalog(): void {
@@ -194,8 +206,25 @@ function observeVsCodeLmCatalog(): void {
 	}
 }
 
+function armVsCodeLmSelectionExpiry(key: string, selection: VsCodeLmSelection): void {
+	if (selection.reuseUntil === undefined || selection.expiry) return
+	selection.expiry = setTimeout(
+		() => {
+			finishVsCodeLmSelection(key, selection, { error: staleSelection })
+		},
+		Math.max(0, selection.reuseUntil - Date.now()),
+	)
+	selection.expiry.unref()
+}
+
 function releaseIdleVsCodeLmCatalog(): void {
-	if (vsCodeLmClientOwners.size || pendingVsCodeLmSelections.size) return
+	if (vsCodeLmClientOwners.size) return
+	if (pendingVsCodeLmSelections.size) {
+		// With no handlers left, abandoned lookups are the only reason to
+		// retain catalog subscriptions. Release them even if the host stalls.
+		for (const [key, selection] of pendingVsCodeLmSelections) armVsCodeLmSelectionExpiry(key, selection)
+		return
+	}
 	for (const observer of vsCodeLmCatalogObservers ?? []) observer.dispose()
 	vsCodeLmCatalogObservers = undefined
 }
@@ -221,15 +250,29 @@ function rememberVsCodeLmClient(key: string, client: vscode.LanguageModelChat): 
 	}
 }
 
+function finishVsCodeLmSelection(key: string, selection: VsCodeLmSelection, result: VsCodeLmSelectionResult): void {
+	if (pendingVsCodeLmSelections.get(key) !== selection) return
+	pendingVsCodeLmSelections.delete(key)
+	if (selection.expiry) clearTimeout(selection.expiry)
+	for (const waiter of selection.waiters) waiter(result)
+	selection.waiters.clear()
+	releaseIdleVsCodeLmCatalog()
+}
+
 function subscribeToVsCodeLmSelection(
 	selector: vscode.LanguageModelChatSelector,
 	signal: AbortSignal,
 ): Promise<vscode.LanguageModelChat[]> {
 	signal.throwIfAborted()
 	const key = `${vsCodeLmClientCacheGeneration}:${getVsCodeLmClientCacheKey(selector)}`
-	let waiters = pendingVsCodeLmSelections.get(key)
-	if (!waiters) {
-		if (pendingVsCodeLmSelections.size >= VSCODE_LM_MAX_PENDING_SELECTIONS) {
+	let existing = pendingVsCodeLmSelections.get(key)
+	if (existing?.reuseUntil !== undefined && existing.reuseUntil <= Date.now()) {
+		finishVsCodeLmSelection(key, existing, { error: staleSelection })
+		existing = undefined
+	}
+	const pending: VsCodeLmSelection = existing ?? { waiters: new Set() }
+	if (!existing) {
+		if (outstandingVsCodeLmSelections >= VSCODE_LM_MAX_PENDING_SELECTIONS) {
 			throw Object.assign(new Error("Too many pending VS Code LM model selections. Try again shortly."), {
 				code: "ModelSelectionBusy",
 				phase: "model-selection",
@@ -238,16 +281,37 @@ function subscribeToVsCodeLmSelection(
 			})
 		}
 		observeVsCodeLmCatalog()
-		const pending = new Set<VsCodeLmSelectionWaiter>()
 		pendingVsCodeLmSelections.set(key, pending)
-		waiters = pending
-		const finish = (result: VsCodeLmSelectionResult) => {
-			pendingVsCodeLmSelections.delete(key)
-			for (const waiter of pending) waiter(result)
-			releaseIdleVsCodeLmCatalog()
+	}
+	const result = new Promise<vscode.LanguageModelChat[]>((resolve, reject) => {
+		const receive = (result: VsCodeLmSelectionResult) => {
+			signal.removeEventListener("abort", abort)
+			if ("error" in result) reject(result.error)
+			else resolve(result.models)
 		}
-		// VS Code exposes no cancellation token for selection. Keep its slot and
-		// catalog generation until the host call settles, even with no waiters.
+		const abort = () => {
+			pending.waiters.delete(receive)
+			// Share a slow host call with immediate retries. Rejoining must not extend
+			// the grace period indefinitely or strand every Copilot family behind it.
+			if (!pending.waiters.size) {
+				pending.reuseUntil ??= Date.now() + VSCODE_LM_ABANDONED_SELECTION_GRACE_MS
+				releaseIdleVsCodeLmCatalog()
+			}
+			reject(signal.reason)
+		}
+		pending.waiters.add(receive)
+		signal.addEventListener("abort", abort, { once: true })
+		// A live handler needs no idle timer until a caller actually rejoins.
+		armVsCodeLmSelectionExpiry(key, pending)
+	})
+	if (!existing) {
+		// VS Code has no selection cancellation token. An expired or invalidated
+		// lookup still consumes a host slot until its own promise settles.
+		outstandingVsCodeLmSelections++
+		const finish = (result: VsCodeLmSelectionResult) => {
+			outstandingVsCodeLmSelections--
+			finishVsCodeLmSelection(key, pending, result)
+		}
 		try {
 			void Promise.resolve(vscode.lm.selectChatModels(selector)).then(
 				(models) => finish({ models }),
@@ -255,35 +319,34 @@ function subscribeToVsCodeLmSelection(
 			)
 		} catch (error) {
 			finish({ error })
-			throw error
 		}
 	}
-	signal.throwIfAborted()
-	const pending = waiters
-	return new Promise((resolve, reject) => {
-		const receive = (result: VsCodeLmSelectionResult) => {
-			signal.removeEventListener("abort", abort)
-			if ("error" in result) reject(result.error)
-			else resolve(result.models)
-		}
-		const abort = () => {
-			pending.delete(receive)
-			reject(signal.reason)
-		}
-		pending.add(receive)
-		signal.addEventListener("abort", abort, { once: true })
-	})
+	return result
 }
 
 async function withVsCodeLmSelectionTimeout<T>(
-	operation: (signal: AbortSignal) => Promise<T>,
+	operation: (signal: AbortSignal, generation: number) => Promise<T>,
 	name: string,
 	signal?: AbortSignal,
 ): Promise<T> {
 	const control = createLinkedAbortController({ signal })
 	const timeout = new ApiRequestIdleTimeout(name, getApiRequestTimeout(), (error) => control.controller.abort(error))
+	const selectCurrent = async () => {
+		while (true) {
+			control.signal.throwIfAborted()
+			const generation = vsCodeLmClientCacheGeneration
+			try {
+				const value = await operation(control.signal, generation)
+				control.signal.throwIfAborted()
+				if (generation === vsCodeLmClientCacheGeneration) return value
+			} catch (error) {
+				control.signal.throwIfAborted()
+				if (error !== staleSelection && generation === vsCodeLmClientCacheGeneration) throw error
+			}
+		}
+	}
 	try {
-		return await timeout.wait(operation(control.signal))
+		return await timeout.wait(selectCurrent())
 	} finally {
 		timeout.dispose()
 		control.dispose()
@@ -939,6 +1002,7 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 
 			throw invalidVsCodeLmSelector()
 		} catch (error) {
+			if (error === staleSelection) throw error
 			const errorMessage = error instanceof Error ? error.message : "Unknown error"
 			throw wrapVsCodeLmClientError(`Alpha <Language Model API>: Failed to select model: ${errorMessage}`, error)
 		}
@@ -1188,25 +1252,14 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 			const selector = this.options.vsCodeLmModelSelector || {}
 			const key = getVsCodeLmClientCacheKey(selector)
 			return await withVsCodeLmSelectionTimeout(
-				async (selectionSignal) => {
-					while (true) {
-						selectionSignal.throwIfAborted()
-						const generation = vsCodeLmClientCacheGeneration
-						try {
-							const client =
-								vsCodeLmClientCache.get(key) ?? (await this.selectClient(selector, selectionSignal))
-							selectionSignal.throwIfAborted()
-							if (generation !== vsCodeLmClientCacheGeneration) continue
-							if (this.disposables.length) {
-								rememberVsCodeLmClient(key, client)
-								this.client = client
-							}
-							return client
-						} catch (error) {
-							selectionSignal.throwIfAborted()
-							if (generation === vsCodeLmClientCacheGeneration) throw error
-						}
+				async (selectionSignal, generation) => {
+					const client = vsCodeLmClientCache.get(key) ?? (await this.selectClient(selector, selectionSignal))
+					selectionSignal.throwIfAborted()
+					if (generation === vsCodeLmClientCacheGeneration && this.disposables.length) {
+						rememberVsCodeLmClient(key, client)
+						this.client = client
 					}
+					return client
 				},
 				"VS Code LM model selection",
 				this.withLifetime(signal),
@@ -1684,10 +1737,13 @@ let pendingVsCodeLmModels: ReturnType<typeof discoverVsCodeLmModels> | undefined
 
 export function getVsCodeLmModels() {
 	// Settings can refresh from several panels while host discovery is pending.
-	// Share only that operation; a later refresh must always observe the live catalog.
-	return (pendingVsCodeLmModels ??= discoverVsCodeLmModels().finally(() => {
-		pendingVsCodeLmModels = undefined
-	}))
+	// A new catalog gets its own deadline. An older refresh can finish later.
+	if (pendingVsCodeLmModels) return pendingVsCodeLmModels
+	const refresh = discoverVsCodeLmModels().finally(() => {
+		if (pendingVsCodeLmModels === refresh) pendingVsCodeLmModels = undefined
+	})
+	pendingVsCodeLmModels = refresh
+	return refresh
 }
 
 async function discoverVsCodeLmModels() {

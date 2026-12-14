@@ -158,7 +158,11 @@ describe("blank-task navigation generations", () => {
 		const taskId = "completed-primary"
 		const historyItem = { id: taskId, status: "completed" } as HistoryItem
 		const hydration = barrier()
-		const restored = Object.assign(createTask(taskId), { historyHydrationReady: hydration.promise })
+		const restored = Object.assign(createTask(taskId), {
+			historyHydrationReady: hydration.promise,
+			dispose: vi.fn(),
+			waitForTermination: vi.fn(async () => undefined),
+		})
 		const rows: AlphaMessage[] = [
 			{ ts: 1, type: "say", say: "text", text: "Question" },
 			{ ts: 2, type: "say", say: "completion_result", text: "Background answer" },
@@ -173,6 +177,7 @@ describe("blank-task navigation generations", () => {
 			providerSettingsManager: { listConfig: async () => [] },
 			agentControlStore: { retryPendingMailboxClaimSettlements: async () => undefined },
 			taskStack: [],
+			taskEventListeners: new WeakMap(),
 			taskCreationCallback: vi.fn(),
 			addTaskToStack: vi.fn(async () => undefined),
 			alphaMessagesSeq: 0,
@@ -438,6 +443,8 @@ describe("blank-task navigation generations", () => {
 				hydration.reject(failure)
 				if (switched) await expect(opening).resolves.toBe(false)
 				else await expect(opening).rejects.toBe(failure)
+				expect(taskSessions.getTask(taskId)).toBeUndefined()
+				expect(provider.getCurrentTask()?.taskId).toBe(switched ? "other" : undefined)
 				const clears = post.mock.calls.filter(([message]) => message.state?.alphaMessagesPreview === false)
 				if (switched) expect(clears).toHaveLength(0)
 				else
@@ -456,6 +463,22 @@ describe("blank-task navigation generations", () => {
 			}
 		},
 	)
+
+	it("leaves a same-ID successor in place when the old runtime's recovery rejects", async () => {
+		const { provider, taskSessions, post, taskId, hydration, restored } = setupCompletedReopen()
+		const selected = barrier()
+		post.mockImplementation(async (message) => {
+			if (message.action === "chatButtonClicked") selected.resolve()
+		})
+		const opening = provider.showTaskWithId(taskId)
+		await Promise.race([selected.promise, opening])
+		const successor = createTask(taskId)
+		taskSessions.replaceTask(restored, successor)
+		hydration.reject(new Error("old runtime was cancelled"))
+		await expect(opening).resolves.toBe(false)
+		expect(provider.getCurrentTask()).toBe(successor)
+		expect(restored.dispose).not.toHaveBeenCalled()
+	})
 
 	it("reads saved-task metadata after startup recovery before opening an early history result", async () => {
 		const { provider } = createProvider()

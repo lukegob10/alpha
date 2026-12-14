@@ -15,6 +15,7 @@ import { getLifecycleHookDeveloperContext } from "../transform/lifecycle-hook-co
 import { getNativeOpenAiModelCapabilities } from "./utils/openai-model-capabilities"
 import { t } from "../../i18n"
 import { OPENAI_CALL_ID_MAX_LENGTH, truncateOpenAiCallId } from "../../utils/tool-id"
+import { canReplayMessageProviderState } from "../../core/task-persistence/providerStateScope"
 
 const APPLY_PATCH_DESCRIPTION =
 	"The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
@@ -119,15 +120,12 @@ export function buildOpenAiResponsesInput(
 		input.push(item)
 		if (item.call_id.length > OPENAI_CALL_ID_MAX_LENGTH) overlengthItems.push(item)
 	}
+	// Native compaction receives the saved transcript directly, before Task's request filtering.
+	const destination = { provider: options.providerId ?? "", modelId: options.modelId ?? "" }
 	for (const candidate of normalizeToolHistory(messages)) {
 		if (!isRecord(candidate)) continue
-		const scope = isRecord(candidate.provider_state_scope) ? candidate.provider_state_scope : undefined
-		const replayOptions =
-			candidate.provider_state_replay_disabled !== undefined ||
-			(candidate.provider_state_scope !== undefined &&
-				(!scope || scope.provider !== options.providerId || scope.modelId !== options.modelId))
-				? {}
-				: options
+		const replayOpaqueState = canReplayMessageProviderState(candidate, destination)
+		const replayOptions = replayOpaqueState ? options : {}
 		if (candidate.native_compaction !== undefined) {
 			const checkpoint = snapshotNativeCompactionCheckpoint(candidate.native_compaction)
 			if (
@@ -152,6 +150,7 @@ export function buildOpenAiResponsesInput(
 			continue
 		}
 		if (candidate.type === "reasoning") {
+			if (!replayOpaqueState) continue
 			const item = toReasoningInput(candidate, store, options.preserveReasoningIds)
 			if (item) input.push(item)
 			continue
@@ -240,6 +239,7 @@ export function buildOpenAiResponsesInput(
 			}
 			flushAssistantText()
 			if (block.type === "reasoning") {
+				if (!replayOpaqueState) continue
 				const reasoningItem = toReasoningInput(block, store, options.preserveReasoningIds)
 				if (reasoningItem) {
 					input.push(reasoningItem)

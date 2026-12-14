@@ -20,7 +20,8 @@ import {
 } from "@alpha-code/types"
 import { customToolRegistry } from "@alpha-code/core"
 
-import { isCommandArtifactRead, type ToolUse, type McpToolUse, type NativeToolArgs } from "../../shared/tools"
+import type { ToolUse, McpToolUse, NativeToolArgs } from "../../shared/tools"
+import { isUpdatePlanArgs, isWriteStdinArgs } from "../tools/nativeToolArguments"
 import { resolveToolAlias } from "../prompts/tools/filter-tools-for-mode"
 import type {
 	ApiStreamToolCallStartChunk,
@@ -120,64 +121,6 @@ export class NativeToolCallParser {
 			(value.max_output_tokens === undefined ||
 				value.max_output_tokens === null ||
 				(typeof value.max_output_tokens === "number" && Number.isInteger(value.max_output_tokens)))
-		)
-	}
-
-	private static isWriteStdinArgs(value: unknown): value is NativeToolArgs["write_stdin"] {
-		if (!this.isArgumentObject(value)) return false
-		if (isCommandArtifactRead(value)) return true
-		// Strict-schema providers use null for inactive fields in either branch.
-		// Artifact paths and ranges remain subject to the canonical reader's validation.
-		if (
-			!this.hasOnlyKeys(value, [
-				"session_id",
-				"chars",
-				"yield_time_ms",
-				"max_output_tokens",
-				"artifact_id",
-				"search",
-				"offset",
-				"limit",
-			]) ||
-			value.artifact_id != null ||
-			value.search != null ||
-			value.offset != null ||
-			value.limit != null
-		) {
-			return false
-		}
-		return (
-			typeof value.session_id === "number" &&
-			Number.isSafeInteger(value.session_id) &&
-			value.session_id >= 1 &&
-			(value.chars == null || (typeof value.chars === "string" && value.chars.length <= 16_384)) &&
-			(value.yield_time_ms == null ||
-				(typeof value.yield_time_ms === "number" &&
-					Number.isInteger(value.yield_time_ms) &&
-					value.yield_time_ms >= 0 &&
-					value.yield_time_ms <= 300_000)) &&
-			(value.max_output_tokens == null ||
-				(typeof value.max_output_tokens === "number" &&
-					Number.isInteger(value.max_output_tokens) &&
-					value.max_output_tokens >= 0 &&
-					value.max_output_tokens <= 100_000))
-		)
-	}
-
-	private static isUpdatePlanArgs(value: unknown): value is NativeToolArgs["update_plan"] {
-		if (!this.isArgumentObject(value) || !this.hasOnlyKeys(value, ["explanation", "plan"])) return false
-		if (value.explanation !== undefined && value.explanation !== null && typeof value.explanation !== "string") {
-			return false
-		}
-		return (
-			Array.isArray(value.plan) &&
-			value.plan.every(
-				(step: unknown) =>
-					this.isArgumentObject(step) &&
-					this.hasOnlyKeys(step, ["step", "status"]) &&
-					typeof step.step === "string" &&
-					(step.status === "pending" || step.status === "in_progress" || step.status === "completed"),
-			)
 		)
 	}
 
@@ -956,24 +899,11 @@ export class NativeToolCallParser {
 				break
 
 			case "update_plan":
-				if (originalName !== "update_todo_list") {
-					if (
-						this.isArgumentObject(partialArgs) &&
-						this.hasOnlyKeys(partialArgs, ["explanation", "plan"]) &&
-						Array.isArray(partialArgs.plan)
-					) {
-						nativeArgs = partialArgs
-					}
-				} else if (partialArgs.todos !== undefined) {
-					nativeArgs = {
-						todos: partialArgs.todos,
-						...(partialArgs.work_plan !== undefined ? { work_plan: partialArgs.work_plan } : {}),
-					}
-				}
+				if (isUpdatePlanArgs(partialArgs, originalName ?? name)) nativeArgs = partialArgs
 				break
 
 			case "write_stdin":
-				if (this.isWriteStdinArgs(partialArgs)) {
+				if (isWriteStdinArgs(partialArgs)) {
 					nativeArgs = partialArgs
 				}
 				break
@@ -1560,21 +1490,11 @@ export class NativeToolCallParser {
 					break
 
 				case "update_plan":
-					if (toolCall.name !== "update_todo_list") {
-						if (this.isUpdatePlanArgs(args)) {
-							// The checklist handler also accepts the canonical native plan contract.
-							nativeArgs = args as NativeArgsFor<TName>
-						}
-					} else if (args.todos !== undefined) {
-						nativeArgs = {
-							todos: args.todos,
-							...(args.work_plan !== undefined ? { work_plan: args.work_plan } : {}),
-						} as NativeArgsFor<TName>
-					}
+					if (isUpdatePlanArgs(args, toolCall.name)) nativeArgs = args as NativeArgsFor<TName>
 					break
 
 				case "write_stdin":
-					if (this.isWriteStdinArgs(args)) {
+					if (isWriteStdinArgs(args)) {
 						nativeArgs = args as NativeArgsFor<TName>
 					}
 					break

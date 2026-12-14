@@ -1051,39 +1051,35 @@ export class ProviderSettingsManager {
 					apiConfigs: { ...imported.apiConfigs },
 					retainedApiConfigs: imported.retainedApiConfigs ? { ...imported.retainedApiConfigs } : undefined,
 				}
-				const retained = { ...previous.retainedApiConfigs, ...imported.retainedApiConfigs }
-				for (const [name, entry] of Object.entries(imported.retainedApiConfigs ?? {})) {
-					const previousId = Object.hasOwn(previous.retainedApiConfigs ?? {}, name)
-						? previous.retainedApiConfigs?.[name].id
-						: Object.hasOwn(previous.apiConfigs, name)
-							? previous.apiConfigs[name].id
-							: undefined
-					if (previousId) {
-						retained[name] = { ...entry, id: previousId }
+				// Names identify replacements, while local routes refer to stable IDs. In particular,
+				// a renamed bootstrap profile from another installation still carries the ID "default".
+				const localIds = new Map(profileIdentities(previous))
+				const incomingIds = new Map(profileIdentities(source, true))
+				const assigned = new Set(localIds.values())
+				const reserved = new Set(incomingIds.values())
+				for (const [name, incomingId] of incomingIds) {
+					let id = localIds.get(name)
+					if (!id && incomingId && !assigned.has(incomingId)) id = incomingId
+					for (let attempt = 0; !id && attempt < 16; attempt++) {
+						const candidate = this.generateId()
+						if (!assigned.has(candidate) && !reserved.has(candidate)) id = candidate
+					}
+					if (!id) throw new Error("Could not assign a unique imported provider profile identity")
+					assigned.add(id)
+					if (imported.retainedApiConfigs && Object.hasOwn(imported.retainedApiConfigs, name)) {
+						imported.retainedApiConfigs[name] = { ...imported.retainedApiConfigs[name], id }
+					} else {
+						imported.apiConfigs[name] = { ...imported.apiConfigs[name], id }
 					}
 				}
+				const retained = { ...previous.retainedApiConfigs, ...imported.retainedApiConfigs }
 				for (const name of Object.keys(imported.apiConfigs)) {
 					if (!Object.hasOwn(imported.retainedApiConfigs ?? {}, name)) {
-						const previousId = Object.hasOwn(previous.retainedApiConfigs ?? {}, name)
-							? previous.retainedApiConfigs?.[name].id
-							: undefined
-						if (previousId) {
-							imported.apiConfigs[name] = { ...imported.apiConfigs[name], id: previousId }
-						}
 						delete retained[name]
 					}
 				}
 				imported.apiConfigs = { ...previous.apiConfigs, ...imported.apiConfigs }
 				for (const name of Object.keys(imported.retainedApiConfigs ?? {})) delete imported.apiConfigs[name]
-				for (const [name, config] of Object.entries(imported.apiConfigs)) {
-					if (!config.id)
-						imported.apiConfigs[name] = {
-							...config,
-							id: Object.hasOwn(previous.apiConfigs, name)
-								? (previous.apiConfigs[name].id ?? this.generateId())
-								: this.generateId(),
-						}
-				}
 				if (Object.keys(retained).length) imported.retainedApiConfigs = retained
 				else delete imported.retainedApiConfigs
 				if (!hasImportedProfiles) imported.currentApiConfigName = previous.currentApiConfigName

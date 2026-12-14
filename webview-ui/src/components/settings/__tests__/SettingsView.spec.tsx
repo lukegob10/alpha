@@ -368,6 +368,25 @@ const acknowledgeSettingsSave = () => {
 describe("SettingsView - Startup rendering", () => {
 	beforeEach(() => vi.clearAllMocks())
 
+	it("displays a canonical Vertex Gemini ID without editing the saved profile", () => {
+		const { revealSection, getSettingsContent } = renderSettingsView("providers", {
+			apiConfiguration: {
+				apiProvider: "vertex",
+				apiModelId: " Gemini-3.7-Flash ",
+				projectId: "test-project",
+				location: "us-central1",
+			},
+		})
+		expect(screen.getByTestId("model-picker-button")).toHaveTextContent("gemini-3.7-flash")
+		expect(screen.getByTestId("save-button")).toBeDisabled()
+
+		revealSection("preferences")
+		fireEvent.click(within(getSettingsContent()).getByTestId("sound-enabled-checkbox"))
+		fireEvent.click(screen.getByTestId("save-button"))
+		acknowledgeSettingsSave()
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "upsertApiConfiguration" }))
+	})
+
 	it.each(["modes", "prompts"])("ignores a retired %s link without restoring a settings category", (section) => {
 		const { getSettingsContent } = renderSettingsView(section)
 

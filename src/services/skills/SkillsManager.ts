@@ -1,4 +1,6 @@
 import * as fs from "fs/promises"
+import { createHash } from "node:crypto"
+import type { Stats } from "node:fs"
 import * as path from "path"
 import * as os from "os"
 import * as vscode from "vscode"
@@ -24,7 +26,7 @@ import {
 import { t } from "../../i18n"
 import { readSkillInvocationPolicy } from "./skillPolicy"
 import { SkillSelectionError } from "./SkillSelectionError"
-import { updateSkillModesInDocument } from "./skillMutation"
+import { skillMutationGate, updateSkillModesInDocument } from "./skillMutation"
 import { parseImportedSkillDocument } from "./skillDocument"
 
 // Re-export for convenience
@@ -37,6 +39,12 @@ const MAX_PORTABLE_SKILL_ENTRIES = 20_000
 
 type SkillSelection = Partial<Pick<SkillMetadata, "path" | "modeSlugs" | "mode">>
 const skillModeSlugsSchema = z.array(z.string().min(1)).optional()
+
+// A directory replacement can retain an identical SKILL.md while changing the rest of the package.
+function skillRevision(directory: Stats, contents: string): string {
+	const hash = createHash("sha256").update(contents).digest("hex")
+	return `${directory.dev}:${directory.ino}:${directory.birthtimeMs}:${hash}`
+}
 
 function parseSkillModeSlugs(value: unknown): string[] | undefined {
 	const parsed = skillModeSlugsSchema.safeParse(value)
@@ -72,6 +80,8 @@ export class SkillsManager {
 	private disposables: vscode.Disposable[] = []
 	private isDisposed = false
 	private discoveryGeneration = 0
+	private publishedGeneration = 0
+	private readonly skillRevisions = new WeakMap<SkillMetadata, string>()
 	private catalogUnavailable = false
 	private watcherRefresh: Promise<void> | undefined
 	private watcherRefreshRequested = false
@@ -144,6 +154,7 @@ export class SkillsManager {
 		if (!this.isDisposed && generation === this.discoveryGeneration) {
 			this.skills = discovered
 			this.skillsByPath = discoveredByPath
+			this.publishedGeneration = generation
 			this.catalogUnavailable = false
 		}
 	}
@@ -262,6 +273,7 @@ export class SkillsManager {
 					}
 					await this.loadSkillMetadata(
 						entryPath,
+						stats,
 						source,
 						discovered,
 						discoveredByPath,
@@ -288,6 +300,7 @@ export class SkillsManager {
 	 */
 	private async loadSkillMetadata(
 		skillDir: string,
+		directory: Stats,
 		source: SkillSource,
 		discovered: Map<string, SkillMetadata>,
 		discoveredByPath: Map<string, SkillMetadata>,
@@ -383,6 +396,7 @@ export class SkillsManager {
 				modeSlugs, // New: array of mode slugs, undefined = any mode
 				...(allowImplicitInvocation === undefined ? {} : { allowImplicitInvocation }),
 			}
+			if (source !== "builtin") this.skillRevisions.set(skill, skillRevision(directory, fileContent))
 			discovered.set(skillKey, skill)
 			// Override resolution changes the visible catalog, but a child may have captured
 			// an earlier path that is still discovered. Keep only this refresh's identities.
@@ -491,6 +505,30 @@ export class SkillsManager {
 	async assertSkillEditable(skill: SkillMetadata): Promise<void> {
 		this.assertWritableSource(skill.source)
 		await this.assertWritablePath(skill.path)
+		this.assertCurrentSelection(skill)
+	}
+
+	// Settings retains its last complete catalog for display while a new scan is pending or unavailable.
+	private assertCurrentSelection(skill: SkillMetadata): void {
+		if (
+			this.isDisposed ||
+			this.catalogUnavailable ||
+			this.publishedGeneration !== this.discoveryGeneration ||
+			this.skillsByPath.get(this.normalizeSkillPath(skill.path)) !== skill
+		) {
+			throw new Error(t("skills:errors.catalog_unavailable"))
+		}
+	}
+
+	private async assertDirectoryUnchanged(skill: SkillMetadata): Promise<void> {
+		const [directory, contents] = await Promise.all([
+			fs.stat(path.dirname(skill.path)),
+			fs.readFile(skill.path, "utf-8"),
+		])
+		this.assertCurrentSelection(skill)
+		if (skillRevision(directory, contents) !== this.skillRevisions.get(skill)) {
+			throw new Error(t("skills:errors.edit_conflict", { path: skill.path }))
+		}
 	}
 
 	/** Resolve existing symlinks even when the final destination has not been created yet. */
@@ -839,10 +877,12 @@ Add your skill instructions here.
 		// Get the skill directory (parent of SKILL.md)
 		const skillDir = path.dirname(skill.path)
 
-		// Delete the entire skill directory
-		await this.assertWritablePath(skill.path)
-		await this.assertWritablePath(skillDir)
-		await fs.rm(skillDir, { recursive: true, force: true })
+		await skillMutationGate.run(skill.path, "delete skill", async () => {
+			await this.assertSkillEditable(skill)
+			await this.assertWritablePath(skillDir)
+			await this.assertDirectoryUnchanged(skill)
+			await fs.rm(skillDir, { recursive: true, force: true })
+		})
 
 		// Refresh skills list
 		await this.tryRefreshCatalog()
@@ -897,19 +937,19 @@ Add your skill instructions here.
 		const destDir = path.join(destSkillsDir, name)
 		const destSkillMdPath = path.join(destDir, "SKILL.md")
 
-		// Check if skill already exists at destination
-		await this.assertWritablePath(skill.path)
-		await this.assertWritablePath(sourceDir)
-		await this.assertWritablePath(destDir)
-		if (await fileExists(destSkillMdPath)) {
-			throw new Error(t("skills:errors.already_exists", { name, path: destSkillMdPath }))
-		}
-
-		// Ensure destination skills directory exists
-		await fs.mkdir(destSkillsDir, { recursive: true })
-
-		// Move the skill directory
-		await fs.rename(sourceDir, destDir)
+		await skillMutationGate.run(skill.path, "move skill", async () => {
+			await this.assertSkillEditable(skill)
+			await this.assertWritablePath(sourceDir)
+			await this.assertWritablePath(destDir)
+			if (await fileExists(destSkillMdPath)) {
+				throw new Error(t("skills:errors.already_exists", { name, path: destSkillMdPath }))
+			}
+			await this.assertDirectoryUnchanged(skill)
+			await fs.mkdir(destSkillsDir, { recursive: true })
+			await this.assertWritablePath(destDir)
+			await this.assertDirectoryUnchanged(skill)
+			await fs.rename(sourceDir, destDir)
+		})
 
 		// Clean up empty source skills directory
 		const sourceSkillsDir = path.join(baseDir, sourceDirName)
@@ -946,9 +986,12 @@ Add your skill instructions here.
 			throw new Error(t("skills:errors.not_found", { name, source, modeInfo: "" }))
 		}
 
-		await this.assertWritablePath(skill.path)
+		await this.assertSkillEditable(skill)
 		// An explicit empty array overrides skills-{mode}/ defaults during rediscovery.
-		await updateSkillModesInDocument(skill.path, modeSlugs ?? [], (candidate) => this.assertWritablePath(candidate))
+		await updateSkillModesInDocument(skill.path, modeSlugs ?? [], async (candidate) => {
+			await this.assertWritablePath(candidate)
+			this.assertCurrentSelection(skill)
+		})
 
 		// Refresh skills list
 		await this.tryRefreshCatalog()

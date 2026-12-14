@@ -2,6 +2,40 @@ import { describe, expect, it } from "vitest"
 
 import { invalidPersistedApiMessages } from "../validatePersistedApiMessages"
 
+describe("persisted canonical response items", () => {
+	it.each([
+		{ agentResponseItems: null },
+		{ agentResponseItems: {} },
+		{ agentResponseItems: [null] },
+		{ agentResponseItems: [{ type: 1 }] },
+		{ agentResponseItems: [{ type: "text", text: null }] },
+		{ agentResponseItems: [{ type: "reasoning" }] },
+		{ agentResponseItems: [{ type: "reasoning", text: "", signature: 1 }] },
+		{ agentResponseItems: [{ type: "tool_call", id: "call", name: null }] },
+	])("rejects unsafe response evidence before replay (%j)", ({ agentResponseItems }) => {
+		const history = [{ role: "assistant", content: "answer", agentResponseItems }]
+		expect(invalidPersistedApiMessages(history)).toBe("message 0 has invalid agent response items")
+	})
+
+	it("preserves legacy messages, empty evidence and unknown item variants", () => {
+		const history = [
+			{ role: "assistant", content: "legacy" },
+			{ role: "assistant", content: [], agentResponseItems: [] },
+			{
+				role: "assistant",
+				content: "answer",
+				agentResponseItems: [
+					{ type: "text", text: "answer" },
+					{ type: "future_provider_item", text: null, opaque: [1, 2] },
+				],
+			},
+		]
+		const before = structuredClone(history)
+		expect(invalidPersistedApiMessages(history)).toBeUndefined()
+		expect(history).toEqual(before)
+	})
+})
+
 describe("persisted carried user copies", () => {
 	it("accepts legacy user records and preserves optional producing-summary links across reload", () => {
 		const history = [

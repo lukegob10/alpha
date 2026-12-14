@@ -1240,17 +1240,20 @@ describe("primary command timeout mutation receipts", () => {
 				await vi.waitFor(() => expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce())
 				expect(fixture.terminal.running).toBe(true)
 				expect(fixture.process.abort).not.toHaveBeenCalled()
-				const shellListeners = fixture.process.listenerCount("shell_execution_complete")
+				expect(fixture.process.listenerCount("shell_execution_complete")).toBeGreaterThan(0)
 				const closeListeners = fixture.process.listenerCount("terminal_closed")
 				await vi.advanceTimersByTimeAsync(2_000)
 				expect(fixture.process.abort).toHaveBeenCalledOnce()
 				expect(fixture.terminal.running).toBe(false)
 				expect(fixture.provider.recordPrimaryMutation).toHaveBeenCalledOnce()
 				expect(fixture.task.completeCommandExecution).not.toHaveBeenCalled()
-				expect(fixture.process.listenerCount("shell_execution_complete")).toBe(shellListeners - 1)
+				// Abort emits shell exit, consuming the yielded session's one-shot observer
+				// as well as the timeout's physical-exit acknowledgement.
+				expect(fixture.process.listenerCount("shell_execution_complete")).toBe(0)
 				expect(fixture.process.listenerCount("terminal_closed")).toBe(closeListeners - 1)
 				expect(vi.getTimerCount()).toBe(0)
 			} finally {
+				commandSessionRegistry.releaseForTask(fixture.task)
 				if (fixture.terminal.running) await fixture.process.abort()
 				await execution
 			}

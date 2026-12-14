@@ -2,6 +2,7 @@ import { z } from "zod"
 import { t } from "../../i18n"
 import { BaseTool, type ToolCallbacks } from "./BaseTool"
 import type { Task } from "../task/Task"
+import { WorkspaceMutationCancelledError } from "../task/WorkspaceMutationGate"
 import { TerminalRegistry } from "../../integrations/terminal/TerminalRegistry"
 import type { AlphaTerminalProcess } from "../../integrations/terminal/types"
 import type { NativeToolArgs } from "../../shared/tools"
@@ -127,9 +128,8 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 			}
 			const process =
 				terminal?.process ??
-				((params.action === "wait" || hasRecordedExit()) &&
-				sessionProcess?.isSettled &&
-				sessionProcess.executionId === params.execution_id
+				((params.action === "wait" || (sessionProcess?.isSettled && hasRecordedExit())) &&
+				sessionProcess?.executionId === params.execution_id
 					? sessionProcess
 					: undefined)
 			const isPhysicallyRunning = () =>
@@ -187,7 +187,7 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 								if (interrupt) await interrupt.call(process)
 								else await process.writeInput!(params.input!)
 							},
-							{ admissionSignal: callbacks.signal },
+							{ admissionSignal: callbacks.admissionSignal ?? callbacks.signal },
 						)
 					} else await process.abort()
 				}
@@ -309,7 +309,7 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 			}
 		} catch (error) {
 			quiet = false
-			if (callbacks.signal?.aborted) throw error
+			if (callbacks.signal?.aborted || error instanceof WorkspaceMutationCancelledError) throw error
 			callbacks.setResultMetadata?.({ status: "error" })
 			await callbacks.handleError("controlling command", error as Error)
 		} finally {

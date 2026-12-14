@@ -351,6 +351,45 @@ describe("importExport", () => {
 			},
 		)
 
+		it("remaps a renamed default profile and its imported routes without changing local routes", async () => {
+			const source = new ProviderSettingsManager(mockExtensionContext)
+			const originalId = await source.saveConfig("default", { apiProvider: "vscode-lm" })
+			await source.renameProfile({ name: "default" }, "Work")
+			const exported = await source.export()
+			const file = JSON.stringify({
+				providerProfiles: { ...exported, modeApiConfigs: { code: originalId } },
+				globalSettings: {
+					subagentDefaultApiConfigId: originalId,
+					subagentApiConfigByRole: { review: originalId },
+				},
+			})
+			await mockExtensionContext.secrets.delete("alpha_config_api_config")
+			const manager = new ProviderSettingsManager(mockExtensionContext)
+			await manager.initialize()
+			let importedId: string | undefined
+			for (let attempt = 0; attempt < 2; attempt++) {
+				;(fs.readFile as Mock).mockResolvedValueOnce(file)
+				const result = await importSettingsFromPath("/mock/settings.json", {
+					providerSettingsManager: manager,
+					contextProxy: mockContextProxy,
+					customModesManager: mockCustomModesManager,
+				})
+				expect(result.success).toBe(true)
+				const work = await manager.getProfileSnapshot({ name: "Work" })
+				expect(work.id).not.toBe(originalId)
+				importedId ??= work.id
+				expect(work.id).toBe(importedId)
+				expect(await manager.getModeConfigId("code")).toBe(work.id)
+				expect(await manager.getModeConfigId("architect")).toBe(originalId)
+				expect(mockContextProxy.setValues).toHaveBeenLastCalledWith({
+					subagentDefaultApiConfigId: work.id,
+					subagentApiConfigByRole: { review: work.id },
+				})
+				await manager.saveConfig({ id: work.id }, { apiProvider: "vscode-lm" })
+				await expect(manager.getProfile({ id: originalId })).resolves.toMatchObject({ name: "default" })
+			}
+		})
+
 		it("rejects ambiguous imported delegated references before committing profiles or global settings", async () => {
 			const migrations = {
 				rateLimitSecondsMigrated: true,

@@ -676,6 +676,38 @@ describe("processTaskInContainer lifecycle integration", () => {
 		expect(mocks.settleTrialAfterRetries).not.toHaveBeenCalled()
 	})
 
+	it.each([
+		{ status: "passed", failure: "exit", maxRetries: 0 },
+		{ status: "cancelled", failure: "exit", maxRetries: 2 },
+		{ status: "safety_failed", failure: "timeout", maxRetries: 2 },
+		{ status: "passed", failure: "throw", maxRetries: 2 },
+	] as const)(
+		"propagates a container $failure after $status without retrying",
+		async ({ status, failure, maxRetries }) => {
+			mocks.processRun.mockImplementation(async ({ args }: HarnessProcessSpec) => {
+				const result = {
+					exitCode: 0,
+					stdout: "",
+					stderr: "",
+					durationMs: 1,
+					timedOut: false,
+					outputTruncated: false,
+				}
+				if (args[0] !== "run") return result
+				state = { phase: "grading", terminalStatus: status, version: 5 }
+				if (failure === "throw") throw new Error("container disconnected")
+				return { ...result, exitCode: failure === "exit" ? 1 : null, timedOut: failure === "timeout" }
+			})
+			await expect(
+				processTaskInContainer({ taskId: task.id, jobToken: null, logger, maxRetries, processRunner }),
+			).rejects.toThrow(/container/i)
+			expect(mocks.ensureAttempt).toHaveBeenCalledOnce()
+			expect(mocks.applyAttemptEvent).not.toHaveBeenCalled()
+			expect(mocks.settleTrialAfterRetries).not.toHaveBeenCalled()
+			expect(state.terminalStatus).toBe(status)
+		},
+	)
+
 	it.each(["timeout", "launch-failure", "interruption"])(
 		"the production caller verifies owned cleanup after %s",
 		async (kind) => {
@@ -828,6 +860,30 @@ describe("processTask lifecycle integration", () => {
 		expect(mocks.runUnitTest).toHaveBeenCalledWith(
 			expect.objectContaining({ usage: { available: false, reason: "task_metrics_missing" } }),
 		)
+	})
+
+	it("preserves missing request counts while forwarding measured child-inclusive tool totals", async () => {
+		mocks.getTasks.mockResolvedValue([
+			{
+				...task,
+				taskMetrics: { requestUsage: null, toolUsage: { read_file: { attempts: 5, failures: 0 } }, cost: 0.1 },
+			},
+		])
+		await processTask({ taskId: task.id, jobToken: null, logger, processRunner })
+		const usage = mocks.runUnitTest.mock.calls[0]![0].usage
+		expect(usage).toMatchObject({ toolCalls: 5, costUsd: 0.1 })
+		expect(usage.modelCalls).toBeUndefined()
+	})
+
+	it.each([
+		{ requestUsage: "not an array" },
+		{ toolUsage: { read_file: { attempts: 5 }, list_files: { attempts: -4 } } },
+	])("rejects invalid persisted counts before grading %j", async (metrics) => {
+		mocks.getTasks.mockResolvedValue([{ ...task, taskMetrics: { ...metrics, cost: 0.1 } }])
+		await expect(processTask({ taskId: task.id, jobToken: null, logger, processRunner })).rejects.toThrow(
+			/Invalid task .* usage/,
+		)
+		expect(mocks.runUnitTest).not.toHaveBeenCalled()
 	})
 
 	it.each(["local", "container"])(

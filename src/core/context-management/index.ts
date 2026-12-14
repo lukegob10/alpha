@@ -159,6 +159,7 @@ async function truncateToTokenBudget(
 		signal,
 		operation,
 		reservedMail,
+		carried.tokensBySource,
 	)
 	if (!Number.isFinite(tail.tokens) || tail.tokens < 0) {
 		return { ...unchanged, tokens: Number.NaN, status: "no_progress" }

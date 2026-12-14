@@ -19,7 +19,6 @@ import {
 	CANCELLATION_PROCESS_STATE_ENV,
 	isProcessAlive,
 	readProcessTreeObservation,
-	terminateProcessTree,
 	writeProcessTreeFixture,
 	type ProcessTreeFixture,
 	type ProcessTreeObservation,
@@ -260,16 +259,10 @@ const runBudgetCase = async (options: {
 		)
 		for (const childTask of childTasks) await childTask.waitForTermination()
 		if (processFixture) {
-			await waitFor(
-				async () => {
-					processObservation = await readProcessTreeObservation(processFixture!.statePath)
-					return (
-						!isProcessAlive(processObservation.commandPid) &&
-						!isProcessAlive(processObservation.descendantActualPid)
-					)
-				},
-				{ description: `${options.caseName} Worker process cleanup` },
-			)
+			const fixture = processFixture
+			await waitFor(() => fixture.observeExit(processObservation), {
+				description: `${options.caseName} Worker process cleanup`,
+			})
 		}
 
 		const state = agentControlStateSchema.parse(provider.agentControlStore.getSnapshot())
@@ -342,10 +335,7 @@ const runBudgetCase = async (options: {
 							(event) => event.kind === "result" && event.senderTaskId === record.taskId,
 						).length,
 					})),
-					processTreeDead: processFixture
-						? !isProcessAlive(processObservation.commandPid) &&
-							!isProcessAlive(processObservation.descendantActualPid)
-						: undefined,
+					processTreeDead: processFixture?.observeExit(processObservation),
 					capacity: projection.capacity,
 				},
 				null,
@@ -359,12 +349,12 @@ const runBudgetCase = async (options: {
 			if (!root.getTaskLifetimeCancellationSignal().aborted) await api.cancelCurrentTask().catch(() => undefined)
 			await root.waitForTermination().catch(() => undefined)
 		}
-		if (processFixture) await terminateProcessTree(processObservation)
 		model.dispose()
 		await api.clearCurrentTask().catch(() => undefined)
 		await api.setConfiguration(previousConfiguration).catch(() => undefined)
 		if (previousProcessStatePath === undefined) delete process.env[CANCELLATION_PROCESS_STATE_ENV]
 		else process.env[CANCELLATION_PROCESS_STATE_ENV] = previousProcessStatePath
+		await processFixture?.requestStop()
 	}
 }
 

@@ -304,6 +304,10 @@ describe("SkillsSettings", () => {
 
 		expect(screen.getByRole("alert")).toHaveTextContent("settings:skills.catalogError")
 		expect(screen.getByText(mockSkills[0].name)).toBeVisible()
+		for (const action of ["deleteSkill", "configureModes", "editSkill"]) {
+			for (const button of screen.getAllByRole("button", { name: `settings:skills.${action}` }))
+				expect(button).toBeDisabled()
+		}
 		vi.mocked(vscode.postMessage).mockClear()
 
 		fireEvent.click(screen.getByRole("button", { name: "settings:skills.retry" }))

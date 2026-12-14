@@ -9,7 +9,7 @@ import { parseImportedSkillDocument } from "./skillDocument"
 
 // Settings mutations have no Task owner. Share the existing gate across catalogs,
 // and the file lease across extension windows, using the resolved skill identity.
-const mutationGate = new WorkspaceMutationGate()
+export const skillMutationGate = new WorkspaceMutationGate()
 
 export async function updateSkillModesInDocument(
 	filePath: string,
@@ -37,7 +37,7 @@ export async function updateSkillModesInDocument(
 			}
 		}
 	}
-	await mutationGate.run(resolvedPath, "update skill modes", () =>
+	await skillMutationGate.run(resolvedPath, "update skill modes", () =>
 		withFileLock(resolvedPath, async () => {
 			await assertWritablePath(resolvedPath)
 			if ((await fs.realpath(filePath)) !== resolvedPath) throw conflict()

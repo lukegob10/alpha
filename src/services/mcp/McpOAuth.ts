@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { createServer } from "node:http"
 import type { SecretStorage } from "vscode"
 import * as vscode from "vscode"
+import { CancelledNotificationSchema, isJSONRPCRequest, type RequestId } from "@modelcontextprotocol/sdk/types.js"
 import {
 	auth,
 	extractWWWAuthenticateParams,
@@ -231,14 +232,39 @@ export function createMcpOAuthFetch(
 			rejectCode = undefined
 		}
 	}
+	// SDK 1.32 sends logical cancellation as a separate POST. The fetch signal belongs
+	// to the shared transport, so match only requests still waiting for credentials.
+	const pendingSends = new Map<RequestId, AbortController>()
 	return async (input, init) => {
-		const requestSignal = AbortSignal.any([signal, ...(init?.signal ? [init.signal] : [])])
-		requestSignal.throwIfAborted()
+		const transportSignal = AbortSignal.any([signal, ...(init?.signal ? [init.signal] : [])])
+		transportSignal.throwIfAborted()
 		const target = new URL(input instanceof Request ? input.url : input.toString())
 		if (target.origin !== server.origin) throw new Error("MCP credentials cannot cross origins")
 		const headers = new Headers(init?.headers)
-		const stored = await provider.tokens()
-		if (stored) headers.set("Authorization", `Bearer ${stored.access_token}`)
+		let message: unknown
+		if (typeof init?.body === "string") {
+			try {
+				message = JSON.parse(init.body)
+			} catch {
+				/* Malformed protocol messages are not authorization entry points. */
+			}
+		}
+		const rpc = isJSONRPCRequest(message) ? message : undefined
+		if (!rpc) {
+			const cancellation = CancelledNotificationSchema.safeParse(message)
+			const id = cancellation.success ? cancellation.data.params.requestId : undefined
+			if (id !== undefined) pendingSends.get(id)?.abort()
+		}
+		const controller = rpc ? new AbortController() : undefined
+		const requestSignal = controller ? AbortSignal.any([transportSignal, controller.signal]) : transportSignal
+		if (rpc && controller) pendingSends.set(rpc.id, controller)
+		try {
+			const stored = await withAbort(async () => provider.tokens(), requestSignal)
+			requestSignal.throwIfAborted()
+			if (stored) headers.set("Authorization", `Bearer ${stored.access_token}`)
+		} finally {
+			if (rpc) pendingSends.delete(rpc.id)
+		}
 		const request = () =>
 			fetcher(input, {
 				...init,
@@ -251,20 +277,7 @@ export function createMcpOAuthFetch(
 		// The SDK's fetch signal belongs to the transport, not an individual tool
 		// request. Never replay a tools/call after interactive login: its logical
 		// task may already have cancelled while the connection remains alive.
-		let initialization = false
-		if (typeof init?.body === "string") {
-			try {
-				const message: unknown = JSON.parse(init.body)
-				initialization =
-					typeof message === "object" &&
-					message !== null &&
-					"method" in message &&
-					message.method === "initialize"
-			} catch {
-				/* Malformed protocol messages are not authorization entry points. */
-			}
-		}
-		if (!initialization) return response
+		if (rpc?.method !== "initialize") return response
 		await response.body?.cancel()
 		await withAbort(() => {
 			if (!pending) {

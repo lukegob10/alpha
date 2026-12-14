@@ -77,10 +77,11 @@ describe("bounded delegation", () => {
 		expect((await manager.run(envelope("a"))).requiresParentVerification).toBe(true)
 	})
 	it.each(["completed", "blocked", "failed"] as const)(
-		"preserves a %s outcome if an interrupt arrives after turn acceptance",
+		"preserves a %s outcome if an interrupt or cancellation arrives after turn acceptance",
 		async (status) => {
 			const accepted = barrier()
 			const durable = barrier()
+			const parent = new AbortController()
 			const manager = new BoundedDelegationManager(async (item, signal, acceptCompletion) => {
 				acceptCompletion()
 				accepted.resolve()
@@ -89,10 +90,12 @@ describe("bounded delegation", () => {
 				expect(signal.aborted).toBe(false)
 				return { ...result(item.id), status }
 			})
-			const run = manager.run(envelope("accepted-child"))
+			const run = manager.run(envelope("accepted-child"), parent.signal)
 			try {
 				await accepted.promise
 				expect(manager.interrupt("accepted-child")).toBe(false)
+				expect(manager.cancel("accepted-child")).toBe(false)
+				parent.abort()
 			} finally {
 				durable.resolve()
 				await run

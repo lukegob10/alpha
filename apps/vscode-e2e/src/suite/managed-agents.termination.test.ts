@@ -15,7 +15,6 @@ import {
 	CANCELLATION_PROCESS_STATE_ENV,
 	isProcessAlive,
 	readProcessTreeObservation,
-	terminateProcessTree,
 	CancellationStreamAI,
 	type ProcessTreeObservation,
 } from "../scenarios/cancellationFixture"
@@ -228,7 +227,7 @@ async function prepareTermination(): Promise<void> {
 		// window after recording its receipt; the campaign observes physical cleanup.
 	} catch (error) {
 		model.dispose()
-		await terminateProcessTree(processObservation)
+		// The campaign owns fallback cleanup for the process fixture, including failed launches.
 		await api.clearCurrentTask().catch(() => undefined)
 		await api.setConfiguration(previousConfiguration).catch(() => undefined)
 		throw error

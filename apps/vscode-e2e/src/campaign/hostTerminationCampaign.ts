@@ -7,10 +7,8 @@ import { promisify } from "node:util"
 import { runExtensionTests, type ExtensionTestRunResult } from "../runTest"
 import { prepareTestProfile } from "../testProfile"
 import {
-	isProcessAlive,
 	readProcessTreeObservation,
 	startNonCooperativeHttpStream,
-	terminateProcessTree,
 	writeProcessTreeFixture,
 	type CancellationStreamFixture,
 	type ProcessTreeFixture,
@@ -147,7 +145,6 @@ export async function runHostTerminationCampaign(options: {
 	}
 	let stream: CancellationStreamFixture | undefined
 	let processFixture: ProcessTreeFixture | undefined
-	let processObservation: ProcessTreeObservation = {}
 	try {
 		const profileDir = path.join(fixture.fixtureRoot, "profile")
 		const workspace = path.join(fixture.fixtureRoot, "workspace")
@@ -232,16 +229,9 @@ export async function runHostTerminationCampaign(options: {
 		await waitFor(() => streamFixture.observation.clientClosed, {
 			description: "external stream server to observe the orderly host close",
 		})
-		await waitFor(
-			async () => {
-				processObservation = await readProcessTreeObservation(processFixtureValue.statePath)
-				return (
-					!isProcessAlive(readyProcessObservation.commandPid) &&
-					!isProcessAlive(readyProcessObservation.descendantActualPid)
-				)
-			},
-			{ description: "Worker command process tree to terminate after host close" },
-		)
+		await waitFor(() => processFixtureValue.observeExit(readyProcessObservation), {
+			description: "Worker command process tree to terminate after host close",
+		})
 		report.streamClientClosed = streamFixture.observation.clientClosed
 		report.processTreeDead = true
 
@@ -261,19 +251,16 @@ export async function runHostTerminationCampaign(options: {
 		report.failure = error instanceof Error ? error.message.slice(0, 500) : "host_or_evidence_failure"
 	} finally {
 		let cleanupFailure: string | undefined
-		if (processFixture) {
+		if (processFixture && !report.processTreeDead) {
 			try {
-				if (!isValidPid(processObservation.commandPid) || !isValidPid(processObservation.descendantActualPid)) {
-					processObservation = await readProcessTreeObservation(processFixture.statePath)
-				}
-				await terminateProcessTree(processObservation)
+				const fixture = processFixture
+				await fixture.requestStop()
+				const processObservation = await readProcessTreeObservation(fixture.statePath)
 				if (isValidPid(processObservation.commandPid) && isValidPid(processObservation.descendantActualPid)) {
-					await waitFor(
-						() =>
-							!isProcessAlive(processObservation.commandPid) &&
-							!isProcessAlive(processObservation.descendantActualPid),
-						{ timeout: 10_000, description: "process fixture cleanup" },
-					)
+					await waitFor(() => fixture.observeExit(processObservation), {
+						timeout: 10_000,
+						description: "process fixture cleanup",
+					})
 				}
 			} catch (error) {
 				cleanupFailure = error instanceof Error ? error.message : "process_fixture_cleanup_failed"

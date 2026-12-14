@@ -82,6 +82,7 @@ function fixture(
 	const registry = new ToolRegistry({ includeBuiltIns: false })
 	registry.register(descriptor)
 	const controller = new AbortController()
+	const admission = new AbortController()
 	const scheduler = new ToolScheduler({
 		executionHost: host,
 		registry,
@@ -92,6 +93,7 @@ function fixture(
 			capabilities: { execute_command: descriptor.capabilities },
 		}),
 		signal: controller.signal,
+		admissionSignal: admission.signal,
 		preserveAbortedResults: true,
 		requirePreparedCommandRead,
 		deferResultCommit,
@@ -113,6 +115,7 @@ function fixture(
 		host,
 		trace,
 		controller,
+		admission,
 		registry,
 		descriptor,
 		onProgress,
@@ -353,6 +356,37 @@ describe("approved command batches", () => {
 		expect(outcome.results).toHaveLength(12)
 		expect(outcome.results.every((result) => result.status === "cancelled")).toBe(true)
 		expect(test.host.userMessageContent).toHaveLength(12)
+	})
+
+	it("drains running commands on steering and cancels preapproved commands that never launched", async () => {
+		vi.useFakeTimers()
+		const test = fixture("selective-parallel", 6)
+		const dispose = vi.fn(async () => {})
+		const settleRejectedRun = vi.fn(() => ({ cleanup: dispose(), finalize: async () => {} }))
+		test.getCommandReadPreflight.mockImplementation(({ task, call }, policy) => async () => async (callbacks) => {
+			const read = await test.descriptor.prepareParallelCommand!({ task, call, callbacks }, policy)
+			return read && { ...read, dispose, settleRejectedRun }
+		})
+
+		const pending = test.scheduler.run(test.calls)
+		await vi.advanceTimersByTimeAsync(0)
+		expect(test.host.askApproval).toHaveBeenCalledTimes(6)
+		expect(test.active()).toBe(4)
+		test.admission.abort()
+		await vi.runAllTimersAsync()
+		const outcome = await pending
+		expect(outcome.results.map(({ status }) => status)).toEqual([
+			"success",
+			"success",
+			"success",
+			"success",
+			"cancelled",
+			"cancelled",
+		])
+		expect(test.trace).not.toContain("start:command-4")
+		expect(test.host.userMessageContent.at(-1)).toMatchObject({ tool_use_id: "command-5", is_error: true })
+		expect(dispose).toHaveBeenCalledTimes(2)
+		expect(settleRejectedRun).not.toHaveBeenCalled()
 	})
 
 	it("does not execute or re-ask a denied prepared command", async () => {

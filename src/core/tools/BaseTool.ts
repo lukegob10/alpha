@@ -122,6 +122,8 @@ export interface ToolCallbacks {
 	startEffect?: () => Promise<boolean>
 	toolCallId?: string
 	signal?: AbortSignal
+	/** Includes steering until a workspace mutation acquires its gate. Running work uses signal. */
+	readonly admissionSignal?: AbortSignal
 	/** Recheck the captured MCP contract after approval/UI waits, immediately before dispatch. */
 	beforeMcpDispatch?: (serverName: string, toolName: string, source?: "global" | "project") => void
 	/** Host-captured server scope for a dynamic descriptor; never read from model arguments. */
@@ -193,8 +195,22 @@ export function getCommandToolResultLimit(callbacks: ToolCallbacks): number {
 	return Math.min(requestedLimit, callbacks.getRemainingOutputChars?.() ?? requestedLimit)
 }
 
-export function boundCommandToolResult(result: CommandToolResult, maxCharacters: number): CommandToolResult {
+export function boundCommandToolResult(
+	result: CommandToolResult,
+	maxCharacters: number,
+	format?: ToolCallbacks["commandResultFormat"],
+): CommandToolResult {
+	if (format === "codex") return { ...result, output: boundCommandOutput(result.output, maxCharacters) }
 	return JSON.parse(serializeCommandToolResult(result, maxCharacters)) as CommandToolResult
+}
+
+function boundCommandOutput(output: string, maxCharacters: number): string {
+	const budget = Math.max(0, Math.floor(maxCharacters))
+	if (output.length <= budget) return output
+	const marker = "\n[output truncated]"
+	return budget <= marker.length
+		? truncateToolOutputText(output, budget)
+		: `${truncateToolOutputText(output, budget - marker.length)}${marker}`
 }
 
 export function formatPendingCommandOutput(
@@ -231,14 +247,7 @@ export function formatCommandToolResult(result: CommandToolResult, maxCharacters
 		result.has_more_output && result.session_id
 			? `\nOutput truncated. Read remaining output with write_stdin using ${JSON.stringify({ session_id: result.session_id })}.`
 			: ""
-	const budget = Math.max(0, Math.floor(maxCharacters))
-	const marker = "\n[output truncated]"
-	const output =
-		result.output.length <= budget
-			? result.output
-			: budget <= marker.length
-				? truncateToolOutputText(result.output, budget)
-				: `${truncateToolOutputText(result.output, budget - marker.length)}${marker}`
+	const output = boundCommandOutput(result.output, maxCharacters)
 	return `${prefix}${output}${artifactNote}${remainingOutputNote}`
 }
 

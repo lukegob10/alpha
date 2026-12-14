@@ -186,7 +186,7 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 
 		const existingShadowRepository = await measurePhase("shadow lookup", () => fileExistsAtPath(this.dotGitDir))
 		const nestedScanStartTime = Date.now()
-		const nestedGitPath = await this.getNestedGitRepository(!existingShadowRepository, signal)
+		const nestedGitPath = await this.getNestedGitRepository(existingShadowRepository ? "existing" : "new", signal)
 		signal?.throwIfAborted()
 		const nestedScanDuration = Date.now() - nestedScanStartTime
 
@@ -203,63 +203,79 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 		let initialSnapshotDuration: number | undefined
 		let initialSnapshotBreakdown: string | undefined
 
+		let hasBaseline = false
 		if (existingShadowRepository) {
 			this.log(`[${this.constructor.name}#initShadowGit] shadow git repo already exists at ${this.dotGitDir}`)
 			const worktree = await measurePhase("worktree config lookup", () => this.getShadowGitConfigWorktree(git))
-
-			if (!worktree) {
-				throw new Error("Checkpoints require core.worktree to be set in the shadow git config")
-			}
-
-			const worktreeTrimmed = worktree.trim()
-
-			if (!arePathsEqual(worktreeTrimmed, this.workspaceDir)) {
+			if (worktree && !arePathsEqual(worktree.trim(), this.workspaceDir)) {
 				throw new Error(
-					`Checkpoints can only be used in the original workspace: ${worktreeTrimmed} !== ${this.workspaceDir}`,
+					`Checkpoints can only be used in the original workspace: ${worktree.trim()} !== ${this.workspaceDir}`,
 				)
 			}
-
+			hasBaseline = await measurePhase("baseline verification", () => this.hasCommittedBaseline(git, signal))
+			if (hasBaseline && !worktree) {
+				throw new Error("Checkpoints require core.worktree to be set in the shadow git config")
+			}
+		}
+		if (hasBaseline) {
 			await measurePhase("exclude file write", () => this.writeExcludeFile())
 			await measurePhase("tracked exclude migration", () => this.migrateTrackedExcludes(git))
 			this.baseHash = await measurePhase("base commit lookup", () => git.revparse(["HEAD"]))
 		} else {
 			this.log(`[${this.constructor.name}#initShadowGit] creating shadow git repo at ${this.checkpointsDir}`)
-			await measurePhase("git init", () => git.init({ "--template": "" }))
-			await measurePhase(
-				"worktree config",
-				() => git.addConfig("core.worktree", this.workspaceDir), // Sets the working tree to the current workspace.
-			)
-			await measurePhase("exclude file write", () => this.writeExcludeFile())
-			const initialSnapshotStartTime = Date.now()
-			const stageStartTime = Date.now()
+			// A terminated Git process can strand index.lock. Publish a fresh database only
+			// after its first commit, without replacing a competing service's nonempty .git.
+			const staging = existingShadowRepository
+				? undefined
+				: await fs.mkdtemp(path.join(this.checkpointsDir, ".init-"))
 			try {
-				await this.stageAll(git)
-			} catch (error) {
-				signal?.throwIfAborted()
-				// Git can fail before writing a gitlink for an uncommitted nested repository.
-				const nestedGitPathAfterStageFailure = await this.getNestedGitRepository(false, signal)
-				if (nestedGitPathAfterStageFailure) {
-					this.throwNestedGitRepositoryError(nestedGitPathAfterStageFailure)
+				const initialGit = staging ? createSanitizedGit(staging, signal) : git
+				const initialGitDir = staging ? path.join(staging, ".git") : this.dotGitDir
+				if (!existingShadowRepository) {
+					await measurePhase("git init", () => initialGit.init({ "--template": "" }))
+				} else {
+					// A failed initial add may have left files staged that are now excluded.
+					await measurePhase("clear incomplete index", () => initialGit.raw(["read-tree", "--empty"]))
 				}
-				throw error
+				await measurePhase(
+					"worktree config",
+					() => initialGit.addConfig("core.worktree", this.workspaceDir), // Sets the working tree to the current workspace.
+				)
+				await measurePhase("exclude file write", () => this.writeExcludeFile(initialGitDir))
+				const initialSnapshotStartTime = Date.now()
+				const stageStartTime = Date.now()
+				try {
+					await this.stageAll(initialGit)
+				} catch (error) {
+					signal?.throwIfAborted()
+					// Git can fail before writing a gitlink for an uncommitted nested repository.
+					const nestedGitPathAfterStageFailure = await this.getNestedGitRepository("existing", signal)
+					if (nestedGitPathAfterStageFailure) {
+						this.throwNestedGitRepositoryError(nestedGitPathAfterStageFailure)
+					}
+					throw error
+				}
+				signal?.throwIfAborted()
+				const stageDuration = Date.now() - stageStartTime
+				const indexValidationStartTime = Date.now()
+				const nestedGitlinkPath = await this.getNestedGitRepositoryFromIndex(initialGit)
+				signal?.throwIfAborted()
+				const indexValidationDuration = Date.now() - indexValidationStartTime
+				if (nestedGitlinkPath) {
+					this.throwNestedGitRepositoryError(nestedGitlinkPath)
+				}
+				const commitStartTime = Date.now()
+				const { commit } = await initialGit.commit("initial commit", { "--allow-empty": null })
+				signal?.throwIfAborted()
+				const commitDuration = Date.now() - commitStartTime
+				initialSnapshotDuration = Date.now() - initialSnapshotStartTime
+				initialSnapshotBreakdown = `git add ${stageDuration}ms, index validation ${indexValidationDuration}ms, initial commit ${commitDuration}ms`
+				if (staging) await fs.rename(initialGitDir, this.dotGitDir)
+				this.baseHash = commit
+				created = true
+			} finally {
+				if (staging) await fs.rm(staging, { recursive: true, force: true, maxRetries: 3 })
 			}
-			signal?.throwIfAborted()
-			const stageDuration = Date.now() - stageStartTime
-			const indexValidationStartTime = Date.now()
-			const nestedGitlinkPath = await this.getNestedGitRepositoryFromIndex(git)
-			signal?.throwIfAborted()
-			const indexValidationDuration = Date.now() - indexValidationStartTime
-			if (nestedGitlinkPath) {
-				this.throwNestedGitRepositoryError(nestedGitlinkPath)
-			}
-			const commitStartTime = Date.now()
-			const { commit } = await git.commit("initial commit", { "--allow-empty": null })
-			signal?.throwIfAborted()
-			const commitDuration = Date.now() - commitStartTime
-			initialSnapshotDuration = Date.now() - initialSnapshotStartTime
-			initialSnapshotBreakdown = `git add ${stageDuration}ms, index validation ${indexValidationDuration}ms, initial commit ${commitDuration}ms`
-			this.baseHash = commit
-			created = true
 		}
 
 		const duration = Date.now() - startTime
@@ -303,10 +319,26 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 	// .git/info/exclude is local to the shadow git repo, so it's not
 	// shared with the main repo - and won't conflict with user's
 	// .gitignore.
-	protected async writeExcludeFile() {
-		await fs.mkdir(path.join(this.dotGitDir, "info"), { recursive: true })
+	protected async writeExcludeFile(dotGitDir = this.dotGitDir) {
+		await fs.mkdir(path.join(dotGitDir, "info"), { recursive: true })
 		const patterns = await getExcludePatterns(this.workspaceDir)
-		await fs.writeFile(path.join(this.dotGitDir, "info", "exclude"), patterns.join("\n"))
+		await fs.writeFile(path.join(dotGitDir, "info", "exclude"), patterns.join("\n"))
+	}
+
+	private async hasCommittedBaseline(git: SimpleGit, signal?: AbortSignal): Promise<boolean> {
+		try {
+			await git.revparse(["--verify", "HEAD^{commit}"])
+			return true
+		} catch (error) {
+			signal?.throwIfAborted()
+			// Only resume an unborn first snapshot. A broken HEAD in a repository with
+			// history must never turn into another initial commit.
+			if (!(await fs.lstat(this.dotGitDir)).isDirectory()) throw error
+			const head = await git.raw(["symbolic-ref", "HEAD"])
+			if (!head.startsWith("refs/heads/")) throw error
+			if (await git.raw(["rev-list", "--all", "--reflog", "--max-count=1"])) throw error
+			return false
+		}
 	}
 
 	private async stageAll(git: SimpleGit) {
@@ -371,7 +403,7 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 	}
 
 	private async getNestedGitRepository(
-		excludeCheckpointExcludedDirectories = false,
+		scan: "new" | "existing" | "restore",
 		signal?: AbortSignal,
 	): Promise<string | null> {
 		try {
@@ -386,15 +418,17 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 					(pattern) =>
 						pattern.endsWith("/") &&
 						pattern !== ".git/" &&
-						(excludeCheckpointExcludedDirectories || pattern === ".venv/"),
+						(scan === "new" || (scan === "existing" && pattern === ".venv/")),
 				)
 				.map((pattern) => `!**/${pattern.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")}/**`)
 
-			// Find all .git/HEAD files that are not at the root level.
+			// Linked worktrees and submodules can have a .git file instead of a directory.
 			const args = [
 				"--files",
 				"--hidden",
 				"--follow",
+				"-g",
+				"**/.git",
 				"-g",
 				"**/.git/HEAD",
 				...checkpointExcludedDirectories.flatMap((pattern) => ["-g", pattern]),
@@ -409,30 +443,19 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 				`[${this.constructor.name}#getNestedGitRepository] task ${this.taskId} scan phases: exclude-pattern discovery ${excludePatternDuration}ms, ripgrep resolution/process ${ripgrepDuration}ms`,
 			)
 
-			// Filter to only include nested git directories (not the root .git).
-			// Since we're searching for HEAD files, we expect type to be "file"
 			const nestedGitPaths = gitPaths.filter(({ type, path: filePath }) => {
-				// Check if it's a file and is a nested .git/HEAD (not at root)
 				if (type !== "file") return false
-
-				// Ensure it's a .git/HEAD file and not the root one
 				const normalizedPath = filePath.replace(/\\/g, "/")
 				return (
-					normalizedPath.includes(".git/HEAD") &&
 					!normalizedPath.startsWith(".git/") &&
-					normalizedPath !== ".git/HEAD"
+					(normalizedPath.endsWith("/.git") || normalizedPath.endsWith("/.git/HEAD"))
 				)
 			})
 
 			if (nestedGitPaths.length > 0) {
-				// Get the first nested git repository path
-				// Remove .git/HEAD from the path to get the repository directory
-				const headPath = nestedGitPaths[0].path
-
-				// Use path module to properly extract the repository directory
-				// The HEAD file is at .git/HEAD, so we need to go up two directories
-				const gitDir = path.dirname(headPath) // removes HEAD, gives us .git
-				const repoDir = path.dirname(gitDir) // removes .git, gives us the repo directory
+				const marker = nestedGitPaths[0].path
+				const gitDir = path.basename(marker) === ".git" ? marker : path.dirname(marker)
+				const repoDir = path.dirname(gitDir)
 
 				const absolutePath = path.join(this.workspaceDir, repoDir)
 
@@ -470,13 +493,8 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 
 	private async getShadowGitConfigWorktree(git: SimpleGit) {
 		if (!this.shadowGitConfigWorktree) {
-			try {
-				this.shadowGitConfigWorktree = (await git.getConfig("core.worktree")).value || undefined
-			} catch (error) {
-				this.log(
-					`[${this.constructor.name}#getShadowGitConfigWorktree] failed to get core.worktree: ${error instanceof Error ? error.message : String(error)}`,
-				)
-			}
+			// A failed read is not evidence that initialization stopped before binding the workspace.
+			this.shadowGitConfigWorktree = (await git.getConfig("core.worktree")).value || undefined
 		}
 
 		return this.shadowGitConfigWorktree
@@ -588,9 +606,13 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 
 			const resolvedCommitHash = (await git.revparse(["--verify", `${commitHash}^{commit}`])).trim()
 			if (isCurrent?.() === false) return false
+			const nestedGitPath = await this.getNestedGitRepository("restore")
+			if (isCurrent?.() === false) return false
+			if (nestedGitPath) this.throwNestedGitRepositoryError(nestedGitPath)
 			const start = Date.now()
+			// Keep Git's nested-repository protection if one appears after the scan.
 			// Once clean starts, keep the restore transaction joined through reset.
-			await git.clean("f", ["-d", "-f"])
+			await git.clean("f", ["-d"])
 			await git.reset(["--hard", resolvedCommitHash])
 
 			// Remove all checkpoints after the specified commitHash.

@@ -720,22 +720,21 @@ export async function runExtensionTests(
 				host.testSelection.forbidOnly !== (options.requireAllTests === true))
 		)
 			throw new TestRunError("host-preflight-missing", "Observed suite selection does not match this launch")
-		if (exitCode === 0 && host.status === "passed" && options.requireAllTests) {
+		// The host publishes a passing ownership preflight before activation. Only interactive setup skips Mocha.
+		if (exitCode === 0 && host.status === "passed" && !options.setup) {
 			if (
 				host.stage !== "suite-complete" ||
-				host.requireAllTests !== true ||
+				host.requireAllTests !== (options.requireAllTests === true) ||
 				!host.testCounts ||
-				!host.testSelection ||
-				host.testSelection.grep !== null ||
-				host.testSelection.forbidOnly !== true
+				!host.testSelection
 			)
-				throw new TestRunError("host-preflight-missing", "Required suite completion evidence is missing")
+				throw new TestRunError("host-preflight-missing", "Suite completion evidence is missing")
 			const { failure } = testSuiteOutcome(
 				host.testCounts.failed,
 				{ tests: host.testCounts.total, passes: host.testCounts.passed, pending: host.testCounts.pending },
-				{ requireAllTests: true },
+				{ requireAllTests: options.requireAllTests },
 			)
-			if (failure) throw new TestRunError(failure, "Required suite did not execute every selected test")
+			if (failure) throw new TestRunError(failure, "Suite did not satisfy its test execution policy")
 		}
 		const failure = exitCode !== 0 || host.status !== "passed" ? testRunFailureCode(host, "host-failed") : undefined
 		if (

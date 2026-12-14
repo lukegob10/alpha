@@ -31,7 +31,7 @@ const barrier = () => {
 	return { promise, resolve }
 }
 
-function fixture() {
+function fixture(apiProtocol?: "anthropic" | "openai") {
 	const configuration: CompletionHookConfig = {
 		stop: [],
 		subagentStop: [],
@@ -66,7 +66,7 @@ function fixture() {
 		retryAttempt: 0,
 		task: { taskId: "request-hook-task", cwd: process.cwd() },
 		mode: { slug: "code" },
-		provider: { modelId: "captured-model", modelInfo: api.getModel().info, options: {} },
+		provider: { modelId: "captured-model", modelInfo: api.getModel().info, apiProtocol, options: {} },
 		instructions: { systemPrompt: request.systemPrompt, sources: [] },
 		environment: { roots: [], capabilities: [] },
 		transcript: {
@@ -147,6 +147,34 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks())
 
 describe("Task model request observations", () => {
+	it.each([
+		{ protocol: "anthropic", inputTokens: 12 },
+		{ protocol: "openai", inputTokens: 21 },
+	] as const)(
+		"reports inclusive $protocol hook input while preserving billing deltas",
+		async ({ protocol, inputTokens }) => {
+			const { api, attempt } = fixture(protocol)
+			const values: ApiStreamChunk[] = [
+				{
+					type: "usage",
+					usageSource: "provider",
+					inputTokens,
+					cacheWriteTokens: 4,
+					cacheReadTokens: 5,
+					outputTokens: 0,
+				},
+				{ type: "text", text: "Done" },
+				{ type: "usage", usageSource: "provider", inputTokens: 0, outputTokens: 7 },
+			]
+			vi.mocked(api.createMessage).mockImplementationOnce(() => chunks(values))
+			expect(await collect(attempt())).toEqual(values)
+			expect(vi.mocked(runLifecycleHooks).mock.calls[1][1]).toMatchObject({
+				hook_event_name: "PostModelRequest",
+				token_usage: { input_tokens: 21, cached_input_tokens: 5, output_tokens: 7, total_tokens: 28 },
+			})
+		},
+	)
+
 	it("wraps the normal request with captured metadata/config and never publishes observer controls or context", async () => {
 		const { task, configuration, api, attempt } = fixture()
 		const before = structuredClone(task.apiConversationHistory)

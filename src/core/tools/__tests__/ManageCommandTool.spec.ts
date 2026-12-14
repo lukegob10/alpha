@@ -1,4 +1,7 @@
 import { EventEmitter } from "events"
+import { tmpdir } from "os"
+import { ToolScheduler } from "../../agent/ToolScheduler"
+import { applyPatchTool } from "../ApplyPatchTool"
 import { manageCommandTool, waitForCommand } from "../ManageCommandTool"
 import { commandSessionRegistry } from "../CommandSessionRegistry"
 import { ToolRegistry } from "../ToolRegistry"
@@ -744,6 +747,74 @@ it("rejects input to a settled session without a confirmed exit before approval"
 		expect.objectContaining({ message: "Command is no longer running" }),
 	)
 	expect(process.writeInput).not.toHaveBeenCalled()
+})
+
+it.each(["write_stdin", "apply_patch"])("steering drops %s queued behind another task's mutation", async (name) => {
+	vi.useFakeTimers()
+	const { task, process, runWorkspaceMutation } = harness()
+	const checkpointSave = vi.fn(async () => {})
+	Object.assign(task, { cwd: tmpdir(), checkpointSave })
+	const patch = vi.spyOn(applyPatchTool, "handle").mockResolvedValue(undefined)
+	const gate = new WorkspaceMutationGate()
+	let unblock!: () => void
+	const blocker = new Promise<void>((resolve) => (unblock = resolve))
+	const predecessor = gate.run("sibling", "workspace edit", () => blocker)
+	let markQueued!: () => void
+	const queued = new Promise<void>((resolve) => (markQueued = resolve))
+	runWorkspaceMutation.mockImplementation((owner, label, run, options) => {
+		const pending = gate.run(owner.taskId, label, run, undefined, options?.admissionSignal)
+		markQueued()
+		return pending
+	})
+	const admission = new AbortController()
+	const lifetime = new AbortController()
+	const publish = vi.fn(() => true)
+	const scheduler = new ToolScheduler({
+		mode: "code",
+		registry: new ToolRegistry(),
+		includedTools: [name],
+		admissionSignal: admission.signal,
+		signal: lifetime.signal,
+		executionHost: {
+			taskId: task.taskId,
+			cwd: task.cwd,
+			taskFacade: task,
+			userMessageContent: [],
+			recordToolUsage: vi.fn(),
+			askApproval: async () => ({ response: "yesButtonClicked" }),
+			say: vi.fn(),
+			pushToolResultToUserContent: publish,
+		},
+	})
+	const pending = scheduler.run([
+		{
+			type: "tool_call",
+			id: "queued",
+			name,
+			arguments:
+				name === "write_stdin"
+					? { session_id: commandSessionRegistry.register(task, process), chars: "yes\n" }
+					: { patch: "*** Begin Patch\n*** Add File: queued.txt\n+content\n*** End Patch" },
+		},
+	])
+	try {
+		expect(await Promise.race([queued, pending])).toBeUndefined()
+		expect(runWorkspaceMutation).toHaveBeenCalledOnce()
+		admission.abort()
+		await vi.advanceTimersByTimeAsync(0)
+		expect(lifetime.signal.aborted).toBe(false)
+		expect(publish).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ tool_use_id: "queued", is_error: true }),
+		)
+	} finally {
+		unblock()
+		await predecessor
+		await vi.runAllTimersAsync()
+	}
+	expect((await pending).results).toMatchObject([{ status: "cancelled", executionStatus: "cancelled" }])
+	expect(process.writeInput).not.toHaveBeenCalled()
+	expect(checkpointSave).not.toHaveBeenCalled()
+	expect(patch).not.toHaveBeenCalled()
 })
 
 it("cancels queued write_stdin while the preceding workspace mutation still owns the gate", async () => {

@@ -171,19 +171,33 @@ export function transformMessagesForCondensing<
  * Reports whether each call has exactly one later result and every result has
  * a corresponding earlier call.
  */
-export function hasToolCallResultIntegrity(messages: ApiMessage[]): boolean {
+export function hasToolCallResultIntegrity(
+	messages: ApiMessage[],
+	projectionSources?: ReadonlyMap<ApiMessage, ApiMessage>,
+): boolean {
 	const pending = new Set<string>()
+	const completed = projectionSources?.size ? new Set<string>() : undefined
 	for (const message of messages) {
 		if (!Array.isArray(message.content)) continue
-		for (const block of message.content) {
+		const original = projectionSources?.get(message)?.content
+		const retained = Array.isArray(original) ? new Set(message.content) : undefined
+		for (const block of Array.isArray(original) ? original : message.content) {
 			const callId = getToolCallId(block)
 			if (callId) {
 				if (pending.has(callId)) return false
+				completed?.delete(callId)
 				pending.add(callId)
 			}
 			const resultId = getToolResultId(block)
 			if (resultId) {
+				// A projected record may have lost a stale orphan alongside useful text.
+				// Never use that normalization to accept two receipts for a visible call.
+				if (retained && !retained.has(block)) {
+					if (completed?.has(resultId)) return false
+					continue
+				}
 				if (!pending.delete(resultId)) return false
+				completed?.add(resultId)
 			}
 		}
 	}
@@ -412,6 +426,7 @@ export async function selectRecentTail(
 	signal?: AbortSignal,
 	countContext?: TokenCountContext,
 	reservedMessages?: ReadonlySet<ApiMessage>,
+	reservedCopyTokens?: ReadonlyMap<ApiMessage, number>,
 ): Promise<RecentTailSelection> {
 	const operation = countContext ?? createTokenCountContext(apiHandler, { signal })
 	const starts = getLogicalStepStarts(messages)
@@ -432,11 +447,17 @@ export async function selectRecentTail(
 		if (!Number.isFinite(stepTokens) || stepTokens < 0) {
 			return { startIndex: messages.length, tokens: Number.NaN, newestStepTooLarge: false }
 		}
-		if (tokens + stepTokens > tokenBudget) {
+		// Codex 15ceac7a compact.rs charges a retained occurrence once. When a
+		// whole step fits, its original records replace any reserved text excerpts.
+		const copyTokens = reservedCopyTokens?.size
+			? step.reduce((sum, message) => sum + (reservedCopyTokens.get(message) ?? 0), 0)
+			: 0
+		const additionalTokens = Math.max(0, stepTokens - copyTokens)
+		if (tokens + additionalTokens > tokenBudget) {
 			newestStepTooLarge = startIndex === messages.length
 			break
 		}
-		tokens += stepTokens
+		tokens += additionalTokens
 		startIndex = start
 	}
 	return { startIndex, tokens, newestStepTooLarge }
@@ -519,6 +540,7 @@ type VerbatimUserMessageSelection = {
 	messages: ApiMessage[]
 	tokens: number
 	sources: ApiMessage[]
+	tokensBySource: ReadonlyMap<ApiMessage, number>
 	/** The newest eligible prefix record, if even a marked excerpt of it could not fit. */
 	unrepresentedNewest?: ApiMessage
 }
@@ -536,6 +558,7 @@ export async function selectVerbatimUserMessages(
 	)
 	const selected: ApiMessage[] = []
 	const sources: ApiMessage[] = []
+	const tokensBySource = new Map<ApiMessage, number>()
 	let tokens = 0
 	let unrepresentedNewest: ApiMessage | undefined
 
@@ -551,7 +574,7 @@ export async function selectVerbatimUserMessages(
 		const candidate = createVerbatimUserMessage(source, textBlocks)
 		const messageTokens = await countHistoryTokens([candidate], apiHandler, countContext)
 		if (!Number.isFinite(messageTokens) || messageTokens < 0) {
-			return { messages: [], tokens: Number.NaN, sources: [] }
+			return { messages: [], tokens: Number.NaN, sources: [], tokensBySource: new Map() }
 		}
 		if (tokens + messageTokens > tokenBudget) {
 			if (sources.length === 0) unrepresentedNewest = source
@@ -567,22 +590,24 @@ export async function selectVerbatimUserMessages(
 				countContext,
 			)
 			if (!Number.isFinite(truncated.tokens) || truncated.tokens < 0) {
-				return { messages: [], tokens: Number.NaN, sources: [] }
+				return { messages: [], tokens: Number.NaN, sources: [], tokensBySource: new Map() }
 			}
 			if (!truncated.message) break
 			unrepresentedNewest = undefined
 			selected.push(truncated.message)
 			sources.push(source)
+			tokensBySource.set(source, truncated.tokens)
 			tokens += truncated.tokens
 			break
 		}
 
 		selected.push(candidate)
 		sources.push(source)
+		tokensBySource.set(source, messageTokens)
 		tokens += messageTokens
 	}
 
-	return { messages: selected.reverse(), tokens, sources: sources.reverse(), unrepresentedNewest }
+	return { messages: selected.reverse(), tokens, sources: sources.reverse(), tokensBySource, unrepresentedNewest }
 }
 
 export async function countContextTokens(
@@ -864,9 +889,11 @@ export async function summarizeConversation(options: SummarizeConversationOption
 		compactionApiHandler === apiHandler &&
 		!customCondensingPrompt?.trim() &&
 		!hasVisiblePendingMail
-	let activeMessages = getMessagesSinceLastSummary(
-		getEffectiveApiHistory(messages, useNativeCompaction ? nativeCompaction.scope : null),
-	)
+	const projectionSources = new Map<ApiMessage, ApiMessage>()
+	const storedRecord = (message: ApiMessage) => projectionSources.get(message) ?? message
+	const projectHistory = (scope: NativeCompactionScope | null) =>
+		getMessagesSinceLastSummary(getEffectiveApiHistory(messages, scope, projectionSources))
+	let activeMessages = projectHistory(useNativeCompaction ? nativeCompaction.scope : null)
 	const startedAt = Date.now()
 	const diagnostic: CompactionDiagnostic = {
 		reason: "insufficient_history",
@@ -893,8 +920,7 @@ export async function summarizeConversation(options: SummarizeConversationOption
 
 	// Do not manufacture terminal results for a live or incomplete transaction.
 	// Legacy repair helpers remain available to explicit history recovery callers.
-	const storedMessages = new Set(messages)
-	if (!hasToolCallResultIntegrity(activeMessages) || activeMessages.some((message) => !storedMessages.has(message))) {
+	if (!hasToolCallResultIntegrity(activeMessages, projectionSources)) {
 		return finish(
 			{ ...response, error: t("common:errors.condense_failed"), status: "exhausted" },
 			"invalid_history",
@@ -1028,7 +1054,7 @@ export async function summarizeConversation(options: SummarizeConversationOption
 			) {
 				throw new NativeCompactionInvalidResultError()
 			}
-			const active = new Set(activeMessages)
+			const active = new Set(activeMessages.map(storedRecord))
 			return finish(
 				{
 					messages: [
@@ -1075,13 +1101,17 @@ export async function summarizeConversation(options: SummarizeConversationOption
 			response.cost = cost
 			// Restore plaintext source steps before the local fallback. An opaque
 			// checkpoint by itself is insufficient input to a text summarizer.
-			activeMessages = getMessagesSinceLastSummary(getEffectiveApiHistory(messages, null))
+			activeMessages = projectHistory(null)
 			beforeTokens = await countContextTokens(activeMessages, apiHandler, systemPrompt, metadata, countContext)
 			response.prevContextTokens = beforeTokens
 			diagnostic.beforeTokens = beforeTokens
 			diagnostic.activeMessages = activeMessages.length
 			canLeaveUnchanged = !options.forceCompaction && beforeTokens <= maxContextTokens
-			if (!Number.isFinite(beforeTokens) || beforeTokens < 0 || !hasToolCallResultIntegrity(activeMessages)) {
+			if (
+				!Number.isFinite(beforeTokens) ||
+				beforeTokens < 0 ||
+				!hasToolCallResultIntegrity(activeMessages, projectionSources)
+			) {
 				return finish(
 					{ ...response, cost, error: t("common:errors.condense_failed"), status: "no_progress" },
 					"invalid_history",
@@ -1569,8 +1599,14 @@ ${commandBlocks}
 			"no_reduction",
 		)
 	}
-	const prefix = new Set(messagesToSummarize)
-	const insertIndex = retainedMessages.length ? messages.indexOf(retainedMessages[0]) : messages.length
+	const prefix = new Set(messagesToSummarize.map(storedRecord))
+	const insertIndex = retainedMessages.length ? messages.indexOf(storedRecord(retainedMessages[0])) : messages.length
+	if (insertIndex < 0) {
+		return finish(
+			{ ...response, cost, error: t("common:errors.condense_failed"), status: "no_progress" },
+			"invalid_history",
+		)
+	}
 	const newMessages = messages.map((msg) =>
 		prefix.has(msg) && !msg.condenseParent ? { ...msg, condenseParent: condenseId } : msg,
 	)

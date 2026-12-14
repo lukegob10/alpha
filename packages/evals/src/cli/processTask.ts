@@ -489,6 +489,7 @@ export const processTaskInContainer = async ({
 		}
 		let brokerFailure: unknown
 		let brokerPromise: Promise<void> | undefined
+		let containerStderr: string | undefined
 		try {
 			brokerPromise = requiresBroker
 				? serveGraderRequest({
@@ -611,15 +612,14 @@ export const processTaskInContainer = async ({
 			controller.abort()
 			if (brokerPromise) await brokerPromise
 			if (brokerFailure) throw brokerFailure
-			const current = await currentAttempt(task.id, attempt.id)
 			if (result.timedOut || result.exitCode !== 0) {
-				await finalizeContainerFailure(
-					attempt.id,
-					current,
-					"container_process_failed",
-					result.stderr || `exit ${result.exitCode}`,
+				containerStderr = result.stderr
+				throw new Error(
+					result.timedOut ? "Task container timed out" : `Task container exited with code ${result.exitCode}`,
 				)
-			} else if (!current?.terminalStatus) {
+			}
+			const current = await currentAttempt(task.id, attempt.id)
+			if (!current?.terminalStatus) {
 				await finalizeContainerFailure(
 					attempt.id,
 					current,
@@ -631,11 +631,13 @@ export const processTaskInContainer = async ({
 			}
 		} catch (error) {
 			const current = await currentAttempt(task.id, attempt.id)
+			// A child can finalize before evidence sealing or cleanup fails. Its recorded outcome still owns retry policy.
+			if (current?.terminalStatus && !isRetryableStatus(current.terminalStatus)) throw error
 			await finalizeContainerFailure(
 				attempt.id,
 				current,
 				"container_process_failed",
-				error instanceof Error ? error.message : String(error),
+				containerStderr || (error instanceof Error ? error.message : String(error)),
 			)
 			logger.error(`container process failed (attempt ${attemptNumber}/${retryLimit + 1}): ${String(error)}`)
 			// Do not dispatch another attempt while a previous owned container may still be running.
@@ -955,10 +957,16 @@ function objectRecord(value: unknown): Record<string, unknown> | undefined {
 
 function normalizeUsage(metrics: Awaited<ReturnType<typeof getTasks>>[number]["taskMetrics"] | undefined) {
 	if (!metrics) return { available: false, reason: "task_metrics_missing" }
-	const toolCalls = Object.values(metrics.toolUsage ?? {}).reduce((total, usage) => total + usage.attempts, 0)
+	if (metrics.requestUsage != null && !Array.isArray(metrics.requestUsage))
+		throw new Error("Invalid task request usage")
+	const toolCalls = Object.values(metrics.toolUsage ?? {}).reduce((total, usage) => {
+		if (!Number.isSafeInteger(usage.attempts) || usage.attempts < 0)
+			throw new Error("Invalid task tool usage count")
+		return total + usage.attempts
+	}, 0)
 	return {
-		modelCalls: metrics.requestUsage?.length ?? 0,
-		toolCalls,
+		...(metrics.requestUsage && { modelCalls: metrics.requestUsage.length }),
+		...(metrics.toolUsage && { toolCalls }),
 		costUsd: metrics.cost,
 		tokensIn: metrics.tokensIn,
 		tokensOut: metrics.tokensOut,

@@ -29,6 +29,51 @@ describe("consolidateCommands", () => {
 		expect(JSON.parse(output[0]!.text!).response).toBe("Legacy response")
 	})
 
+	it.each([true, false])("keeps reused MCP IDs separate across request occurrences (attributed=%s)", (attributed) => {
+		const first = attributed ? { runId: "run", turnId: "first" } : undefined
+		const second = attributed ? { runId: "run", turnId: "second" } : undefined
+		const ask: AlphaMessage = {
+			ts: 1,
+			type: "ask",
+			ask: "use_mcp_server",
+			toolCallId: "id",
+			text: "{}",
+			turn: first,
+		}
+		const reply: AlphaMessage = {
+			ts: 2,
+			type: "say",
+			say: "mcp_server_response",
+			toolCallId: "id",
+			text: "first",
+			turn: first,
+		}
+		const pending = [{ ...reply, ts: 0, text: "orphan" }, ask, reply, { ...ask, ts: 3, turn: second }]
+		const projected = consolidateCommands(pending)
+		expect(projected.map(({ text }) => text)).toEqual(['{"response":"first"}', "{}"])
+		const completed = [
+			...pending,
+			{ ...reply, ts: 4, text: "second", turn: second },
+			{ ...reply, ts: 5, text: "tail", turn: second },
+		]
+		const result = consolidateCommands(completed)
+		expect(result[0]).toBe(projected[0])
+		expect(result.map(({ text }) => JSON.parse(text!).response)).toEqual(["first", "second\ntail"])
+		expect(consolidateCommands(JSON.parse(JSON.stringify(completed)))).toEqual(JSON.parse(JSON.stringify(result)))
+	})
+
+	it("routes late MCP replies to the matching turn without publishing them under a reused ID", () => {
+		const first = { runId: "run", turnId: "first" }
+		const second = { runId: "run", turnId: "second" }
+		const messages: AlphaMessage[] = [
+			{ ts: 1, type: "ask", ask: "use_mcp_server", toolCallId: "id", text: "{}", turn: first },
+			{ ts: 2, type: "ask", ask: "use_mcp_server", toolCallId: "id", text: "{}", turn: second },
+			{ ts: 3, type: "say", say: "mcp_server_response", toolCallId: "id", text: "second", turn: second },
+			{ ts: 4, type: "say", say: "mcp_server_response", toolCallId: "id", text: "first", turn: first },
+		]
+		expect(consolidateCommands(messages).map(({ text }) => JSON.parse(text!).response)).toEqual(["first", "second"])
+	})
+
 	it.each(["command", "use_mcp_server"] as const)(
 		"reuses completed %s projections and invalidates mutable source fields and output changes",
 		(ask) => {

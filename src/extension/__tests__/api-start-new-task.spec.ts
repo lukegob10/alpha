@@ -126,6 +126,7 @@ describe("API task creation", () => {
 			context: sidebar.context,
 			outputChannel,
 			scheduledTaskService,
+			observeEditor: expect.any(Function),
 		})
 		expect(tab.createTask).toHaveBeenCalledOnce()
 		expect(sidebar.createTask).not.toHaveBeenCalled()
@@ -274,6 +275,37 @@ describe("API task creation", () => {
 
 		expect(editorSubmit).toHaveBeenCalledExactlyOnceWith("Continue the editor chat", undefined)
 		expect(sidebarSubmit).not.toHaveBeenCalled()
+	})
+
+	it("admits a delayed start in the background after a newer sidebar resume", async () => {
+		const sidebar = createProvider("older")
+		const cancelTask = vi.fn()
+		const newer = { taskId: "newer" }
+		Object.assign(sidebar, {
+			cancelTask,
+			waitForWebviewLaunch: vi.fn().mockResolvedValue(true),
+			showTaskWithId: vi.fn(async () => {
+				sidebar.getCurrentTask.mockReturnValue(newer)
+				return true
+			}),
+		})
+		let finishLookup!: (value: AlphaCodeSettings) => void
+		sidebar.providerSettingsManager.getAvailableProfile.mockReturnValueOnce(
+			new Promise<AlphaCodeSettings>((resolve) => (finishLookup = resolve)),
+		)
+		const api = new API(
+			{ appendLine: vi.fn() } as unknown as vscode.OutputChannel,
+			sidebar as unknown as AlphaProvider,
+		)
+		const starting = api.startNewTask({ text: "Older" })
+		await api.resumeTask(newer.taskId)
+		finishLookup({ apiProvider: "vertex" })
+		await expect(starting).resolves.toBe("older")
+		expect(sidebar.createTask.mock.calls[0][3].background).toBe(true)
+		expect(sidebar.postMessageToWebview).not.toHaveBeenCalled()
+		expect(vscode.commands.executeCommand).toHaveBeenCalledOnce()
+		await api.cancelCurrentTask()
+		expect(cancelTask).toHaveBeenCalledExactlyOnceWith(newer.taskId)
 	})
 
 	it("does not open a panel or focus a view when the saved profile is unavailable", async () => {

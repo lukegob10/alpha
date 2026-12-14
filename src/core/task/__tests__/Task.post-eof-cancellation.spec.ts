@@ -72,7 +72,7 @@ const boundaries = [
 	"reasoning publication",
 	"UI save",
 ] as const
-type Boundary = (typeof boundaries)[number] | "request settings"
+type Boundary = (typeof boundaries)[number] | "request settings" | "skill discovery"
 
 // Test barriers wrap native methods without changing their contracts or effects.
 type TaskHooks = {
@@ -497,6 +497,12 @@ async function harness(
 			await releaseBoundary.promise
 			return state
 		})
+	} else if (boundary === "skill discovery") {
+		vi.spyOn(provider, "getSkillsManager").mockImplementationOnce(async () => {
+			boundaryEntered.resolve()
+			await releaseBoundary.promise
+			return undefined
+		})
 	}
 	const run = options.throughEngine ? task["initiateTaskLoop"](input) : task.runAgentRequests(input)
 	// Use the same ownership join as start/resume without running unrelated startup.
@@ -553,13 +559,13 @@ afterEach(async () => {
 	vi.restoreAllMocks()
 })
 
-it("settles cancellation while request settings are still loading", async () => {
-	const fixture = await harness("request settings", { throughEngine: true })
+it.each(["request settings", "skill discovery"] as const)("settles cancellation during %s", async (boundary) => {
+	const fixture = await harness(boundary, { throughEngine: true })
 	try {
 		await Promise.race([
 			fixture.boundaryEntered,
 			fixture.run.then(() => {
-				throw new Error("Task finished before reading request settings")
+				throw new Error(`Task finished before ${boundary}`)
 			}),
 		])
 		const stop = fixture.task.beginTaskCancellation(true)

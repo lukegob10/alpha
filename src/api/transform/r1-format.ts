@@ -194,14 +194,14 @@ export function convertToR1Format(
 				}
 
 				// Use reasoning from content blocks if not provided at top level
-				const finalReasoning = reasoningContent || reasoningParts.join("")
+				const finalReasoning = reasoningContent ?? (reasoningParts.length ? reasoningParts.join("") : undefined)
 
 				const assistantMessage: DeepSeekAssistantMessage = {
 					role: "assistant",
 					content: textParts.length > 0 ? textParts.join("\n") : null,
 					...(toolCalls.length > 0 && { tool_calls: toolCalls }),
 					// Preserve reasoning_content for DeepSeek interleaved thinking
-					...(finalReasoning && { reasoning_content: finalReasoning }),
+					...(finalReasoning !== undefined && { reasoning_content: finalReasoning }),
 				}
 
 				// Check if we can merge with the last message (only if no tool calls)
@@ -215,7 +215,7 @@ export function convertToR1Format(
 						lastMessage.content = `${lastContent}\n${assistantMessage.content}`
 					}
 					// Preserve reasoning_content from the new message if present
-					if (finalReasoning) {
+					if (finalReasoning !== undefined) {
 						const previousReasoning = (lastMessage as DeepSeekAssistantMessage).reasoning_content ?? ""
 						;(lastMessage as DeepSeekAssistantMessage).reasoning_content =
 							previousReasoning + finalReasoning
@@ -233,7 +233,7 @@ export function convertToR1Format(
 						lastMessage.content = message.content
 					}
 					// Preserve reasoning_content from the new message if present
-					if (reasoningContent) {
+					if (reasoningContent !== undefined) {
 						const previousReasoning = (lastMessage as DeepSeekAssistantMessage).reasoning_content ?? ""
 						;(lastMessage as DeepSeekAssistantMessage).reasoning_content =
 							previousReasoning + reasoningContent
@@ -242,7 +242,7 @@ export function convertToR1Format(
 					const assistantMessage: DeepSeekAssistantMessage = {
 						role: "assistant",
 						content: message.content,
-						...(reasoningContent && { reasoning_content: reasoningContent }),
+						...(reasoningContent !== undefined && { reasoning_content: reasoningContent }),
 					}
 					result.push(assistantMessage)
 				}

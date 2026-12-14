@@ -548,8 +548,24 @@ export abstract class GeminiTransportHandler extends BaseProvider implements Sin
 
 		let emittedAnyStreamChunk = false
 		let semanticOutputObserved = false
-		let pendingUsage: ApiStreamUsageChunk | undefined
+		let pendingUsage: GenerateContentResponseUsageMetadata | undefined
 		const captureUsage = (usage: GenerateContentResponseUsageMetadata | undefined) => {
+			if (!usage) return
+			// Gemini reports cumulative counters. A later frame can omit any of them
+			// without resetting it, while an explicit zero is a real measurement.
+			pendingUsage ??= {}
+			for (const key of [
+				"promptTokenCount",
+				"candidatesTokenCount",
+				"cachedContentTokenCount",
+				"thoughtsTokenCount",
+			] as const) {
+				if (usage[key] !== undefined) pendingUsage[key] = usage[key]
+			}
+		}
+		const takeUsage = (): ApiStreamUsageChunk | undefined => {
+			const usage = pendingUsage
+			pendingUsage = undefined
 			if (!usage) return
 			const inputTokens = geminiTokenCount(usage.promptTokenCount)
 			const candidateTokens = geminiTokenCount(usage.candidatesTokenCount)
@@ -564,7 +580,7 @@ export abstract class GeminiTransportHandler extends BaseProvider implements Sin
 				Number.isSafeInteger(inputTokens + outputTokens) &&
 				(usage.cachedContentTokenCount === undefined || cacheReadTokens !== undefined) &&
 				(usage.thoughtsTokenCount === undefined || reasoningTokens !== undefined)
-			pendingUsage = {
+			return {
 				type: "usage",
 				usageSource: complete ? "provider" : "unknown",
 				inputTokens: inputTokens ?? 0,
@@ -581,11 +597,6 @@ export abstract class GeminiTransportHandler extends BaseProvider implements Sin
 						})
 					: undefined,
 			}
-		}
-		const takeUsage = () => {
-			const usage = pendingUsage
-			pendingUsage = undefined
-			return usage
 		}
 
 		try {

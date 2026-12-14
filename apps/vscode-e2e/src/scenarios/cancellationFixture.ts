@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import * as fs from "node:fs/promises"
 import * as http from "node:http"
 import * as path from "node:path"
@@ -241,6 +241,8 @@ export interface ProcessTreeFixture {
 	descendantPath: string
 	statePath: string
 	command: string
+	observeExit(observation: ProcessTreeObservation): boolean
+	requestStop(): Promise<void>
 }
 
 /** Shared state must live in the parent workspace because managed Workers run in cloned worktrees. */
@@ -271,7 +273,6 @@ child.once("spawn", () => writeReceipt(commandReceiptPath, {
   commandStartedAt: Date.now(),
   descendantStartedAt: Date.now(),
 }))
-setInterval(() => {}, 1_000)
 `
 
 const DESCENDANT_SCRIPT = `
@@ -291,7 +292,6 @@ try {
   try { fs.rmSync(descendantReceiptPath, { force: true }) } catch {}
   fs.renameSync(temporaryPath, descendantReceiptPath)
 }
-setInterval(() => {}, 1_000)
 `
 
 export async function writeProcessTreeFixture(workspace: string): Promise<ProcessTreeFixture> {
@@ -300,11 +300,21 @@ export async function writeProcessTreeFixture(workspace: string): Promise<Proces
 	const commandPath = path.join(directory, "command.cjs")
 	const descendantPath = path.join(directory, "descendant.cjs")
 	const statePath = path.join(directory, "process-tree-state.json")
+	// PIDs in receipts are evidence only. Both fixture scripts can exit on their own even if the
+	// command has already exited or another process has since been assigned its PID.
+	const stopSuffix = `.${randomUUID()}.stop`
+	const watchForStop = `setInterval(() => {
+  if (fs.existsSync(statePath + "${stopSuffix}")) process.exit(0)
+}, 100)
+`
+	let stopping: Promise<void> | undefined
+	let commandExited = false
+	let descendantExited = false
 	await Promise.all([
 		fs.rm(`${statePath}.command.json`, { force: true }),
 		fs.rm(`${statePath}.descendant.json`, { force: true }),
-		fs.writeFile(commandPath, PROCESS_COMMAND, { encoding: "utf8", flag: "w" }),
-		fs.writeFile(descendantPath, DESCENDANT_SCRIPT, { encoding: "utf8", flag: "w" }),
+		fs.writeFile(commandPath, PROCESS_COMMAND + watchForStop, { encoding: "utf8", flag: "w" }),
+		fs.writeFile(descendantPath, DESCENDANT_SCRIPT + watchForStop, { encoding: "utf8", flag: "w" }),
 		fs.writeFile(statePath, "{}\n", { encoding: "utf8", flag: "w" }),
 	])
 	return {
@@ -313,6 +323,15 @@ export async function writeProcessTreeFixture(workspace: string): Promise<Proces
 		descendantPath,
 		statePath,
 		command: "node .alpha-cancellation/command.cjs",
+		observeExit({ commandPid, descendantActualPid }) {
+			commandExited ||= validPid(commandPid) && !isProcessAlive(commandPid)
+			descendantExited ||= validPid(descendantActualPid) && !isProcessAlive(descendantActualPid)
+			return commandExited && descendantExited
+		},
+		requestStop() {
+			if (commandExited && descendantExited) return Promise.resolve()
+			return (stopping ??= fs.writeFile(statePath + stopSuffix, "", { flag: "wx" }))
+		},
 	}
 }
 
@@ -359,38 +378,17 @@ export async function readProcessTreeObservation(statePath: string): Promise<Pro
 		: commandObservation
 }
 
+function validPid(pid: number | undefined): pid is number {
+	return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0
+}
+
 export function isProcessAlive(pid: number | undefined): boolean {
-	if (!pid || !Number.isInteger(pid) || pid <= 0) return false
+	if (!validPid(pid)) return false
 	try {
 		process.kill(pid, 0)
 		return true
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false
 		throw error
-	}
-}
-
-export async function terminateProcessTree(observation: ProcessTreeObservation): Promise<void> {
-	const pids = [observation.commandPid, observation.descendantActualPid, observation.descendantPid].filter(
-		(pid): pid is number => typeof pid === "number",
-	)
-	if (pids.length === 0) return
-	if (process.platform === "win32") {
-		await new Promise<void>((resolve) => {
-			const child = spawn("taskkill", ["/PID", String(pids[0]), "/T", "/F"], {
-				stdio: "ignore",
-				windowsHide: true,
-			})
-			child.once("exit", () => resolve())
-			child.once("error", () => resolve())
-		})
-		return
-	}
-	for (const pid of [...pids].reverse()) {
-		try {
-			process.kill(pid, "SIGKILL")
-		} catch {
-			/* The process may already have been reaped by the cancellation path. */
-		}
 	}
 }

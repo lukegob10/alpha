@@ -83,6 +83,7 @@ import { listAgentsTool } from "./ListAgentsTool"
 import { listProviderProfilesTool } from "./ListProviderProfilesTool"
 import { newTaskTool } from "./NewTaskTool"
 import { manageCommandTool } from "./ManageCommandTool"
+import { updatePlanArgumentError, writeStdinArgumentError, WRITE_STDIN_ARGUMENT_ERROR } from "./nativeToolArguments"
 import { commandSessionRegistry } from "./CommandSessionRegistry"
 import { viewImageTool } from "./ViewImageTool"
 import { searchReplaceTool } from "./SearchReplaceTool"
@@ -175,6 +176,8 @@ export interface ToolDescriptor {
 	/** Alternate model-facing names. All entries resolve to `name`. */
 	aliases: readonly string[]
 	schema: OpenAI.Chat.ChatCompletionTool
+	/** Validate provider arguments before hooks, approval and effects, including saved aliases. */
+	argumentError?: (args: Record<string, unknown>, requestedName: string) => string | undefined
 	capabilities: ToolCapabilities
 	/** Deferred tools remain executable in the captured registry and are exposed through tool search. */
 	exposure?: "eager" | "deferred"
@@ -457,12 +460,7 @@ class WriteStdinToolAdapter extends BaseTool<"write_stdin"> {
 			params.limit != null
 		) {
 			callbacks.setResultMetadata?.({ status: "error" })
-			await callbacks.handleError(
-				"controlling command",
-				new Error(
-					"Supply either session_id with session controls, or artifact_id with optional search, offset, and limit",
-				),
-			)
+			await callbacks.handleError("controlling command", new Error(WRITE_STDIN_ARGUMENT_ERROR))
 			return
 		}
 		const session = commandSessionRegistry.resolve(task, params.session_id)
@@ -911,7 +909,7 @@ function executeBaseTool<TName extends BuiltInToolName>(tool: BaseTool<TName>, n
 		const run = () => tool.handle(task, call as ToolUse<TName>, callbacks)
 		if (WORKSPACE_TOOLS.has(name) || name === "new_task") {
 			const mutationLabel = name === "new_task" ? "new_task_checkpoint" : name
-			const admissionSignal = signal ?? callbacks.signal
+			const admissionSignal = callbacks.admissionSignal ?? signal ?? callbacks.signal
 			await runWorkspaceMutation(task, mutationLabel, admissionSignal, async () => {
 				if (task.abort || admissionSignal?.aborted) {
 					callbacks.setResultMetadata?.({ status: "cancelled" })
@@ -1363,6 +1361,8 @@ export class ToolRegistry {
 			aliases: [],
 			schema: canonicalizeSchema(schema),
 			capabilities: getToolCapabilities(name),
+			...(name === "write_stdin" ? { argumentError: writeStdinArgumentError } : {}),
+			...(name === "update_plan" ? { argumentError: updatePlanArgumentError } : {}),
 			...(name === "exec_command"
 				? {
 						isParallelCommandReadReady,

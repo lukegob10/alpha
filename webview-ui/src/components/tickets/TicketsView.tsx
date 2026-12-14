@@ -893,7 +893,7 @@ export default function TicketsView() {
 				<p role="alert" className="tickets-notice">
 					{loadError}{" "}
 					<button
-						disabled={busy || listLoading}
+						disabled={busy || (projectAvailable && listLoading)}
 						onClick={() => vscode.postTicketMessage({ type: "ticketsReady" })}>
 						{t("reload")}
 					</button>

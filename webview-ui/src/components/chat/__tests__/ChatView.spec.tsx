@@ -2703,12 +2703,15 @@ describe("ChatView - New chat submissions", () => {
 
 	it("shows preparation for a host-started chat once its first prompt arrives", () => {
 		const view = renderChatView()
-		mockPostMessage({
-			currentTaskId: "new",
-			currentView: { type: "task", taskId: "new" },
-			liveTasksById: { new: { id: "new", lifecycle: TaskLifecycleState.Initializing, isStreaming: false } },
-			alphaMessages: [{ ts: 1, type: "say", say: "text", text: "New task" }],
-		}, true)
+		mockPostMessage(
+			{
+				currentTaskId: "new",
+				currentView: { type: "task", taskId: "new" },
+				liveTasksById: { new: { id: "new", lifecycle: TaskLifecycleState.Initializing, isStreaming: false } },
+				alphaMessages: [{ ts: 1, type: "say", say: "text", text: "New task" }],
+			},
+			true,
+		)
 		expect(view.getByText("chat:taskStartup.starting")).toBeVisible()
 	})
 
@@ -2899,7 +2902,11 @@ describe("ChatView - New chat submissions", () => {
 			)
 
 		send("04319933-50ca-4ef1-8c66-d3004cafec9d")
-		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "apiDraftSendResponse", requestId, status: "replaced" })
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({
+			type: "apiDraftSendResponse",
+			requestId,
+			status: "replaced",
+		})
 		send(draftId)
 		expect(vscode.postMessage).toHaveBeenLastCalledWith({
 			type: "apiDraftSendResponse",
@@ -2912,7 +2919,9 @@ describe("ChatView - New chat submissions", () => {
 		fireEvent.keyDown(input, { key: "Enter", code: "Enter" })
 		send(draftId)
 		expect(vscode.postMessage).toHaveBeenLastCalledWith({ type: "apiDraftSendResponse", requestId, status: "busy" })
-		expect(vi.mocked(vscode.postMessage).mock.calls.filter(([message]) => message.type === "newTask")).toHaveLength(1)
+		expect(vi.mocked(vscode.postMessage).mock.calls.filter(([message]) => message.type === "newTask")).toHaveLength(
+			1,
+		)
 	})
 
 	it("includes a selected draft approval mode in the first new task request", async () => {
@@ -5619,7 +5628,9 @@ describe("ChatView - Message Queueing Tests", () => {
 		act(() => ref.current!.acceptInput(oldDraft))
 		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "newTask" }))
 		act(() => ref.current!.acceptInput({ kind: "draft", draftId: newDraftId }))
-		expect(vscode.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "newTask", text: "Draft input" }))
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ type: "newTask", text: "Draft input" }),
+		)
 	})
 
 	it.each(["acceptInput", "primaryButtonClick", "secondaryButtonClick"] as const)(
@@ -5691,7 +5702,9 @@ describe("ChatView - Message Queueing Tests", () => {
 		} as const
 		mockPostMessage({
 			currentTaskId: target.taskId,
-			liveTasksById: { [target.taskId]: nativeInputTaskMetadata(target.taskId, target.instanceId, target.turnId) },
+			liveTasksById: {
+				[target.taskId]: nativeInputTaskMetadata(target.taskId, target.instanceId, target.turnId),
+			},
 			alphaMessages: [
 				{ type: "say", say: "task", ts: 1, text: "Run command" },
 				{ type: "ask", ask: "command_output", ts: target.askMessageTs, text: "" },
@@ -6713,6 +6726,62 @@ describe("ChatView - Message Queueing Tests", () => {
 			expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "cancelTask" }))
 		},
 	)
+
+	it.each(["click", "shortcut"])("keeps queued edits out of denial feedback on %s", async (action) => {
+		const ref = React.createRef<ChatViewRef>()
+		const view = renderChatView({}, ref)
+		const taskId = "approval-queue-edit"
+		mockPostMessage({
+			currentTaskId: taskId,
+			liveTasksById: { [taskId]: { ...nativeInputTaskMetadata(taskId, "runtime"), activeAskTs: 2 } },
+			alphaMessages: [
+				{ type: "say", say: "task", ts: 1, text: "Check the project" },
+				{
+					type: "ask",
+					ask: "command",
+					ts: 2,
+					text: "pnpm test",
+					toolApprovalRequest: {
+						requestId: "command-request",
+						taskId,
+						toolName: "exec_command",
+						availableDecisions: ["approve_once", "deny"],
+					},
+				},
+			],
+			messageQueue: [{ id: "queued-edit", text: "Queued instruction", images: ["image.png"] }],
+		})
+		const reject = await view.findByText("chat:reject.title")
+		const input = view.getByTestId("chat-textarea").querySelector("input")!
+		fireEvent.click(view.getByLabelText("Edit queued-edit"))
+		fireEvent.change(input, { target: { value: "Unsubmitted revision" } })
+		vi.mocked(vscode.postMessage).mockClear()
+		if (action === "click") fireEvent.click(reject)
+		else
+			act(() =>
+				ref.current!.pressButton("secondaryButtonClick", {
+					kind: "task",
+					taskId,
+					instanceId: "runtime",
+					askMessageTs: 2,
+				}),
+			)
+		expect(vscode.postMessage).toHaveBeenCalledExactlyOnceWith({
+			type: "toolApprovalResponse",
+			taskId,
+			approvalRequestId: "command-request",
+			toolApprovalDecision: { decision: "deny" },
+		})
+		expect(input).toHaveValue("Unsubmitted revision")
+		fireEvent.keyDown(input, { key: "Enter" })
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "editQueuedMessage",
+				taskId,
+				payload: { id: "queued-edit", text: "Unsubmitted revision", images: ["image.png"] },
+			}),
+		)
+	})
 
 	it.each([false, true])("preserves an owned command approval after background output (reopened: %s)", (reopen) => {
 		const taskId = "pending-command"
@@ -8079,6 +8148,29 @@ describe("ChatView chat-owned composer commands", () => {
 			{ type: "say", say: "api_req_started", ts: 2, text: JSON.stringify({ apiProtocol: "anthropic" }) },
 		],
 		messageQueue: queue,
+	})
+	it.each([
+		["api_req_failed", "chat:retry.title"],
+		["mistake_limit_reached", "chat:proceedAnyways.title"],
+	] as const)("keeps draft text and images separate from the %s action", async (ask, label) => {
+		const view = renderChatView()
+		const taskId = "recovery-draft"
+		mockPostMessage(recoveryState(taskId, ask))
+		const action = await view.findByRole("button", { name: label })
+		const composer = view.getByTestId("chat-textarea")
+		const input = composer.querySelector("input")!
+		fireEvent.change(input, { target: { value: "Unsent guidance" } })
+		pasteImages(input, ["draft.png"])
+		vi.mocked(vscode.postMessage).mockClear()
+		fireEvent.click(action)
+		expect(vscode.postMessage).toHaveBeenCalledExactlyOnceWith({
+			type: "askResponse",
+			taskId,
+			askMessageTs: 2,
+			askResponse: "yesButtonClicked",
+		})
+		expect(input).toHaveValue("Unsent guidance")
+		expect(composer).toHaveAttribute("data-selected-images", '["draft.png"]')
 	})
 	it.each([
 		["api_req_failed", "chat:retry.title"],

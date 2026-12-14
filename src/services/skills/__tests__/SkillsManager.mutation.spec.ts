@@ -175,6 +175,44 @@ describe("SkillsManager versioned file mutations", () => {
 		await disk.rm(root, { recursive: true, force: true })
 	})
 
+	it.each(["delete", "move"] as const)("refuses to %s a replacement at a discovered path", async (operation) => {
+		const file = path.join(host.home, ".alpha", "skills", "test-skill", "SKILL.md")
+		await disk.mkdir(path.dirname(file), { recursive: true })
+		await disk.writeFile(file, initialText.replace("mode: code\n", ""))
+		await manager.discoverSkills()
+		await disk.writeFile(file, externalText)
+
+		const mutation =
+			operation === "delete"
+				? manager.deleteSkill("test-skill", "global")
+				: manager.moveSkill("test-skill", "global", undefined, "code")
+		await expect(mutation).rejects.toThrow("skills:errors.edit_conflict")
+		expect(await disk.readFile(file, "utf-8")).toBe(externalText)
+	})
+
+	it("preserves a replacement directory even when the skill instructions are identical", async () => {
+		const directory = path.dirname(skillPath)
+		await disk.rename(directory, path.join(root, "original"))
+		await disk.mkdir(directory)
+		await disk.writeFile(skillPath, initialText)
+		const notes = path.join(directory, "notes.md")
+		await disk.writeFile(notes, "Personal notes")
+
+		await expect(manager.deleteSkill("test-skill", "project")).rejects.toThrow("skills:errors.edit_conflict")
+		expect(await disk.readFile(notes, "utf-8")).toBe("Personal notes")
+	})
+
+	it("rejects a deletion when discovery supersedes its selection during validation", async () => {
+		host.readFile.mockImplementationOnce(async (candidate: string, encoding: BufferEncoding) => {
+			const contents = await disk.readFile(candidate, encoding)
+			await manager.discoverSkills()
+			return contents
+		})
+
+		await expect(manager.deleteSkill("test-skill", "project")).rejects.toThrow("skills:errors.catalog_unavailable")
+		expect(await disk.readFile(skillPath, "utf-8")).toBe(initialText)
+	})
+
 	it("rejects an external instruction save injected after reading the original real file", async () => {
 		let injected = false
 		host.readFile.mockImplementation(async (candidate: string, encoding: BufferEncoding) => {

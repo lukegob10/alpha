@@ -2149,27 +2149,13 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			switch (alphaAsk) {
 				case "api_req_failed":
 				case "mistake_limit_reached":
-					// Only send text/images if they exist
-					if (trimmedInput || (images && images.length > 0)) {
-						vscode.postMessage({
-							type: "askResponse",
-							askMessageTs: getCurrentAskMessageTs(),
-							askResponse: "yesButtonClicked",
-							text: trimmedInput,
-							images: images,
-							...visibleTaskPayload,
-						})
-						// Clear input state after sending
-						setInputValue("")
-						setSelectedImages([])
-					} else {
-						vscode.postMessage({
-							type: "askResponse",
-							askMessageTs: getCurrentAskMessageTs(),
-							askResponse: "yesButtonClicked",
-							...visibleTaskPayload,
-						})
-					}
+					// Recovery consumes only the decision. Send owns the draft and its attachments.
+					vscode.postMessage({
+						type: "askResponse",
+						askMessageTs: getCurrentAskMessageTs(),
+						askResponse: "yesButtonClicked",
+						...visibleTaskPayload,
+					})
 					break
 				case "command":
 				case "tool":
@@ -2271,7 +2257,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			case "tool":
 			case "use_mcp_server":
 				if (toolApprovalRequest) {
-					const feedback = inputValue.trim()
+					const feedback = editingQueuedMessage ? undefined : inputValue.trim()
 					if (sendToolApprovalDecision("deny", feedback) && feedback) {
 						setInputValue("")
 					}
@@ -2311,6 +2297,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		setDidClickCancel,
 		isVisibleTaskFailedOrClosed,
 		toolApprovalRequest,
+		editingQueuedMessage,
 		inputValue,
 		sendToolApprovalDecision,
 	])
@@ -3519,6 +3506,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				<ChatRow
 					key={messageOrGroup.ts}
 					message={messageOrGroup}
+					activeAskTs={
+						!isReadPreview && messageOrGroup.ask === "auto_approval_max_req_reached"
+							? activeAskTs
+							: undefined
+					}
 					environment={chatRowEnvironment}
 					isExpanded={expandedRows[messageOrGroup.ts] || false}
 					disclosureState={disclosure.facets[messageOrGroup.ts]}
@@ -3565,6 +3557,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			isTurnActive,
 			isCompletedTaskResumePending,
 			isReadPreview,
+			activeAskTs,
 			showManagedAgentTree,
 			handleSuggestionClickInRow,
 			handleRequestUserInputSubmit,

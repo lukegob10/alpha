@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 
 import type { Task } from "../../task/Task"
+import { NativeToolCallParser } from "../../assistant-message/NativeToolCallParser"
 import { createAgentResponse } from "../../agent/AgentResponse"
 import { ToolScheduler, type ToolExecutionHost } from "../../agent/ToolScheduler"
 import { getNativeTools } from "../../prompts/tools/native-tools"
@@ -8,6 +9,59 @@ import { createTaskToolSurface } from "../TaskToolSurface"
 import { ToolRegistry } from "../ToolRegistry"
 
 describe("update_plan tool surface", () => {
+	it.each([
+		{ name: "update_plan", args: {} },
+		{ name: "update_plan", args: { explanation: "Starting" } },
+		{ name: "update_plan", args: { todos: "[ ] Wrong schema" } },
+		{ name: "update_plan", args: { plan: [], work_plan: null } },
+		{ name: "update_plan", args: { plan: [{ step: "Review", status: "pending", extra: true }] } },
+		{ name: "update_todo_list", args: { todos: 42 } },
+	] as const)("rejects malformed $name arguments $args before replacing the checklist", async ({ name, args }) => {
+		const encoded = JSON.stringify(args)
+		const log = vi.spyOn(console, "error").mockImplementation(() => undefined)
+		try {
+			NativeToolCallParser.startStreamingToolCall("bad-plan", name)
+			expect(NativeToolCallParser.processStreamingChunk("bad-plan", encoded)?.nativeArgs).toBeUndefined()
+			expect(NativeToolCallParser.finalizeStreamingToolCall("bad-plan")).toBeNull()
+		} finally {
+			log.mockRestore()
+		}
+		const original = [{ id: "pending", content: "Keep this step", status: "pending" }]
+		const task = {
+			taskId: "invalid-plan",
+			cwd: process.cwd(),
+			todoList: structuredClone(original),
+			providerRef: { deref: () => undefined },
+			updateWorkPlan: vi.fn(),
+			recordToolError: vi.fn(),
+		} as unknown as Task
+		const host: ToolExecutionHost = {
+			taskId: task.taskId,
+			cwd: task.cwd,
+			taskFacade: task,
+			userMessageContent: [],
+			askApproval: vi.fn(async () => ({ response: "yesButtonClicked" as const })),
+			say: vi.fn(),
+			recordToolUsage: vi.fn(),
+			pushToolResultToUserContent: (result) => {
+				host.userMessageContent.push(result)
+				return true
+			},
+		}
+		const outcome = await new ToolScheduler({
+			executionHost: host,
+			registry: new ToolRegistry(),
+			mode: "code",
+		}).run([{ type: "tool_call", id: "bad-plan", name, arguments: args }])
+		expect(task.todoList).toEqual(original)
+		expect(task.updateWorkPlan).not.toHaveBeenCalled()
+		expect(host.askApproval).not.toHaveBeenCalled()
+		expect(outcome.results).toMatchObject([
+			{ callId: "bad-plan", status: "error", failure: { reason: "invalid_arguments", effectsStarted: "no" } },
+		])
+		expect(host.userMessageContent).toMatchObject([{ tool_use_id: "bad-plan", is_error: true }])
+	})
+
 	it.each(["code", "architect"])(
 		"dispatches saved plan compatibility only through the %s action surface",
 		async (mode) => {
@@ -118,6 +172,11 @@ describe("update_plan tool surface", () => {
 			expect(task.todoList).toEqual([
 				expect.objectContaining({ content: "Preserve the saved transcript", status: "pending" }),
 			])
+			const cleared = await scheduler.run([
+				{ type: "tool_call", id: "clear-plan", name: "update_plan", arguments: { plan: [] } },
+			])
+			expect(cleared.results).toMatchObject([{ callId: "clear-plan", status: "success" }])
+			expect(task.todoList).toEqual([])
 		},
 	)
 })

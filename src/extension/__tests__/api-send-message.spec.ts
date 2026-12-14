@@ -113,6 +113,26 @@ describe("API - SendMessage Command", () => {
 		await expect(api.resumeTask("running-task")).rejects.toThrow("The requested task is no longer selected")
 	})
 
+	it("does not let a delayed sidebar focus redirect cancellation after a newer resume", async () => {
+		let releaseFocus!: () => void
+		vi.mocked(vscode.commands.executeCommand).mockImplementationOnce(
+			() => new Promise<void>((resolve) => (releaseFocus = resolve)),
+		)
+		const show = vi.fn(async (taskId: string) => {
+			vi.mocked(mockProvider.getCurrentTask).mockReturnValue({ taskId } as Task)
+			return true
+		})
+		const cancel = vi.fn()
+		Object.assign(mockProvider, { showTaskWithId: show, cancelTask: cancel })
+		const earlier = api.resumeTask("older")
+		await api.resumeTask("newer")
+		releaseFocus()
+		await expect(earlier).rejects.toThrow("The requested task is no longer selected")
+		await api.cancelCurrentTask()
+		expect(show).toHaveBeenCalledExactlyOnceWith("newer")
+		expect(cancel).toHaveBeenCalledExactlyOnceWith("newer")
+	})
+
 	it("routes current-task API operations to an opened editor and leaves the sidebar alone after close", async () => {
 		const sidebarTask = { taskId: "sidebar-task", submitUserMessage: vi.fn() } as unknown as Task
 		const editorTask = {
