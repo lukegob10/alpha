@@ -843,7 +843,7 @@
 		"@alpha-code/types": "workspace:^",
 		"@vscode/ripgrep": "^1.17.0",
 		"async-mutex": "^0.5.0",
-		"axios": "^1.20.0",
+		"axios": "^1.22.0",
 		"cheerio": "^1.0.0",
 		"chokidar": "^4.0.1",
 		"clone-deep": "^4.0.1",
