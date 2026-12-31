@@ -595,6 +595,14 @@ export const hostTestInventory = [
 		["apps/vscode-e2e/src/runTest.ts"],
 	),
 	...ownedTests(
+		["engineering-v2.test"],
+		"manual",
+		"packages/evals engineering benchmarks",
+		"Replays authored repairs in an isolated extension host for the opt-in benchmark:engineering comparison",
+		["scripted"],
+		["packages/evals/src/benchmark/engineeringCheck.ts"],
+	),
+	...ownedTests(
 		["task.test"],
 		"manual",
 		"apps/vscode-e2e task smoke",
