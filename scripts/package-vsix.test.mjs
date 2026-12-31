@@ -24,7 +24,7 @@ const releaseSha = "0123456789abcdef0123456789abcdef01234567"
 const releasePlatforms = [
 	{ os: "windows-latest", target: "win32-x64" },
 	{ os: "windows-11-arm", target: "win32-arm64" },
-	{ os: "macos-15", target: "darwin-arm64" },
+	{ os: "macos-26", target: "darwin-arm64" },
 	{ os: "macos-15-intel", target: "darwin-x64" },
 	{ os: "ubuntu-latest", target: "linux-x64" },
 	{ os: "ubuntu-24.04-arm", target: "linux-arm64" },

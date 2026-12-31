@@ -96,7 +96,7 @@ test("the matrix selects complete existing lanes, preserves native checks, and r
 			{
 				"win32-x64": "windows-latest",
 				"win32-arm64": "windows-11-arm",
-				"darwin-arm64": "macos-15",
+				"darwin-arm64": "macos-26",
 				"darwin-x64": "macos-15-intel",
 				"linux-x64": "ubuntu-latest",
 				"linux-arm64": "ubuntu-24.04-arm",

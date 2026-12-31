@@ -127,16 +127,15 @@ jobs:
             fail-fast: false
             max-parallel: 6
             matrix:
-                # Runner architectures verified on 2026-10-27:
+                # Runner architectures verified on 2026-12-31:
                 # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
                 include:
                     - os: windows-latest
                       target: win32-x64
                     - os: windows-11-arm
                       target: win32-arm64
-                    # macos-14 retires November 2; use GitHub's supported arm64 replacement.
-                    # https://github.blog/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/
-                    - os: macos-15
+                    # Keep Apple silicon on the same native ARM64 image as the platform checks.
+                    - os: macos-26
                       target: darwin-arm64
                     - os: macos-15-intel
                       target: darwin-x64
