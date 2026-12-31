@@ -873,6 +873,33 @@ describe("NativeToolCallParser", () => {
 		})
 
 		describe("search_files tool", () => {
+			it("preserves literal, glob and output options with strict-provider padding", () => {
+				const query = { path: ".", regex: "a(b", literal: true, file_pattern: "*.ts", output_mode: "count" }
+				const single = NativeToolCallParser.parseToolCall({
+					id: "single",
+					name: "search_files",
+					arguments: JSON.stringify({ ...query, queries: null }),
+				})
+				expect(single?.type === "tool_use" && single.nativeArgs).toEqual(query)
+				const batch = NativeToolCallParser.parseToolCall({
+					id: "batch",
+					name: "search_files",
+					arguments: JSON.stringify({ path: null, regex: null, queries: [query] }),
+				})
+				expect(batch?.type === "tool_use" && batch.nativeArgs).toEqual({ queries: [query] })
+			})
+
+			it("rejects a mixed request without silently selecting one branch", () => {
+				const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+				const result = NativeToolCallParser.parseToolCall({
+					id: "mixed",
+					name: "search_files",
+					arguments: JSON.stringify({ path: ".", regex: "first", queries: [{ path: ".", regex: "second" }] }),
+				})
+				errorSpy.mockRestore()
+				expect(result).toBeNull()
+			})
+
 			it("parses a bounded queries batch", () => {
 				const result = NativeToolCallParser.parseToolCall({
 					id: "search-batch",

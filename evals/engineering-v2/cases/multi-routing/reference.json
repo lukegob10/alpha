@@ -1,0 +1,17 @@
+[
+	{
+		"path": "src/pricing.js",
+		"before": "if (service === \"ground\") return weightCharge(grams)",
+		"after": "if (service === \"ground\") return weightCharge(grams)\n\tif (service === \"express\") return weightCharge(grams) + 450"
+	},
+	{
+		"path": "src/outbound.js",
+		"before": "[\"ground\", carriers.ground]",
+		"after": "[\"ground\", carriers.ground], [\"express\", carriers.priority]"
+	},
+	{
+		"path": "src/worker.js",
+		"before": "if (carrier === \"regional\") return \"ground\"",
+		"after": "if (carrier === \"regional\") return \"ground\"\n\tif (carrier === \"priority\") return \"express\""
+	}
+]

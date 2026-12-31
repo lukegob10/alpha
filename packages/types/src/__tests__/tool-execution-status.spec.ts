@@ -29,6 +29,7 @@ describe("replayable tool execution presentation", () => {
 
 	it.each([
 		{ ...identity, status: "started", serverName: "server", toolName: "tool" },
+		{ ...identity, status: "started", serverName: "server", toolName: "tool", progress: "Building" },
 		{ ...identity, status: "completed", response: "Result" },
 		{ ...identity, status: "error", error: "Server failed" },
 		{ ...identity, status: "cancelled" },
@@ -51,6 +52,8 @@ describe("replayable tool execution presentation", () => {
 	})
 
 	it("validates status and correlation fields on incoming events", () => {
+		const running = { ...identity, status: "started", serverName: "server", toolName: "tool" }
+		expect(mcpExecutionStatusSchema.safeParse({ ...running, progress: "x".repeat(513) }).success).toBe(false)
 		expect(commandExecutionStatusSchema.safeParse({ ...identity, status: "success" }).success).toBe(false)
 		expect(commandExecutionStatusSchema.safeParse({ ...identity, status: "exited", exitCode: "0" }).success).toBe(
 			false,

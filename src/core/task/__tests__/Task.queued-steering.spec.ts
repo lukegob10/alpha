@@ -22,6 +22,7 @@ function harness() {
 		didComplete: false,
 		isInitialized: true,
 		isTaskLoopActive: true,
+		steerMessageAwaitingPersistence: false,
 		alphaMessages: [],
 		apiConversationHistory: [],
 		messageQueueService: queue,
@@ -75,6 +76,70 @@ it.each(["command", "tool", "followup"] as const)(
 		expect(task["askResponse"]).toBeUndefined()
 	},
 )
+
+it("leaves a durable direct reply for the replacement when the task changes during its save", async () => {
+	const { task, queue } = harness()
+	let current = true
+	Object.assign(task, {
+		isCurrentApiConversationHistoryOwner: () => current,
+		resumeRequiresExplicitInput: true,
+		activeAsk: { type: "followup", ts: 100 },
+	})
+	const claim = vi.spyOn(queue, "claimMessage")
+	const add = queue.addMessageDurably.bind(queue)
+	vi.spyOn(queue, "addMessageDurably").mockImplementationOnce(async (...args) => {
+		const message = await add(...args)
+		current = false
+		return message
+	})
+	await task.submitUserMessage("New input", [], undefined, undefined, undefined, "receipt")
+	expect(claim).not.toHaveBeenCalled()
+	expect(task["resumeRequiresExplicitInput"]).toBe(true)
+	expect(queue.messages).toMatchObject([{ id: "receipt", text: "New input" }])
+})
+
+it("keeps a single stale receipt when the owner changes before a queued action runs", async () => {
+	const { task } = harness()
+	let current = true
+	Object.assign(task, { agentTurnId: "same-turn", isCurrentApiConversationHistoryOwner: () => current })
+	const admit = vi.fn(async () => undefined)
+	const pending = task.runQueuedSteerRequest("request", "same-turn", admit)
+	current = false
+	await expect(pending).resolves.toBe("stale_turn")
+	expect(task.runQueuedSteerRequest("request", "same-turn", admit)).toBe(pending)
+	expect(admit).not.toHaveBeenCalled()
+})
+
+it.each(["queued", "direct"] as const)("rejects delayed %s steering after a same-ID replacement", async (kind) => {
+	const { task, queue } = harness()
+	let current = true
+	Object.assign(task, { agentTurnId: "same-turn", isCurrentApiConversationHistoryOwner: () => current })
+	const input = queue.addMessage("Keep this message")!
+	const claim = vi.spyOn(queue, "claimMessage")
+	const pending =
+		kind === "queued"
+			? task.steerQueuedUserMessage(input.id, "same-turn")
+			: task.steerUserMessageDurably("New input", [], "fresh", "same-turn")
+	current = false
+	await expect(pending).rejects.toThrow("active turn changed")
+	expect(claim).not.toHaveBeenCalled()
+	expect(queue.messages).toEqual([input])
+	expect(task.hasPendingSteerMessage()).toBe(false)
+})
+
+it("interrupts only the controllers captured before synchronous abort listeners run", async () => {
+	const { task } = harness()
+	const step = new AbortController()
+	const request = new AbortController()
+	const successor = new AbortController()
+	Object.assign(task, { stepInterruptionController: step, currentRequestAbortController: request })
+	step.signal.addEventListener("abort", () => {
+		task.currentRequestAbortController = successor
+	})
+	await task.steerUserMessage("New direction")
+	expect(request.signal.aborted).toBe(true)
+	expect(successor.signal.aborted).toBe(false)
+})
 
 it("rejects queued steering for a previous turn before selecting its input", async () => {
 	const { task, queue } = harness()

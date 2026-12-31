@@ -1,0 +1,7 @@
+[
+	{
+		"path": "src/ledger.js",
+		"before": "const key = row.receipt",
+		"after": "const key = JSON.stringify([row.depot, row.receipt])"
+	}
+]

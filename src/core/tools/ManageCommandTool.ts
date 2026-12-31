@@ -1,16 +1,17 @@
 import { z } from "zod"
 import { t } from "../../i18n"
 import { BaseTool, type ToolCallbacks } from "./BaseTool"
-import type { Task } from "../task/Task"
+import type { CommandExecutionEvidence, Task } from "../task/Task"
 import { WorkspaceMutationCancelledError } from "../task/WorkspaceMutationGate"
 import { TerminalRegistry } from "../../integrations/terminal/TerminalRegistry"
 import type { AlphaTerminalProcess } from "../../integrations/terminal/types"
 import type { NativeToolArgs } from "../../shared/tools"
 import { MANAGE_COMMAND_MAX_TIMEOUT_MS, WRITE_STDIN_MIN_POLL_MS, WRITE_STDIN_QUIET_POLL_MS } from "./commandTimeouts"
-import { commandSessionRegistry } from "./CommandSessionRegistry"
+import { commandSessionRegistry, type CommandSession } from "./CommandSessionRegistry"
 import { readCommandOutputTool } from "./ReadCommandOutputTool"
 import type { CommandToolResult } from "@alpha-code/types"
 import { boundCommandToolResult, formatCommandToolResult, getCommandToolResultLimit } from "./BaseTool"
+import { withVerificationFeedback } from "./helpers/verificationFeedback"
 
 const paramsSchema = z.discriminatedUnion("action", [
 	z.object({
@@ -102,7 +103,7 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 				await readCommandOutputTool.execute(params, task, callbacks)
 				return
 			}
-			const evidence = () => {
+			const evidence = (): CommandExecutionEvidence | CommandSession["evictedOutcome"] => {
 				const current = task
 					.getCommandExecutionEvidence()
 					.find((item) => item.executionId === params.execution_id)
@@ -259,13 +260,25 @@ export class ManageCommandTool extends BaseTool<"manage_command"> {
 						commandResult = boundCommandToolResult(commandResult, getCommandToolResultLimit(callbacks))
 					}
 				}
-				if (callbacks.commandResultFormat === "codex" && commandResult && callbacks.pushCommandResult) {
-					callbacks.pushCommandResult(commandResult)
+				let projection = commandResult
+				if (
+					commandResult &&
+					completedProcessFailure &&
+					!physicallyRunning &&
+					params.action === "wait" &&
+					"command" in current
+				) {
+					projection = await withVerificationFeedback(commandResult, current, task.cwd, callbacks)
+					assertActive()
+					assertSessionCurrent?.()
+				}
+				if (callbacks.commandResultFormat === "codex" && projection && callbacks.pushCommandResult) {
+					callbacks.pushCommandResult(projection)
 				} else
 					callbacks.pushToolResult(
-						callbacks.commandResultFormat === "codex" && commandResult
+						callbacks.commandResultFormat === "codex" && projection
 							? formatCommandToolResult(
-									commandResult,
+									projection,
 									getCommandToolResultLimit(callbacks),
 									callbacks.toolCallId ?? current.executionId,
 								)

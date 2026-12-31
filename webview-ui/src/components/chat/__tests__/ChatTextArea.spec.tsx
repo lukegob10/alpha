@@ -319,7 +319,7 @@ describe("ChatTextArea", () => {
 			expect(screen.queryByRole("button", { name: "Draft actions" })).not.toBeInTheDocument()
 		})
 
-		it("puts context inside the composer and indexing below it while preserving pasted attachments", () => {
+		it("keeps context and pasted attachments inside the composer with keyboard help below", () => {
 			const { container } = render(
 				<ChatTextArea
 					{...defaultProps}
@@ -331,9 +331,9 @@ describe("ChatTextArea", () => {
 			expect(composer).toContainElement(screen.getByRole("button", { name: "Context usage" }))
 			expect(composer).toContainElement(screen.getByAltText("Attachment 1"))
 			expect(screen.queryByRole("button", { name: "Add images to message" })).not.toBeInTheDocument()
-			const indexing = screen.getByRole("button", { name: "Index ready" })
-			expect(container.querySelector(".chat-composer-utility")).toContainElement(indexing)
-			expect(composer).not.toContainElement(indexing)
+			const help = screen.getByText("@ context · Shift+Enter for a new line")
+			expect(help).toBeVisible()
+			expect(composer).not.toContainElement(help)
 		})
 	})
 

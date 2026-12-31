@@ -578,18 +578,9 @@
 		outline-offset: -1px;
 	}
 
-	.chat-composer-utility {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-		min-height: 24px;
-		margin-top: 4px;
-		padding-inline: 8px;
-	}
-
 	.chat-composer-help {
-		flex: 1;
+		margin-top: 4px;
+		padding: 4px 8px;
 		min-width: 0;
 		overflow: hidden;
 		color: var(--vscode-descriptionForeground);

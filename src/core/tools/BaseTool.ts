@@ -98,6 +98,8 @@ export interface ToolResultMetadata {
 
 export interface ToolCallbacks {
 	askApproval: AskApproval
+	/** Optional, non-interactive evidence under this step's captured workspace read grant. */
+	readRecoverySource?: (file: string, anchor: number | readonly string[]) => Promise<string | undefined>
 	/** Collaboration mode captured by the scheduler for this tool call. */
 	readonly stepMode?: string
 	/** Image input capability captured with this step's executable tool catalog. */
@@ -130,6 +132,8 @@ export interface ToolCallbacks {
 	mcpSource?: "global" | "project"
 	/** Read-only classification from the dynamic MCP tool catalog, absent for direct adapter callers. */
 	mcpReadOnly?: boolean
+	/** Captured with the executable MCP catalog, independent of server and model arguments. */
+	readonly mcpDirectCallMixedOutput?: boolean
 	resolveCommandTimeoutMs?: (requestedTimeoutMs: number | null | undefined, command: string) => number
 	/** Present only for exec_command and write_stdin model calls. */
 	commandResultMaxOutputTokens?: number

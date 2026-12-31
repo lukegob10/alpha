@@ -14,6 +14,7 @@ import {
 } from "../../task-persistence/agentNotifications"
 import { manageContext } from "../../context-management"
 import {
+	countContextTokens,
 	getEffectiveApiHistory,
 	hasToolCallResultIntegrity,
 	summarizeConversation,
@@ -100,6 +101,35 @@ function fixture() {
 const semantics = (messages: ApiMessage[]) => messages.map(({ role, content }) => ({ role, content }))
 
 describe("native compaction at the shared compactor", () => {
+	it.each([false, true])("keeps new input outside both compactors (local fallback=%s)", async (fallback) => {
+		const { options, handler, compact, createMessage, checkpoint } = fixture()
+		if (fallback) compact.mockRejectedValueOnce(new NativeCompactionUnavailableError())
+		const incoming: ApiMessage = {
+			role: "user",
+			input_origin: "human",
+			content: `<user_message>${"x".repeat(4_500)}Use 3750 ms.${"y".repeat(4_500)}</user_message>`,
+			ts: 5,
+		}
+		const result = await manageContext({
+			...options,
+			messages: [...options.messages, incoming],
+			totalTokens: 9_500,
+			contextWindow: 24_000,
+			maxTokens: 500,
+			autoCondenseContext: true,
+			autoCondenseContextPercent: 60,
+		})
+		expect(result.status).toBe("reduced")
+		expect(compact.mock.calls[0][1]).toEqual(options.messages)
+		expect(createMessage).toHaveBeenCalledTimes(fallback ? 1 : 0)
+		if (fallback) expect(JSON.stringify(createMessage.mock.calls[0][1])).not.toContain("3750 ms")
+		const active = getEffectiveApiHistory(JSON.parse(JSON.stringify(result.messages)))
+		expect(active).toHaveLength(2)
+		expect(active[0].native_compaction).toEqual(fallback ? undefined : checkpoint)
+		expect(active[1]).toEqual(incoming)
+		expect(result.newContextTokens).toBe(await countContextTokens(active, handler, options.systemPrompt))
+	})
+
 	it.each(["current", "legacy"])(
 		"keeps a %s waited final report once on cold reload until regular inference samples it",
 		async (format) => {

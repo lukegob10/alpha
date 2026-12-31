@@ -217,7 +217,14 @@ describe("native ticket batch deletion", () => {
 		expect(
 			createTaskToolSurface({ mode: "code", disabledTools: ["delete_tickets"] }).isCallable("delete_tickets"),
 		).toBe(false)
-		const caps = { execute: false, mutate: false, delegate: false, network: false, externalSideEffects: false }
+		const caps = {
+			read: true,
+			execute: false,
+			mutate: false,
+			delegate: false,
+			network: false,
+			externalSideEffects: false,
+		}
 		expect(getInheritedSubagentToolNames(["list_tickets", "delete_tickets"], caps, false)).toEqual(["list_tickets"])
 		expect(
 			getInheritedSubagentToolNames(["list_tickets", "delete_tickets"], { ...caps, mutate: true }, false),

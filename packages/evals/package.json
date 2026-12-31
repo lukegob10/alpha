@@ -10,6 +10,7 @@
 		"lint": "eslint src --ext=ts --max-warnings=0",
 		"check-types": "tsc --noEmit",
 		"benchmark:run-model": "dotenvx run -f .env.development .env.local -- tsx src/benchmark/cli.ts run-model",
+		"benchmark:engineering": "tsx src/benchmark/engineeringCheck.ts",
 		"benchmark:problem-solving-live": "tsx src/benchmark/problemSolvingLive.ts",
 		"benchmark:validate": "tsx src/benchmark/cli.ts validate",
 		"benchmark:author-check": "tsx src/benchmark/cli.ts author-check",

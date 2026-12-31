@@ -1,10 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
-
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
+import { describe, expect, it } from "vitest"
 
 import { createToolPolicySnapshot } from "../../agent/ToolPolicy"
 import { validateToolUse } from "../../tools/validateToolUse"

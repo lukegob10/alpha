@@ -474,6 +474,49 @@ function getVerbatimUserTextBlocks(message: ApiMessage): Anthropic.Messages.Text
 	)
 }
 
+/** The host persists input before sampling. Keep the unsampled batch in order, including
+ * following environment and mailbox records. Carried excerpts belong to an older summary. */
+export function pendingInputBatchStart(active: ApiMessage[]): number {
+	let start = active.length
+	for (let index = active.length - 1; index >= 0; index--) {
+		const entry = active[index]
+		if (
+			entry.role !== "user" ||
+			entry.isSummary ||
+			entry.isTruncationMarker ||
+			entry.condenseCopyParent ||
+			entry.condenseParent ||
+			entry.truncationParent
+		)
+			break
+		if (entry.input_origin === "agent" || entry.agent_message_id) continue
+		if (
+			entry.input_origin === "human" ||
+			entry.queued_message_ids?.length ||
+			getVerbatimUserTextBlocks(entry).length
+		)
+			start = index
+	}
+	return start
+}
+
+export function pendingUserInputStart(active: ApiMessage[]): number {
+	const start = pendingInputBatchStart(active)
+	// A queued correction can share a message with a terminal tool result. Never
+	// put the call into the summary while leaving only its receipt in the suffix.
+	if (
+		active
+			.slice(start)
+			.some(
+				({ content }) =>
+					Array.isArray(content) && content.some((block) => getToolResultId(block) !== undefined),
+			)
+	) {
+		return findLast(getLogicalStepStarts(active), (index) => index <= start) ?? 0
+	}
+	return start
+}
+
 function createVerbatimUserMessage(
 	source: ApiMessage,
 	textBlocks: Anthropic.Messages.TextBlockParam[],
@@ -783,6 +826,8 @@ export type SummarizeConversationOptions = {
 	alphaIgnoreController?: AlphaIgnoreController
 	/** Hard input budget, including system prompt, tools, summary and exact tail. */
 	maxContextTokens?: number
+	/** Pre-sampling only. Budget charged separately for the entire mandatory pending suffix. */
+	pendingInputTokens?: number
 	/** Exact recent working set; clamped to the available input budget. */
 	recentTailTokenBudget?: number
 	/** Shared token-counting budget/cache for this context-preparation operation. */
@@ -969,14 +1014,17 @@ export async function summarizeConversation(options: SummarizeConversationOption
 			"insufficient_history",
 		)
 	}
-	// Codex 2889d8e1 uses first-party V2 for its OpenAI default. Alpha's verified
-	// public capability consumes the whole canonical window. A saved nonempty
+	// Codex 2889d8e1 uses first-party V2 for its OpenAI default. A saved nonempty
 	// override (even the displayed default) keeps its existing text-summary meaning;
 	// previous-model recovery also uses text, without replaying an opaque checkpoint.
 	let nativeAttemptCost = 0
 	let compactAdmission: Promise<void> | undefined
 	const beforeCompact = () => (compactAdmission ??= Promise.resolve().then(() => options.beforeCompact?.()))
 	if (useNativeCompaction) {
+		const start =
+			options.pendingInputTokens === undefined ? activeMessages.length : pendingUserInputStart(activeMessages)
+		const prefix = start === activeMessages.length ? activeMessages : activeMessages.slice(0, start)
+		const pending = activeMessages.slice(start)
 		let cost = 0
 		const historyDigest = digestProviderTranscript(messages)
 		await beforeCompact()
@@ -987,7 +1035,7 @@ export async function summarizeConversation(options: SummarizeConversationOption
 		try {
 			signal?.throwIfAborted()
 			const checkpoint = snapshotNativeCompactionCheckpoint(
-				await nativeCompaction.compact(systemPrompt, activeMessages, {
+				await nativeCompaction.compact(systemPrompt, prefix, {
 					taskId,
 					...metadata,
 					observeUsage: (usage) => {
@@ -1030,7 +1078,7 @@ export async function summarizeConversation(options: SummarizeConversationOption
 				provider_state_scope: { ...nativeCompaction.scope },
 			}
 			const newContextTokens = await countContextTokens(
-				[marker],
+				[marker, ...pending],
 				apiHandler,
 				systemPrompt,
 				metadata,
@@ -1054,17 +1102,21 @@ export async function summarizeConversation(options: SummarizeConversationOption
 			) {
 				throw new NativeCompactionInvalidResultError()
 			}
-			const active = new Set(activeMessages.map(storedRecord))
+			const active = new Set(prefix.map(storedRecord))
+			const insertIndex = pending.length ? messages.indexOf(storedRecord(pending[0])) : messages.length
+			if (insertIndex < 0) {
+				return finish(
+					{ ...response, cost, error: t("common:errors.condense_failed"), status: "no_progress" },
+					"invalid_history",
+				)
+			}
+			const updated = messages.map((message) =>
+				active.has(message) && !message.condenseParent ? { ...message, condenseParent: condenseId } : message,
+			)
+			updated.splice(insertIndex, 0, marker)
 			return finish(
 				{
-					messages: [
-						...messages.map((message) =>
-							active.has(message) && !message.condenseParent
-								? { ...message, condenseParent: condenseId }
-								: message,
-						),
-						marker,
-					],
+					messages: updated,
 					summary: t("common:compaction.native_summary"),
 					cost,
 					condenseId,
@@ -1152,7 +1204,7 @@ ${commandBlocks}
 			"invalid_candidate_count",
 		)
 	}
-	const availableHistoryTokens = Math.max(0, maxContextTokens - fixedTokens)
+	const availableHistoryTokens = Math.max(0, maxContextTokens - fixedTokens - (options.pendingInputTokens ?? 0))
 	if (availableHistoryTokens === 0) {
 		if (canLeaveUnchanged) return unchanged()
 		return finish(
@@ -1165,9 +1217,13 @@ ${commandBlocks}
 	const tailBudget = Number.isFinite(requestedTailBudget)
 		? Math.max(0, Math.min(requestedTailBudget, availableHistoryTokens))
 		: 0
-	const minimumTailStart = getLogicalStepStarts(activeMessages).length === 1 && !options.forceCompaction ? 0 : 1
-	const tail = await selectRecentTail(activeMessages, apiHandler, tailBudget, minimumTailStart, signal, countContext)
-	diagnostic.tailTokens = tail.tokens
+	const sampled =
+		options.pendingInputTokens === undefined
+			? activeMessages
+			: activeMessages.slice(0, pendingUserInputStart(activeMessages))
+	const minimumTailStart = getLogicalStepStarts(sampled).length === 1 && !options.forceCompaction ? 0 : 1
+	const tail = await selectRecentTail(sampled, apiHandler, tailBudget, minimumTailStart, signal, countContext)
+	diagnostic.tailTokens = tail.tokens + (options.pendingInputTokens ?? 0)
 	diagnostic.tailMessages = activeMessages.length - tail.startIndex
 	if (!Number.isFinite(tail.tokens) || tail.tokens < 0) {
 		return finish(
@@ -1621,7 +1677,7 @@ ${commandBlocks}
 			condenseId,
 			status: "reduced",
 			targetContextTokens: maxContextTokens,
-			retainedTailTokens: tail.tokens,
+			retainedTailTokens: diagnostic.tailTokens,
 			retainedTailMessages: retainedMessages.length,
 			...(tail.newestStepTooLarge ? { tailFallback: "newest_step_exceeds_budget" as const } : {}),
 		},

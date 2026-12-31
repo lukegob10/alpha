@@ -106,7 +106,6 @@ export function applyModelToolCustomization(
  * @param mode - Current mode slug
  * @param customModes - Custom mode configurations
  * @param experiments - Experiment flags
- * @param codeIndexSearchAvailable - Captured codebase_search availability for the task workspace
  * @param settings - Additional settings for tool filtering (includes modelInfo for model-specific customization)
  * @param mcpHub - MCP hub for checking available resources
  * @returns Filtered array of tools allowed for the mode
@@ -116,7 +115,6 @@ export function filterNativeToolsForMode(
 	mode: string | undefined,
 	customModes: ModeConfig[] | undefined,
 	experiments: Record<string, boolean> | undefined,
-	codeIndexSearchAvailable?: boolean,
 	settings?: Record<string, any>,
 	mcpHub?: McpHub,
 ): OpenAI.Chat.ChatCompletionTool[] {
@@ -185,10 +183,6 @@ export function filterNativeToolsForMode(
 		] as const) {
 			allowedToolNames.delete(tool)
 		}
-	}
-
-	if (!codeIndexSearchAvailable) {
-		allowedToolNames.delete("codebase_search")
 	}
 
 	// Conditionally exclude update_plan if disabled in settings

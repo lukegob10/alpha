@@ -12,12 +12,6 @@ import { planModeSlug } from "../../../shared/modes"
 import { customToolRegistry } from "@alpha-code/core"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
-
 import { createAgentResponse, type AgentToolCall } from "../../agent/AgentResponse"
 import { ToolScheduler, type ToolExecutionHost } from "../../agent/ToolScheduler"
 import { createToolPolicySnapshot } from "../../agent/ToolPolicy"
@@ -454,6 +448,70 @@ describe("notified MCP catalog captures", () => {
 })
 
 describe("TaskToolCatalogCache", () => {
+	it.each(["code", planModeSlug])("binds additional context to the captured %s step", async (mode) => {
+		const { options } = fixture(0)
+		options.mode = mode
+		const name = "get_additional_context"
+		expect((await capture(options)).isCallable(name)).toBe(false)
+		const identity = { taskId: "catalog-fixture", instanceId: "instance-1" }
+		const snapshot = Object.freeze({
+			...identity,
+			workspace_files: "a.ts",
+			open_tabs: "b.ts",
+			visible_files: "c.ts",
+		})
+		options.additionalContext = snapshot
+		const first = await capture(options)
+		expect(first.isCallable(name)).toBe(true)
+		expect(await capture(options)).toBe(first)
+		const second = await capture({ ...options, additionalContext: { ...snapshot, open_tabs: "updated.ts" } })
+		for (const [surface, expected] of [
+			[first, "b.ts"],
+			[second, "updated.ts"],
+		] as const) {
+			const executionHost = host()
+			Object.assign(executionHost.taskFacade!, {
+				...identity,
+				taskKind: "primary",
+				markMemoryExternalContext: vi.fn(),
+			})
+			const { outcome } = await execute(surface, [call(name, { key: "open_tabs" })], { mode, executionHost })
+			expect(outcome.results[0].status).toBe("success")
+			expect(outcome.results[0].content).toContain(expected)
+		}
+		expect((await capture({ ...options, disabledTools: [name] })).isCallable(name)).toBe(false)
+		expect((await capture({ ...options, taskKind: "subagent" })).isCallable(name)).toBe(false)
+		expect((await capture({ ...options, diagnosticSession: true })).isCallable(name)).toBe(false)
+	})
+
+	it("retains an additional context declaration for restricted replay without making it executable", async () => {
+		const { options } = fixture(0)
+		const name = "get_additional_context"
+		const replay = await capture({
+			...options,
+			includeAllToolsWithRestrictions: true,
+			discoveryHistory: [
+				{ role: "assistant", content: [{ type: "tool_use", id: "past", name, input: { key: "open_tabs" } }] },
+				{ role: "user", content: [{ type: "tool_result", tool_use_id: "past", content: "a.ts" }] },
+			],
+		})
+		expect(replay.schemas.some((tool) => tool.type === "function" && tool.function.name === name)).toBe(true)
+		expect(replay.isCallable(name)).toBe(false)
+	})
+
+	it("keeps the MCP output selection on the issuing step when settings change", async () => {
+		const { options } = fixture(1)
+		const original = await capture(options)
+		options.mcpDirectCallMixedOutput = true
+		const enabled = await capture(options)
+		expect(enabled).not.toBe(original)
+		const handler = vi.spyOn(useMcpToolTool, "handle").mockImplementation(async (_task, _block, callbacks) => {
+			callbacks.pushToolResult("done")
+		})
+		for (const surface of [original, enabled]) await execute(surface, [call(target, { query: "test" })])
+		expect(handler.mock.calls.map(([, , callbacks]) => callbacks.mcpDirectCallMixedOutput)).toEqual([false, true])
+	})
+
 	it.each([0, 12])("retains captured memory authority through a cached catalog with %i MCP tools", async (count) => {
 		const { options } = fixture(count)
 		options.memoryToolsEnabled = true

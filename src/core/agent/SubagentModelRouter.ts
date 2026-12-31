@@ -162,7 +162,7 @@ const falseByDefaultIdentityFlags = new Set([
 ])
 
 const capturedProfileIdentity = (configuration: ProviderSettings): unknown => {
-	// The provider's own schema excludes unrelated providers/indexing credentials.
+	// The provider's own schema excludes credentials from other providers.
 	// Model and task preferences may legitimately differ from the saved profile.
 	const parsed = providerSettingsSchemaDiscriminated.safeParse(snapshotProviderSettings(configuration))
 	if (!parsed.success) return undefined

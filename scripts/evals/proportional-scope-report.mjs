@@ -10,7 +10,6 @@ const toolCategories = new Map([
 	["read_file", "read"],
 	["list_files", "read"],
 	["search_files", "search"],
-	["codebase_search", "search"],
 	["apply_diff", "mutation"],
 	["apply_patch", "mutation"],
 	["edit", "mutation"],

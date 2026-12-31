@@ -3,12 +3,12 @@ import type OpenAI from "openai"
 import accessMcpResource from "./access_mcp_resource"
 import { mcpResourceTools } from "./mcp_resources"
 import readDiagnosticEvidence from "./read_diagnostic_evidence"
+import getAdditionalContext from "./get_additional_context"
 import applyPatch from "./apply_patch"
 import edit from "./edit"
 import navigateCode from "./navigate_code"
 import requestUserInput from "./request_user_input"
 import requestUserInputAsync from "./request_user_input_async"
-import codebaseSearch from "./codebase_search"
 import { createExecCommandTool } from "./execute_command"
 import { browserTools } from "./browser"
 import listFiles from "./list_files"
@@ -45,6 +45,7 @@ export interface NativeToolsOptions {
 	diagnosticSession?: boolean
 	/** Captured, opt-in root-task authority to access the host-local memory namespace. */
 	memoryToolsEnabled?: boolean
+	includeAdditionalContext?: boolean
 	/** Whether the model supports image processing (default: false) */
 	supportsImages?: boolean
 	/** Browser tools currently registered by VS Code. Omit to include the full catalog (primarily for tests). */
@@ -77,7 +78,7 @@ export interface NativeToolsOptions {
 
 /** Schemas kept only for decoding and dispatching tool calls saved by older tasks. */
 export function getLegacyFileToolSchemas(options: Pick<NativeToolsOptions, "supportsImages"> = {}) {
-	return [listFiles, createReadFileTool({ supportsImages: options.supportsImages }), searchFiles]
+	return [listFiles, createReadFileTool({ supportsImages: options.supportsImages })]
 }
 
 /**
@@ -117,6 +118,7 @@ export function getNativeTools(options: NativeToolsOptions = {}): OpenAI.Chat.Ch
 
 	return [
 		...ticketTools,
+		...(taskKind === "primary" && options.includeAdditionalContext ? [getAdditionalContext] : []),
 		...(memoryToolsEnabled && taskKind === "primary" && crossTaskRole !== "child"
 			? memoryTools.filter((tool) => !planMode || tool.function.name !== "memories_add_ad_hoc_note")
 			: []),
@@ -127,8 +129,8 @@ export function getNativeTools(options: NativeToolsOptions = {}): OpenAI.Chat.Ch
 		...(includeLegacyMcpResource ? [accessMcpResource] : []),
 		applyPatch,
 		...(options.includeExactEdit ? [edit] : []),
+		searchFiles,
 		navigateCode,
-		codebaseSearch,
 		...(includeRequestUserInput ? [requestUserInput] : []),
 		...(includeRequestUserInputAsync && taskKind === "primary" ? [requestUserInputAsync] : []),
 		createExecCommandTool(planMode),

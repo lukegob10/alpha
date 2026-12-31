@@ -1,12 +1,6 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import type { ModelInfo } from "@alpha-code/types"
-
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
 
 import type { AlphaProvider } from "../../webview/AlphaProvider"
 import type { ApiMessage } from "../../task-persistence/apiMessages"

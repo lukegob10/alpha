@@ -10,6 +10,8 @@ import {
 	getLogicalStepStarts,
 	hasToolCallResultIntegrity,
 	MAX_PRESERVED_USER_MESSAGE_TOKENS,
+	pendingInputBatchStart,
+	pendingUserInputStart,
 	selectRecentTail,
 	selectVerbatimUserMessages,
 	summarizeConversation,
@@ -120,7 +122,7 @@ async function truncateToTokenBudget(
 	const eligibleStarts = starts.filter((start) => start > firstStepEnd)
 	const minimumTailStart =
 		eligibleStarts.filter((start) => start <= requestedStart).at(-1) ?? eligibleStarts[0] ?? active.length
-	const newestStepStart = starts[starts.length - 1]
+	const newestStepStart = Math.min(starts[starts.length - 1], pendingUserInputStart(active))
 	const newestStep = active.slice(newestStepStart)
 	const newestTokens = await countHistoryTokens(newestStep, apiHandler, operation)
 	if (!Number.isFinite(newestTokens) || newestTokens < 0) {
@@ -164,7 +166,7 @@ async function truncateToTokenBudget(
 	if (!Number.isFinite(tail.tokens) || tail.tokens < 0) {
 		return { ...unchanged, tokens: Number.NaN, status: "no_progress" }
 	}
-	if (tail.startIndex === active.length || tail.startIndex <= firstStepEnd) return unchanged
+	if (tail.startIndex > newestStepStart || tail.startIndex <= firstStepEnd) return unchanged
 	// Codex 007add6a normalizes orphan outputs for requests. Tag the saved originals
 	// so rewind can also restore mixed records whose provider-visible content was filtered.
 	const hidden = new Set(
@@ -249,6 +251,17 @@ export function willManageContext({
 				prefillContextTokens,
 			)
 		: prevContextTokens > allowedTokens
+}
+
+/** Mail and attachments can follow queued input before the provider samples the batch. */
+export function getContextManagementInput(messages: ApiMessage[]): ApiMessage["content"] | undefined {
+	const last = messages.at(-1)
+	if (last?.role !== "user" || messages.at(-2)?.role !== "user") return last?.content
+	const start = pendingInputBatchStart(messages)
+	if (start >= messages.length - 1) return last.content
+	return messages
+		.slice(start)
+		.flatMap(({ content }) => (typeof content === "string" ? [{ type: "text" as const, text: content }] : content))
 }
 
 /** A safe text ceiling can rule out compaction without waiting for a provider tokenizer. */
@@ -357,6 +370,8 @@ export type ContextManagementOptions = {
 }
 
 export type ContextManagementResult = SummarizeResponse & {
+	/** The pending prompt can exceed the soft threshold, never the hard input limit. */
+	pendingInputResumeLimit?: number
 	prevContextTokens: number
 	truncationId?: string
 	messagesRemoved?: number
@@ -462,9 +477,8 @@ export async function manageContext({
 			operation,
 		)
 	} else {
-		// Estimate tokens for the last message (which is always a user message).
 		const lastMessageTokens = await getContextManagementLastMessageTokens(
-			messages[messages.length - 1]?.content,
+			getContextManagementInput(messages),
 			{
 				totalTokens,
 				contextWindow,
@@ -507,11 +521,40 @@ export async function manageContext({
 			const fixedTokens = await countContextTokens([], apiHandler, systemPrompt, metadata, operation)
 			if (!Number.isFinite(fixedTokens) || fixedTokens < 0)
 				return { messages, summary: "", cost, prevContextTokens, status: "no_progress" }
+			// Codex 78fb2490 budgets new input before summarizing the previous conversation.
+			// Alpha has already committed that input for crash recovery. Reserve it in
+			// place so its text, attachments and queue receipts survive exactly once.
+			const active = getEffectiveApiHistory(messages, apiHandler.nativeCompaction?.scope ?? null)
+			const pendingStart = pendingUserInputStart(active)
+			const pendingInputTokens =
+				pendingStart < active.length
+					? await countHistoryTokens(active.slice(pendingStart), apiHandler, operation)
+					: undefined
+			if (pendingInputTokens !== undefined && (!Number.isFinite(pendingInputTokens) || pendingInputTokens < 0))
+				return { messages, summary: "", cost, prevContextTokens, status: "no_progress" }
+			const mandatoryTokens = fixedTokens + (pendingInputTokens ?? 0)
+			if (pendingInputTokens !== undefined && (pendingStart === 0 || mandatoryTokens >= allowedTokens)) {
+				const fits =
+					!forceCompaction &&
+					pendingStart === 0 &&
+					mandatoryTokens <= allowedTokens &&
+					hasToolCallResultIntegrity(active)
+				return {
+					messages,
+					summary: "",
+					cost,
+					prevContextTokens: pendingStart === 0 ? mandatoryTokens : prevContextTokens,
+					...(fits ? { newContextTokens: mandatoryTokens, pendingInputResumeLimit: allowedTokens } : {}),
+					status: fits ? "unchanged" : "exhausted",
+					targetContextTokens: allowedTokens,
+				}
+			}
+			const inputLimit = Math.min(allowedTokens, compactionInputLimit + (pendingInputTokens ?? 0))
 			targetContextTokens = getCompactionTargetTokens({
 				contextWindow,
 				reservedTokens,
-				triggerTokens: compactionInputLimit,
-				fixedTokens,
+				triggerTokens: inputLimit,
+				fixedTokens: mandatoryTokens,
 			})
 			// Attempt to intelligently condense the context
 			const result = await summarizeConversation({
@@ -529,6 +572,7 @@ export async function manageContext({
 				cwd,
 				alphaIgnoreController,
 				maxContextTokens: targetContextTokens,
+				pendingInputTokens,
 				recentTailTokenBudget,
 				countContext: operation,
 				forceCompaction,
@@ -546,9 +590,14 @@ export async function manageContext({
 			if (
 				result.status === "unchanged" &&
 				!forceCompaction &&
-				(result.newContextTokens ?? Infinity) < compactionInputLimit
+				(result.newContextTokens ?? Infinity) < inputLimit
 			) {
-				return { ...result, prevContextTokens, targetContextTokens }
+				return {
+					...result,
+					prevContextTokens,
+					targetContextTokens,
+					...(pendingInputTokens !== undefined ? { pendingInputResumeLimit: allowedTokens } : {}),
+				}
 			}
 			if (result.error) {
 				// Preserve a fitting history when summarization fails for reasons
@@ -610,6 +659,7 @@ export async function manageContext({
 					return {
 						...result,
 						prevContextTokens,
+						...(inputLimit > compactionInputLimit ? { pendingInputResumeLimit: inputLimit - 1 } : {}),
 						status: progress.status,
 						targetContextTokens,
 						reductionPercent: progress.reductionPercent,

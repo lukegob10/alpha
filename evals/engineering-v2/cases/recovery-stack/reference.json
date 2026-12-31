@@ -1,0 +1,17 @@
+[
+	{
+		"path": "src/address.js",
+		"before": "const text = value.trim()",
+		"after": "const text = typeof value === \"string\" ? value.trim() : \"\""
+	},
+	{
+		"path": "src/address.js",
+		"before": "requiredText(row.country,",
+		"after": "requiredText(row.destination?.country ?? row.country,"
+	},
+	{
+		"path": "src/address.js",
+		"before": "requiredText(row.postal,",
+		"after": "requiredText(row.destination?.postalCode ?? row.postal,"
+	}
+]

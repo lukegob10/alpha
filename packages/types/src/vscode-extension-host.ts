@@ -82,7 +82,6 @@ import type { ToolApprovalDecision } from "./tool-approval.js"
 import type { TaskApprovalModeUpdate, TaskApprovalModeUpdateResult } from "./task-approval-mode.js"
 import type { ApprovalMode } from "./approval-mode.js"
 import type { SearchFilesOutputMode, SearchFilesQueryResult } from "./tool-params.js"
-import type { CodebaseIndexEmbedderProvider } from "./codebase-index.js"
 import type {
 	CreateScheduledTaskPayload,
 	ScheduledTask,
@@ -545,11 +544,6 @@ export interface ExtensionMessage {
 		| "vsCodeSetting"
 		| "condenseTaskContextStarted"
 		| "condenseTaskContextResponse"
-		| "indexingStatusUpdate"
-		| "indexCleared"
-		| "codebaseIndexConfig"
-		| "codeIndexSettingsSaved"
-		| "codeIndexSecretStatus"
 		| "showDeleteMessageDialog"
 		| "showEditMessageDialog"
 		| "commands"
@@ -673,8 +667,6 @@ export interface ExtensionMessage {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	values?: Record<string, any>
 	requestId?: string
-	/** The host selected this index status for the active native workspace. */
-	codeIndexWorkspaceSelected?: boolean
 	/** Task-scoped queue/steer acceptance result. */
 	chatCommandResult?: ChatCommandResult
 	/** Fresh task activity metadata attached to incremental transcript messages. */
@@ -825,8 +817,6 @@ export type ExtensionState = Pick<
 	| "customSupportPrompts"
 	| "customCondensingPrompt"
 	| "memorySettings"
-	| "codebaseIndexConfig"
-	| "codebaseIndexModels"
 	| "profileThresholds"
 	| "includeDiagnosticMessages"
 	| "maxDiagnosticMessages"
@@ -1064,7 +1054,6 @@ interface WebviewMessageBase {
 		| "checkpointDiff"
 		| "checkpointRestore"
 		| "deleteMcpServer"
-		| "codebaseIndexEnabled"
 		| "searchFiles"
 		| "searchTickets"
 		| "openTicket"
@@ -1073,14 +1062,6 @@ interface WebviewMessageBase {
 		| "hasOpenedModeSelector"
 		| "lockApiConfigAcrossModes"
 		| "condenseTaskContextRequest"
-		| "requestIndexingStatus"
-		| "startIndexing"
-		| "stopIndexing"
-		| "clearIndexData"
-		| "indexingStatusUpdate"
-		| "indexCleared"
-		| "toggleWorkspaceIndexing"
-		| "setAutoEnableDefault"
 		| "focusPanelRequest"
 		| "openExternal"
 		| "switchTab"
@@ -1090,8 +1071,6 @@ interface WebviewMessageBase {
 		| "importModeResult"
 		| "checkRulesDirectory"
 		| "checkRulesDirectoryResult"
-		| "saveCodeIndexSettingsAtomic"
-		| "requestCodeIndexSecretStatus"
 		| "requestCommands"
 		| "insertTextIntoTextarea"
 		| "queueMessage"
@@ -1225,8 +1204,6 @@ interface WebviewMessageBase {
 	/** Target mode slugs for updateSkillModes */
 	newSkillModeSlugs?: string[] // For updateSkillModes (new mode restrictions)
 	requestId?: string
-	/** The workspace shown by the index control that initiated the operation. */
-	codeIndexWorkspacePath?: string
 	ids?: string[]
 	terminalOperation?: "continue" | "abort"
 	terminalOperationExecutionId?: string
@@ -1243,34 +1220,6 @@ interface WebviewMessageBase {
 	checkOnly?: boolean // For deleteCustomMode check
 	upsellId?: string // For dismissUpsell
 	list?: string[] // For dismissedUpsells response
-	codeIndexSettings?: {
-		// Global state settings
-		codebaseIndexEnabled: boolean
-		codebaseIndexVectorStoreProvider?: "qdrant" | "lancedb"
-		codebaseIndexLocalIndexPath?: string
-		codebaseIndexQdrantUrl: string
-		codebaseIndexEmbedderProvider: CodebaseIndexEmbedderProvider
-		codebaseIndexEmbedderModelId: string
-		codebaseIndexEmbedderModelDimension?: number
-		codebaseIndexVertexProjectId?: string
-		codebaseIndexVertexRegion?: string
-		codebaseIndexVertexKeyFile?: string
-		codebaseIndexSearchMaxResults?: number
-		codebaseIndexSearchMinScore?: number
-		codebaseIndexEmbeddingRateLimitEnabled?: boolean
-		codebaseIndexEmbeddingRateLimitSeconds?: number
-
-		codeIndexQdrantApiKey?: string
-		codebaseIndexVertexJsonCredentials?: string
-		codebaseIndexGeminiApiKey?: string
-		codebaseIndexOpenAiApiKey?: string
-		codebaseIndexOpenAiCompatibleApiKey?: string
-		codebaseIndexOpenRouterApiKey?: string
-		codebaseIndexBedrockApiKey?: string
-		codebaseIndexOpenAiCompatibleBaseUrl?: string
-		codebaseIndexBedrockRegion?: string
-		codebaseIndexBedrockProfile?: string
-	}
 	updatedSettings?: AlphaCodeSettings
 	settingsSave?: SettingsSaveRequest
 	/** Task configuration applied via `createTask()`. */
@@ -1381,21 +1330,9 @@ export const checkoutRestorePayloadSchema = z.object({
 
 export type CheckpointRestorePayload = z.infer<typeof checkoutRestorePayloadSchema>
 
-export interface IndexingStatusPayload {
-	state: "Standby" | "Indexing" | "Indexed" | "Error" | "Stopping"
-	message: string
-}
-
-export interface IndexClearedPayload {
-	success: boolean
-	error?: string
-}
-
 export type WebViewMessagePayload =
 	| CheckpointDiffPayload
 	| CheckpointRestorePayload
-	| IndexingStatusPayload
-	| IndexClearedPayload
 	| UpdateTodoListPayload
 	| EditQueuedMessagePayload
 	| ReorderQueuedMessagePayload
@@ -1437,22 +1374,6 @@ export const openDiffPayloadSchema = z.union([
 		patch: z.object({ path: z.string().min(1).max(4_096), content: z.string() }),
 	}),
 ])
-export interface IndexingStatus {
-	systemStatus: string
-	message?: string
-	processedItems: number
-	totalItems: number
-	currentItemUnit?: string
-	workspacePath?: string
-	workspaceEnabled?: boolean
-	autoEnableDefault?: boolean
-}
-
-export interface IndexingStatusUpdateMessage {
-	type: "indexingStatusUpdate"
-	codeIndexWorkspaceSelected?: boolean
-	values: IndexingStatus
-}
 
 export interface LanguageModelChatSelector {
 	vendor?: string
@@ -1468,7 +1389,6 @@ export interface AlphaSayTool {
 		| "editedExistingFile"
 		| "appliedDiff"
 		| "newFileCreated"
-		| "codebaseSearch"
 		| "readFile"
 		| "readCommandOutput"
 		| "listFilesTopLevel"
@@ -1516,7 +1436,6 @@ export interface AlphaSayTool {
 	additionalFileCount?: number // Number of additional files in the same read_file request
 	lineNumber?: number
 	startLine?: number // Starting line for read_file operations (for navigation on click)
-	query?: string
 	batchFiles?: Array<{
 		path: string
 		lineSnippet: string

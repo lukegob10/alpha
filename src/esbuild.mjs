@@ -5,10 +5,8 @@ import { createRequire } from "module"
 import { fileURLToPath } from "url"
 import process from "node:process"
 import * as console from "node:console"
-import { createHash } from "node:crypto"
 
 import { copyPaths, copyWasms, copyLocales, setupLocaleWatcher } from "@alpha-code/build"
-import { resolveLanceDbNativeDependencies } from "./lancedb-native.mjs"
 import { defaultPdfRuntimePlugin } from "./pdf-default-runtime.mjs"
 import {
 	captureExtensionBuildSource,
@@ -133,76 +131,6 @@ async function removeDirWithRetries(dirPath, retries = 5, retryDelayMs = 200) {
 	}
 }
 
-async function cleanDistDir(distDir) {
-	try {
-		await removeDirWithRetries(distDir)
-		return
-	} catch (error) {
-		const lockedLanceDbBinding = path.join(distDir, "lancedb.win32-x64-msvc.node")
-
-		if (process.platform !== "win32" || error?.code !== "EPERM" || !fs.existsSync(lockedLanceDbBinding)) {
-			throw error
-		}
-
-		console.warn(`[extension] Reusing locked LanceDB native binding: ${lockedLanceDbBinding}`)
-
-		const entries = await fs.promises.readdir(distDir)
-		await Promise.all(
-			entries
-				.filter((entry) => entry !== path.basename(lockedLanceDbBinding))
-				.map((entry) => fs.promises.rm(path.join(distDir, entry), { recursive: true, force: true })),
-		)
-	}
-}
-
-async function copyLanceDbNativeBindings(distDir, nativeBindings) {
-	if (nativeBindings.length === 0) {
-		return
-	}
-
-	const fileHash = async (file) => {
-		const hash = createHash("sha256")
-		for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
-		return hash.digest("hex")
-	}
-
-	fs.mkdirSync(distDir, { recursive: true })
-	for (const nativeBinding of nativeBindings) {
-		const target = path.join(distDir, path.basename(nativeBinding))
-		try {
-			fs.copyFileSync(nativeBinding, target)
-		} catch (error) {
-			if (
-				process.platform === "win32" &&
-				(error?.code === "EBUSY" || error?.code === "EPERM") &&
-				fs.existsSync(target)
-			) {
-				// A running host can hold an older dependency at the same native filename.
-				let identical
-				try {
-					identical = (await fileHash(nativeBinding)) === (await fileHash(target))
-				} catch (verificationError) {
-					throw new Error(
-						"Cannot verify the locked LanceDB native binding. Close Alpha Extension Development Hosts and retry the build.",
-						{ cause: verificationError },
-					)
-				}
-				if (!identical) {
-					throw new Error(
-						"The locked LanceDB native binding does not match the installed dependency. Close Alpha Extension Development Hosts and retry the build.",
-						{ cause: error },
-					)
-				}
-				console.warn(`[copyLanceDbNativeBindings] Reusing locked native binding at ${target}`)
-				continue
-			}
-
-			throw error
-		}
-		console.log(`[copyLanceDbNativeBindings] Copied ${nativeBinding} to ${target}`)
-	}
-}
-
 async function main() {
 	const name = "extension"
 	const production = process.argv.includes("--production")
@@ -237,12 +165,10 @@ async function main() {
 		}
 	}
 	const provenanceInputs = provenanceSource ? createExtensionBuildInputCapture(repositoryRoot) : null
-	// Resolve before cleaning outputs. Externalization and copied runtime bindings must share one inventory.
-	const lanceDbNative = resolveLanceDbNativeDependencies(undefined, process.env.ALPHA_VSIX_TARGET)
 
 	if (fs.existsSync(distDir)) {
 		console.log(`[${name}] Cleaning dist directory: ${distDir}`)
-		await cleanDistDir(distDir)
+		await removeDirWithRetries(distDir)
 	}
 
 	/**
@@ -283,13 +209,10 @@ async function main() {
 			},
 		},
 		{
-			name: "copyLanceDbNativeBindings",
+			name: "copyBundledRipgrepDependencies",
 			setup(build) {
-				build.onEnd(async (result) => {
-					if (result.errors.length === 0) {
-						await copyLanceDbNativeBindings(distDir, lanceDbNative.bindings)
-						copyBundledRipgrepDependencies(distDir)
-					}
+				build.onEnd((result) => {
+					if (result.errors.length === 0) copyBundledRipgrepDependencies(distDir)
 				})
 			},
 		},
@@ -323,7 +246,7 @@ async function main() {
 		// global-agent must be external because it dynamically patches Node.js http/https modules
 		// which breaks when bundled. It needs access to the actual Node.js module instances.
 		// undici must be bundled because our VSIX is packaged with `--no-dependencies`.
-		external: ["vscode", "esbuild", "global-agent", ...lanceDbNative.packages],
+		external: ["vscode", "esbuild", "global-agent"],
 	}
 
 	/**

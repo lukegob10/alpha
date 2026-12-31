@@ -1,4 +1,3 @@
-import { codebaseIndexConfigSchema, codebaseIndexProviderSchema } from "@alpha-code/types"
 import { safeWriteJson } from "../../utils/safeWriteJson"
 import * as path from "path"
 import * as os from "os"
@@ -91,7 +90,6 @@ import { getSkillCommands } from "../../services/skills/skillInvocation"
 import { t } from "../../i18n"
 import { Package } from "../../shared/package"
 
-import { CodeIndexManager } from "../../services/code-index/manager"
 import { openFile } from "../../integrations/misc/open-file"
 import { openDiff } from "../../integrations/editor/openDiff"
 import { openHtmlDocumentLink } from "./html-document"
@@ -203,11 +201,6 @@ export const webviewMessageHandler = async (
 		memorySettingsTask?: Task | null
 		approvalTarget?: { task: Task | undefined }
 		workspaceNavigation?: { cwd: string }
-		codeIndexTarget?: {
-			manager?: CodeIndexManager
-			isAvailable: () => boolean
-			isSelected: () => boolean
-		}
 	},
 ) => {
 	// Utility functions provided for concise get/update of global state via contextProxy API.
@@ -217,13 +210,6 @@ export const webviewMessageHandler = async (
 
 	const getCurrentCwd = () => {
 		return provider.getCurrentTask()?.cwd || provider.cwd
-	}
-	const codeIndexTarget = options?.codeIndexTarget
-	const getCodeIndexManager = () => (codeIndexTarget?.isAvailable() ? codeIndexTarget.manager : undefined)
-	const postCodeIndexStatus = async (manager: CodeIndexManager) => {
-		if (codeIndexTarget?.isSelected()) {
-			await provider.postMessageToWebview({ type: "indexingStatusUpdate", values: manager.getCurrentStatus() })
-		}
 	}
 
 	const getMcpManagementTarget = (serverName = message.serverName) => {
@@ -2797,314 +2783,6 @@ export const webviewMessageHandler = async (
 				})
 			}
 			break
-		case "saveCodeIndexSettingsAtomic": {
-			if (!message.codeIndexSettings) {
-				break
-			}
-
-			const parsedSettings = codebaseIndexConfigSchema
-				.merge(codebaseIndexProviderSchema)
-				.safeParse(message.codeIndexSettings)
-			if (!parsedSettings.success) {
-				await provider.postMessageToWebview({
-					type: "codeIndexSettingsSaved",
-					success: false,
-					error: "Invalid code indexing configuration.",
-				})
-				break
-			}
-			const settings = parsedSettings.data
-			try {
-				const currentCodeIndexManager = provider.getCurrentWorkspaceCodeIndexManager()
-				const indexManagers = new Set(CodeIndexManager.getAllInstances())
-				if (currentCodeIndexManager) indexManagers.add(currentCodeIndexManager)
-				const currentConfig = { ...(getGlobalState("codebaseIndexConfig") || {}) }
-
-				for (const field of [
-					"codebaseIndexVertexGatewayBaseUrl",
-					"codebaseIndexVertexGatewayCaBundlePath",
-					"codebaseIndexVertexGatewayHelixCommand",
-					"codebaseIndexVertexGatewayTokenRefreshMinutes",
-					"codebaseIndexVertexGatewayModelRoutingMap",
-				] as const)
-					delete currentConfig[field]
-				// Save global state settings atomically
-				const globalStateConfig = {
-					...currentConfig,
-					codebaseIndexEnabled: settings.codebaseIndexEnabled,
-					codebaseIndexVectorStoreProvider: settings.codebaseIndexVectorStoreProvider,
-					codebaseIndexLocalIndexPath: settings.codebaseIndexLocalIndexPath,
-					codebaseIndexQdrantUrl: settings.codebaseIndexQdrantUrl,
-					codebaseIndexEmbedderProvider: settings.codebaseIndexEmbedderProvider,
-					codebaseIndexEmbedderModelId: settings.codebaseIndexEmbedderModelId,
-					codebaseIndexEmbedderModelDimension: settings.codebaseIndexEmbedderModelDimension,
-					codebaseIndexVertexProjectId: settings.codebaseIndexVertexProjectId,
-					codebaseIndexVertexRegion: settings.codebaseIndexVertexRegion,
-					codebaseIndexVertexKeyFile: settings.codebaseIndexVertexKeyFile,
-					codebaseIndexOpenAiCompatibleBaseUrl: settings.codebaseIndexOpenAiCompatibleBaseUrl,
-					codebaseIndexBedrockRegion: settings.codebaseIndexBedrockRegion,
-					codebaseIndexBedrockProfile: settings.codebaseIndexBedrockProfile,
-					codebaseIndexSearchMaxResults: settings.codebaseIndexSearchMaxResults,
-					codebaseIndexSearchMinScore: settings.codebaseIndexSearchMinScore,
-					codebaseIndexEmbeddingRateLimitEnabled: settings.codebaseIndexEmbeddingRateLimitEnabled,
-					codebaseIndexEmbeddingRateLimitSeconds: settings.codebaseIndexEmbeddingRateLimitSeconds,
-				}
-
-				// Save global state first
-				await updateGlobalState("codebaseIndexConfig", globalStateConfig)
-				if (!settings.codebaseIndexEnabled && !getGlobalState("codebaseIndexConfig")?.codebaseIndexEnabled) {
-					for (const manager of indexManagers) manager.stopIndexing()
-				}
-
-				// Save secrets directly using context proxy
-				if (settings.codeIndexQdrantApiKey !== undefined) {
-					await provider.contextProxy.storeSecret("codeIndexQdrantApiKey", settings.codeIndexQdrantApiKey)
-				}
-				if (settings.codebaseIndexVertexJsonCredentials !== undefined) {
-					await provider.contextProxy.storeSecret(
-						"codebaseIndexVertexJsonCredentials",
-						settings.codebaseIndexVertexJsonCredentials,
-					)
-				}
-				if (settings.codebaseIndexGeminiApiKey !== undefined) {
-					await provider.contextProxy.storeSecret(
-						"codebaseIndexGeminiApiKey",
-						settings.codebaseIndexGeminiApiKey,
-					)
-				}
-
-				if (settings.codebaseIndexOpenAiApiKey !== undefined)
-					await provider.contextProxy.storeSecret(
-						"codebaseIndexOpenAiApiKey",
-						settings.codebaseIndexOpenAiApiKey,
-					)
-				if (settings.codebaseIndexOpenAiCompatibleApiKey !== undefined)
-					await provider.contextProxy.storeSecret(
-						"codebaseIndexOpenAiCompatibleApiKey",
-						settings.codebaseIndexOpenAiCompatibleApiKey,
-					)
-				if (settings.codebaseIndexOpenRouterApiKey !== undefined)
-					await provider.contextProxy.storeSecret(
-						"codebaseIndexOpenRouterApiKey",
-						settings.codebaseIndexOpenRouterApiKey,
-					)
-				if (settings.codebaseIndexBedrockApiKey !== undefined)
-					await provider.contextProxy.storeSecret(
-						"codebaseIndexBedrockApiKey",
-						settings.codebaseIndexBedrockApiKey,
-					)
-				if (settings.codebaseIndexEnabled && indexManagers.size) {
-					await provider.contextProxy.refreshSecrets()
-				}
-				// Send success response first - settings are saved regardless of validation
-				await provider.postMessageToWebview({
-					type: "codeIndexSettingsSaved",
-					success: true,
-					settings: globalStateConfig,
-				})
-
-				// Update webview state
-				await provider.postStateToWebview()
-
-				// Reconcile every manager against the same global settings, including a cold selected root.
-				for (const manager of indexManagers) {
-					try {
-						await manager.handleSettingsChange(provider.contextProxy, { refreshSecrets: false })
-					} catch (error) {
-						provider.log(
-							`Code index settings validation failed: ${error instanceof Error ? error.message : String(error)}`,
-						)
-					}
-				}
-
-				const selectedManager = provider.getCurrentWorkspaceCodeIndexManager()
-				if (selectedManager) {
-					await provider.postMessageToWebview({
-						type: "indexingStatusUpdate",
-						values: selectedManager.getCurrentStatus(),
-					})
-				} else {
-					// No workspace open - send error status
-					provider.log("Cannot save code index settings: No workspace folder open")
-					await provider.postMessageToWebview({
-						type: "indexingStatusUpdate",
-						values: {
-							systemStatus: "Error",
-							message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
-							processedItems: 0,
-							totalItems: 0,
-							currentItemUnit: "items",
-						},
-					})
-				}
-			} catch (error) {
-				provider.log(`Error saving code index settings: ${error.message || error}`)
-				await provider.postMessageToWebview({
-					type: "codeIndexSettingsSaved",
-					success: false,
-					error: error.message || "Failed to save settings",
-				})
-			}
-			break
-		}
-
-		case "requestIndexingStatus": {
-			if (!codeIndexTarget?.isSelected()) return
-			await provider.postMessageToWebview({
-				type: "indexingStatusUpdate",
-				codeIndexWorkspaceSelected: true,
-				values: getCodeIndexManager()?.getCurrentStatus() ?? {
-					systemStatus: "Standby",
-					message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
-					processedItems: 0,
-					totalItems: 0,
-					currentItemUnit: "items",
-				},
-			})
-			break
-		}
-		case "requestCodeIndexSecretStatus": {
-			// Check if secrets are set using the VSCode context directly for async access
-			const hasQdrantApiKey = !!(await provider.context.secrets.get("codeIndexQdrantApiKey"))
-			const hasVertexJsonCredentials = !!(await provider.context.secrets.get(
-				"codebaseIndexVertexJsonCredentials",
-			))
-			const hasGeminiApiKey = !!(await provider.context.secrets.get("codebaseIndexGeminiApiKey"))
-
-			const hasOpenAiApiKey = !!(await provider.context.secrets.get("codebaseIndexOpenAiApiKey"))
-			const hasOpenAiCompatibleApiKey = !!(await provider.context.secrets.get(
-				"codebaseIndexOpenAiCompatibleApiKey",
-			))
-			const hasOpenRouterApiKey = !!(await provider.context.secrets.get("codebaseIndexOpenRouterApiKey"))
-			const hasBedrockApiKey = !!(await provider.context.secrets.get("codebaseIndexBedrockApiKey"))
-			provider.postMessageToWebview({
-				type: "codeIndexSecretStatus",
-				values: {
-					hasQdrantApiKey,
-					hasVertexJsonCredentials,
-					hasGeminiApiKey,
-					hasOpenAiApiKey,
-					hasOpenAiCompatibleApiKey,
-					hasOpenRouterApiKey,
-					hasBedrockApiKey,
-				},
-			})
-			break
-		}
-		case "startIndexing": {
-			const manager = getCodeIndexManager()
-			if (!manager) return
-			try {
-				// "Start Indexing" implicitly enables the workspace
-				await manager.setWorkspaceEnabled(true)
-				if (!codeIndexTarget?.isAvailable()) return
-				// Load persisted settings before reading readiness, including newly added workspaces.
-				await manager.initialize(provider.contextProxy)
-
-				if (codeIndexTarget.isAvailable() && manager.isFeatureEnabled && manager.isInitialized) {
-					const currentState = manager.state
-					if (currentState === "Standby" || currentState === "Error") {
-						manager.startIndexing()
-					}
-				}
-			} catch (error) {
-				provider.log(`Error starting indexing: ${error instanceof Error ? error.message : String(error)}`)
-			} finally {
-				await postCodeIndexStatus(manager)
-			}
-			break
-		}
-		case "stopIndexing": {
-			const manager = getCodeIndexManager()
-			if (!manager) return
-			try {
-				manager.stopIndexing()
-				await postCodeIndexStatus(manager)
-			} catch (error) {
-				provider.log(`Error stopping indexing: ${error instanceof Error ? error.message : String(error)}`)
-			}
-			break
-		}
-		case "toggleWorkspaceIndexing": {
-			const manager = getCodeIndexManager()
-			if (!manager || typeof message.bool !== "boolean") return
-			try {
-				const enabled = message.bool
-				await manager.setWorkspaceEnabled(enabled)
-				if (!codeIndexTarget?.isAvailable()) return
-				if (enabled) {
-					await manager.initialize(provider.contextProxy)
-					if (codeIndexTarget.isAvailable() && manager.isFeatureEnabled && manager.isInitialized) {
-						manager.startIndexing()
-					}
-				} else {
-					manager.stopIndexing()
-				}
-			} catch (error) {
-				provider.log(
-					`Error toggling workspace indexing: ${error instanceof Error ? error.message : String(error)}`,
-				)
-			} finally {
-				await postCodeIndexStatus(manager)
-			}
-			break
-		}
-		case "setAutoEnableDefault": {
-			try {
-				const manager = provider.getCurrentWorkspaceCodeIndexManager()
-				if (!manager) {
-					provider.log("Cannot set auto-enable default: No workspace folder open")
-					return
-				}
-				// Capture prior state for every manager before persisting the global change
-				const allManagers = CodeIndexManager.getAllInstances()
-				const priorStates = new Map(allManagers.map((m) => [m, m.isWorkspaceEnabled]))
-				await manager.setAutoEnableDefault(message.bool ?? true)
-				// Apply stop/start to every affected manager
-				for (const m of allManagers) {
-					const wasEnabled = priorStates.get(m)!
-					const isNowEnabled = m.isWorkspaceEnabled
-					if (wasEnabled && !isNowEnabled) {
-						m.stopIndexing()
-					} else if (!wasEnabled && isNowEnabled && m.isFeatureEnabled && m.isFeatureConfigured) {
-						await m.initialize(provider.contextProxy)
-						m.startIndexing()
-					}
-				}
-				provider.postMessageToWebview({
-					type: "indexingStatusUpdate",
-					values: manager.getCurrentStatus(),
-				})
-			} catch (error) {
-				provider.log(
-					`Error setting auto-enable default: ${error instanceof Error ? error.message : String(error)}`,
-				)
-			}
-			break
-		}
-		case "clearIndexData": {
-			const manager = getCodeIndexManager()
-			const acknowledge = async (values: { success: boolean; error?: string }) => {
-				if (!options?.isCurrentWebview?.() || (manager && !codeIndexTarget?.isAvailable())) return
-				await provider.postMessageToWebview({
-					type: "indexCleared",
-					requestId: message.requestId,
-					values: { ...values, workspacePath: message.codeIndexWorkspacePath },
-				})
-			}
-			if (!manager) {
-				await acknowledge({ success: false, error: t("embeddings:orchestrator.indexingRequiresWorkspace") })
-				return
-			}
-			try {
-				await manager.clearIndexData()
-				await acknowledge({ success: true })
-			} catch (error) {
-				provider.log(`Error clearing index data: ${error instanceof Error ? error.message : String(error)}`)
-				await acknowledge({ success: false, error: error instanceof Error ? error.message : String(error) })
-			}
-			break
-		}
 		case "switchTab": {
 			if (message.tab) {
 				await provider.postMessageToWebview({
@@ -4044,15 +3722,12 @@ export const webviewMessageHandler = async (
 			// Currently unhandled:
 			//
 			// "currentApiConfigName" |
-			// "codebaseIndexEnabled" |
 			// "systemPrompt" |
 			// "exportModeResult" |
 			// "importModeResult" |
 			// "checkRulesDirectoryResult" |
 			// "browserConnectionResult" |
 			// "vsCodeSetting" |
-			// "indexingStatusUpdate" |
-			// "indexCleared" |
 			// "shareTaskSuccess" |
 			// "playSound" |
 			// "draggedImages" |

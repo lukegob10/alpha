@@ -1,0 +1,22 @@
+[
+	{
+		"path": "src/packages/protocol/event.js",
+		"before": "return { version: 1, type: \"completed\", id: job.id }",
+		"after": "const event = { version: 1, type: \"completed\", id: job.id }\n\tif (Number.isSafeInteger(job.elapsedMs) && job.elapsedMs >= 0) event.elapsedMs = job.elapsedMs\n\treturn event"
+	},
+	{
+		"path": "src/packages/protocol/wire.js",
+		"before": "return { id: value.id }",
+		"after": "const event = { id: value.id }\n\tif (Number.isSafeInteger(value.elapsedMs) && value.elapsedMs >= 0) event.elapsedMs = value.elapsedMs\n\treturn event"
+	},
+	{
+		"path": "src/packages/console/timeline.js",
+		"before": "return \"Finished \" + event.id",
+		"after": "return \"Finished \" + event.id + (event.elapsedMs === undefined ? \"\" : \" (\" + event.elapsedMs + \" ms)\")"
+	},
+	{
+		"path": "src/packages/metrics/latency.js",
+		"before": "const events = messages.map(readCompletion)",
+		"after": "const events = messages.map(readCompletion).filter((event) => event.elapsedMs !== undefined)"
+	}
+]

@@ -1,7 +1,7 @@
 import * as assert from "assert"
 import { randomUUID } from "node:crypto"
-import { readFile, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { basename, join } from "node:path"
 import * as vscode from "vscode"
 
 import {
@@ -21,6 +21,7 @@ import {
 	FeatureScriptedAI,
 } from "../scenarios/featureWorkflowFixture"
 import { withBoundedFixtureCleanup } from "./proportional-context-support"
+import { assertOwnedTestWorkspace } from "../testProfile"
 
 suite("Alpha Extension", function () {
 	setDefaultSuiteTimeout(this)
@@ -132,6 +133,82 @@ suite("Alpha Extension", function () {
 		])
 	})
 
+	test("search_files observes external edits and excludes .alphaignore matches in single and batch searches", async () => {
+		const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+		assert.ok(workspace)
+		await assertOwnedTestWorkspace(workspace, process.env.ALPHA_E2E_PROFILE_DIR)
+		const api = globalThis.api
+		const configuration = api.getConfiguration()
+		const host = (
+			api as unknown as { sidebarProvider: { getLiveTask(id: string): { didComplete: boolean } | undefined } }
+		).sidebarProvider
+		const directory = await mkdtemp(join(workspace, "alpha-grep-"))
+		const path = basename(directory)
+		const ignore = join(workspace, ".alphaignore")
+		let ownsIgnore = false
+		const literal = { path, regex: "review(", literal: true }
+		const model: FeatureScriptedAI = new FeatureScriptedAI(async ({ ordinal, messages }) => {
+			if (ordinal === 1) return { name: "search_files", arguments: literal }
+			const result = assertFeatureToolResult(messages, `${model.id}-${ordinal - 1}`, { error: false })
+			assert.ok(typeof result.content === "string")
+			assert.doesNotMatch(result.content, /private\.ts|hiddenValue/)
+			if (ordinal === 2) {
+				assert.match(result.content, /before\.ts/)
+				assert.match(result.content, /originalValue/)
+				assert.doesNotMatch(result.content, /after\.ts/)
+				// Keep each file's byte length constant, including the previous non-match.
+				await writeFile(join(directory, "before.ts"), "ignore(originalValue)\n")
+				await writeFile(join(directory, "after.ts"), "review(updatedValue)\n")
+				return {
+					name: "search_files",
+					arguments: { queries: [literal, { path, regex: "\\bcheck\\d+", output_mode: "files" }] },
+				}
+			}
+			assert.match(result.content, /after\.ts/)
+			assert.match(result.content, /updatedValue/)
+			assert.doesNotMatch(result.content, /before\.ts|originalValue/)
+			assert.match(result.content, /validation\.ts/)
+			return undefined
+		})
+		await withBoundedFixtureCleanup(async () => {
+			await writeFile(ignore, `${path}/private.ts\n`, { flag: "wx" })
+			ownsIgnore = true
+			await writeFile(join(directory, "before.ts"), "review(originalValue)\n")
+			await writeFile(join(directory, "after.ts"), "ignore(updatedValue)\n")
+			await writeFile(join(directory, "validation.ts"), "check42()\n")
+			await writeFile(join(directory, "private.ts"), "review(hiddenValue)\ncheck42()\n")
+			const id = await api.startNewTask({
+				text: "Locate review calls, then check again alongside numbered validation calls.",
+				presentationModelCalls: false,
+				configuration: {
+					...configuration,
+					apiProvider: "fake-ai",
+					fakeAi: model,
+					mode: "code",
+					approvalMode: "auto",
+					autoApprovalEnabled: true,
+					alwaysAllowReadOnly: true,
+					enableCheckpoints: false,
+					requestDelaySeconds: 0,
+				},
+			})
+			await waitFor(
+				() => {
+					model.assertHealthy()
+					return host.getLiveTask(id)?.didComplete === true
+				},
+				{ timeout: 30_000, description: "native search task" },
+			)
+			assert.equal(model.requests.length, 3)
+		}, [
+			() => api.clearCurrentTask(),
+			() => model.dispose(),
+			() => api.setConfiguration(configuration),
+			() => ownsIgnore && rm(ignore),
+			() => rm(directory, { recursive: true, force: true }),
+		])
+	})
+
 	test("resolves definitions and references through a real task and VS Code language providers", async () => {
 		const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
 		assert.ok(workspace)
@@ -207,6 +284,200 @@ suite("Alpha Extension", function () {
 			await api.setConfiguration(configuration)
 			await rm(fixture, { force: true })
 		}
+	})
+
+	test("connects search coordinates to implementations, symbols and callers without exposing ignored targets", async () => {
+		const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+		assert.ok(workspace)
+		await assertOwnedTestWorkspace(workspace, process.env.ALPHA_E2E_PROFILE_DIR)
+		const api = globalThis.api
+		const configuration = api.getConfiguration()
+		const host = (
+			api as unknown as { sidebarProvider: { getLiveTask(id: string): { didComplete: boolean } | undefined } }
+		).sidebarProvider
+		const directory = await mkdtemp(join(workspace, "alpha-nav-"))
+		const folder = basename(directory)
+		const ignore = join(workspace, ".alphaignore")
+		let ownsIgnore = false
+		const caller = vscode.Uri.file(join(directory, "caller.navtest"))
+		const target = vscode.Uri.file(join(directory, "target.navtest"))
+		const hidden = vscode.Uri.file(join(directory, "private.navtest"))
+		const selector = { scheme: "file", pattern: `**/${folder}/*.navtest` }
+		const name = "alphaNavTarget"
+		const kind = vscode.SymbolKind.Function
+		const usage = `  🚀 ${name}()`
+		const declaration = `fn ${name}() {}`
+		const range = new vscode.Range(0, 0, 0, declaration.length)
+		const selection = new vscode.Range(0, 3, 0, 3 + name.length)
+		const targetPath = `${folder}/target.navtest`
+		const owner = { path: targetPath, line: 1, column: selection.start.character + 1 }
+		const providers: vscode.Disposable[] = []
+		let implementations = 0
+		function assertLocation(content: string, expected: typeof owner) {
+			const result: unknown = JSON.parse(content)
+			assert.ok(result && typeof result === "object" && "locations" in result && Array.isArray(result.locations))
+			assert.ok("truncated" in result && result.truncated === false)
+			assert.equal(result.locations.length, 1)
+			const location: unknown = result.locations[0]
+			assert.ok(
+				location &&
+					typeof location === "object" &&
+					"path" in location &&
+					"line" in location &&
+					"column" in location,
+			)
+			assert.deepStrictEqual({ path: location.path, line: location.line, column: location.column }, expected)
+			return location
+		}
+		const model: FeatureScriptedAI = new FeatureScriptedAI(({ ordinal, messages }) => {
+			if (ordinal === 1) {
+				return {
+					name: "search_files",
+					arguments: { path: folder, regex: name, literal: true, file_pattern: "caller.navtest" },
+				}
+			}
+			const receipt = assertFeatureToolResult(messages, `${model.id}-${ordinal - 1}`, { error: ordinal === 4 })
+			assert.ok(typeof receipt.content === "string")
+			assert.doesNotMatch(receipt.content, /private\.navtest|hiddenValue/)
+			if (ordinal === 2) {
+				const match = /^([^:\n]+):(\d+):(\d+): /m.exec(receipt.content)
+				assert.ok(match)
+				const hit = { path: match[1], line: Number(match[2]), column: Number(match[3]) }
+				assert.deepStrictEqual(hit, {
+					path: `${folder}/caller.navtest`,
+					line: 2,
+					column: usage.indexOf(name) + 1,
+				})
+				return {
+					name: "navigate_code",
+					arguments: { operation: "implementation", ...hit, expected_text: name, preview: true },
+				}
+			}
+			if (ordinal === 3) {
+				const location = assertLocation(receipt.content, owner)
+				assert.ok(
+					"preview" in location &&
+						typeof location.preview === "string" &&
+						location.preview.includes(declaration),
+				)
+				return {
+					name: "navigate_code",
+					arguments: { operation: "implementation", ...owner, expected_text: "renamed" },
+				}
+			}
+			if (ordinal === 4) {
+				assert.equal(implementations, 1, "A stale symbol must fail before provider dispatch")
+				return {
+					name: "navigate_code",
+					arguments: { operation: "document_symbols", path: targetPath, query: name },
+				}
+			}
+			if (ordinal === 5 || ordinal === 6) {
+				const location = assertLocation(receipt.content, owner)
+				assert.ok("name" in location && location.name === name)
+				return {
+					name: "navigate_code",
+					arguments:
+						ordinal === 5
+							? { operation: "workspace_symbols", path: ".", query: name }
+							: { operation: "incoming_calls", ...owner, expected_text: name },
+				}
+			}
+			const entry = assertLocation(receipt.content, { path: `${folder}/caller.navtest`, line: 1, column: 4 })
+			assert.ok("name" in entry && entry.name === "entry")
+			return undefined
+		})
+		await withBoundedFixtureCleanup(async () => {
+			await writeFile(ignore, `${folder}/private.navtest\n`, { flag: "wx" })
+			ownsIgnore = true
+			await writeFile(caller.fsPath, `fn entry() {\n${usage}\n}\n`)
+			await writeFile(target.fsPath, declaration)
+			await writeFile(hidden.fsPath, `${declaration} // hiddenValue`)
+			providers.push(
+				vscode.languages.registerImplementationProvider(selector, {
+					provideImplementation(document, position) {
+						implementations++
+						assert.equal(basename(document.uri.fsPath), "caller.navtest")
+						assert.ok(position.isEqual(new vscode.Position(1, usage.indexOf(name))))
+						return [new vscode.Location(hidden, selection), new vscode.Location(target, selection)]
+					},
+				}),
+			)
+			providers.push(
+				vscode.languages.registerDocumentSymbolProvider(selector, {
+					provideDocumentSymbols() {
+						return [new vscode.DocumentSymbol(name, "", kind, range, selection)]
+					},
+				}),
+			)
+			providers.push(
+				vscode.languages.registerWorkspaceSymbolProvider({
+					provideWorkspaceSymbols(query) {
+						if (query !== name) return []
+						return [hidden, target].map((uri) => {
+							const location = new vscode.Location(uri, selection)
+							return new vscode.SymbolInformation(name, kind, "", location)
+						})
+					},
+				}),
+			)
+			providers.push(
+				vscode.languages.registerCallHierarchyProvider(selector, {
+					prepareCallHierarchy(document, position) {
+						assert.equal(basename(document.uri.fsPath), "target.navtest")
+						assert.ok(position.isEqual(selection.start))
+						return new vscode.CallHierarchyItem(kind, name, "", target, range, selection)
+					},
+					provideCallHierarchyIncomingCalls() {
+						const entry = new vscode.CallHierarchyItem(
+							kind,
+							"entry",
+							"",
+							caller,
+							new vscode.Range(0, 0, 2, 1),
+							new vscode.Range(0, 3, 0, 8),
+						)
+						const start = usage.indexOf(name)
+						return [
+							new vscode.CallHierarchyIncomingCall(entry, [
+								new vscode.Range(1, start, 1, start + name.length),
+							]),
+						]
+					},
+					provideCallHierarchyOutgoingCalls: () => [],
+				}),
+			)
+			const id = await api.startNewTask({
+				text: "Find the caller, resolve the implementation and inspect its symbols and incoming calls.",
+				presentationModelCalls: false,
+				configuration: {
+					...configuration,
+					apiProvider: "fake-ai",
+					fakeAi: model,
+					mode: "code",
+					approvalMode: "auto",
+					autoApprovalEnabled: true,
+					alwaysAllowReadOnly: true,
+					enableCheckpoints: false,
+					requestDelaySeconds: 0,
+				},
+			})
+			await waitFor(
+				() => {
+					model.assertHealthy()
+					return host.getLiveTask(id)?.didComplete === true
+				},
+				{ timeout: 30_000, description: "connected navigation task" },
+			)
+			assert.equal(model.requests.length, 7)
+		}, [
+			() => api.clearCurrentTask(),
+			() => model.dispose(),
+			() => vscode.Disposable.from(...providers).dispose(),
+			() => api.setConfiguration(configuration),
+			() => ownsIgnore && rm(ignore),
+			() => rm(directory, { recursive: true, force: true }),
+		])
 	})
 
 	test("saves interleaved assistant text as one completed row", async () => {

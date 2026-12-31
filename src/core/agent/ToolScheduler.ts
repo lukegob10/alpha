@@ -13,7 +13,7 @@ import {
 import { createPersistentCommandPrefixAmendment } from "../auto-approval/commandApprovalAmendment"
 import { assessCommandPaths } from "../auto-approval/commandPathScope"
 
-import { toolApprovalDecisionSchema, toolApprovalRequestSchema } from "@alpha-code/types"
+import { SEARCH_FILES_INPUT_LIMITS, toolApprovalDecisionSchema, toolApprovalRequestSchema } from "@alpha-code/types"
 import type { AlphaAsk, AlphaSay, ModeConfig, ToolProgressStatus } from "@alpha-code/types"
 import type { ToolApprovalDecision, ToolApprovalRequest } from "@alpha-code/types"
 
@@ -32,6 +32,7 @@ import {
 	type ToolFailureMetadata,
 } from "../tools/ToolFailure"
 import { getImageOutputPaths } from "../tools/imageOutputPaths"
+import { recoverySourceReader } from "../tools/helpers/recoverySource"
 import { extractApplyPatchCommand, rebaseApplyPatchPaths } from "../tools/apply-patch/invocation"
 import { resolvePathWithExistingAncestor } from "../tools/pathSafety"
 import {
@@ -760,6 +761,9 @@ function getPathArguments(toolName: string, argumentsValue: Record<string, unkno
 		)
 	}
 	if (toolName === "search_files" && Array.isArray(argumentsValue.queries)) {
+		if (argumentsValue.queries.length > SEARCH_FILES_INPUT_LIMITS.queries) {
+			throw new Error(`search_files accepts at most ${SEARCH_FILES_INPUT_LIMITS.queries} queries.`)
+		}
 		candidates.push(
 			...argumentsValue.queries.map((entry) => (entry && typeof entry === "object" ? entry.path : undefined)),
 		)
@@ -783,7 +787,6 @@ function getPathArguments(toolName: string, argumentsValue: Record<string, unkno
 const OUTSIDE_WORKSPACE_TOOLS = new Set([
 	"read_file",
 	"list_files",
-	"search_files",
 	"write_to_file",
 	"apply_diff",
 	"apply_patch",
@@ -3160,6 +3163,13 @@ export class ToolScheduler {
 
 		const callbacks: ToolCallbacks = {
 			stepMode: this.options.mode,
+			readRecoverySource: recoverySourceReader(
+				approvalToolName,
+				this.toolTask,
+				this.options.policy,
+				this.options.readGrant,
+				toolSignal,
+			),
 			askApproval: async (...args: Parameters<ToolCallbacks["askApproval"]>) => {
 				const approval = await requestApproval(args, "boolean")
 				const approved = approval?.response === "yesButtonClicked"

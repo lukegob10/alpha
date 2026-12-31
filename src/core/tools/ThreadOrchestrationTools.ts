@@ -298,10 +298,14 @@ async function dispatch(
 		}
 		case "read_thread": {
 			const args = threadToolParamsSchemas.read_thread.parse(params)
+			const target = args.threadId ?? task.taskId
+			if (args.query !== undefined && target !== task.taskId)
+				throw new Error("History search is limited to the calling thread")
 			return provider.readIndependentThread(
 				task,
-				args.threadId,
+				target,
 				{
+					...(args.query !== undefined && { query: args.query }),
 					cursor: args.cursor,
 					turnLimit: args.turnLimit ?? 1,
 					includeOutputs: args.includeOutputs ?? false,

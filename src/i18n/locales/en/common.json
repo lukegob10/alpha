@@ -167,6 +167,8 @@
 		"delete_custom_mode_with_rules": "Are you sure you want to delete this {scope} mode?\n\nThis will also delete the associated rules folder at:\n{rulesFolderPath}"
 	},
 	"errors": {
+		"vertexGatewayRemoved": "Custom Vertex connections are no longer supported. Configure standard Google Cloud credentials in a new provider profile.",
+		"vertexInvalidCredentials": "Vertex credentials JSON must contain a valid Google Cloud credential object.",
 		"custom_tools_disabled": "Enable custom tools and save settings before loading them.",
 		"completion_evidence_read_timeout": "Completion evidence could not be read within 30 seconds. Resume after the existing operation settles.",
 		"completion_evidence_changed_repeatedly": "Completion evidence kept changing during the final check. Resume after the existing operations settle.",

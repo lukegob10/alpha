@@ -11,7 +11,8 @@ import {
 	type ProblemSolvingFailureClass,
 	type ProblemSolvingPromptVariant,
 } from "./problemSolvingCampaign"
-import { loadProblemSolvingSet, type ProblemSolvingTask } from "./problemSolving"
+import type { ProblemSolvingTask } from "./problemSolving"
+import { loadCampaignSet, type ProblemSolvingSuite } from "./engineering"
 
 type JsonRecord = Record<string, unknown>
 type Outcome = "passed" | "failed" | "blocked" | "cancelled" | "unknown"
@@ -98,6 +99,7 @@ export interface ProblemSolvingAttemptDiagnosis {
 
 export interface ProblemSolvingDiagnosis {
 	schemaVersion: 1
+	suite?: ProblemSolvingSuite
 	reportKind: "alpha-problem-solving-diagnosis"
 	generatedAt: string
 	run: {
@@ -547,8 +549,19 @@ export async function diagnoseProblemSolvingCampaign(input: {
 	const campaign = await readJson(reportPath)
 	if (!campaign || !Array.isArray(campaign.attempts))
 		throw new Error("Campaign report must contain an attempts array")
-	const manifest = await loadProblemSolvingSet(path.resolve(input.evalRoot))
-	const taskMap = new Map(manifest.tasks.map((task) => [task.id, task]))
+	const suite = campaign.suite ?? "problem-solving-v1"
+	if (suite !== "engineering-v2" && suite !== "problem-solving-v1") throw new Error("Unknown campaign suite")
+	const manifest = await loadCampaignSet(path.resolve(input.evalRoot), suite)
+	const taskMap = new Map<string, ProblemSolvingTask>(manifest.tasks.map((task) => [task.id, task]))
+	for (const entry of campaign.attempts) {
+		const attempt = record(entry)
+		if ((attempt?.suite ?? "problem-solving-v1") !== suite) throw new Error("Campaign attempt suite mismatch")
+		if (suite === "engineering-v2") {
+			const task = typeof attempt?.taskId === "string" ? taskMap.get(attempt.taskId) : undefined
+			if (!task || task.digest !== attempt?.taskDigest || task.version !== attempt?.taskVersion)
+				throw new Error("Engineering campaign attempt identity mismatch")
+		}
+	}
 	const attempts = await Promise.all(campaign.attempts.map((attempt) => diagnoseAttempt(runRoot, attempt, taskMap)))
 	const selection = record(campaign.selection)
 	const selectedTaskCount = numeric(selection?.selected)
@@ -869,6 +882,7 @@ export async function diagnoseProblemSolvingCampaign(input: {
 	return {
 		schemaVersion: 1,
 		reportKind: "alpha-problem-solving-diagnosis",
+		...(suite === "engineering-v2" ? { suite } : {}),
 		generatedAt: (input.now ?? new Date()).toISOString(),
 		run: {
 			runId: typeof campaign.runId === "string" ? campaign.runId : null,

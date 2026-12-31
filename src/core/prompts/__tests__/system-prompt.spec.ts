@@ -510,6 +510,7 @@ describe("SYSTEM_PROMPT", () => {
 		})
 		expect(rendered.startsWith(CODEX_MODEL_INSTRUCTIONS["gpt-5.6"])).toBe(true)
 		expect(featurePart?.content).toContain("ALPHA TOOL CONTRACT")
+		expect(featurePart?.content).toContain("When supplied, prefer search_files")
 		expect(featurePart?.content).toContain("# Alpha Tickets")
 		expect(featurePart?.content).toContain("MODES")
 		expect(environmentPart?.role).toBe("developer")
@@ -930,7 +931,8 @@ describe("SYSTEM_PROMPT", () => {
 		// Requirement-based acceptance guidance adds 346 local tokens; model calls remain agent-selected.
 		// Clarifying expected behavior before substantial implementation adds another 29 tokens in this fixture.
 		// Scope verification to implementation and direct informational answers using 24 additional tokens.
-		expect(newTokenCount).toBe(4753)
+		// Conditional search_files and query batching guidance adds 17 tokens.
+		expect(newTokenCount).toBe(4770)
 		expect(newTokenCount).toBeLessThan(5710)
 	})
 
@@ -1019,6 +1021,7 @@ describe("SYSTEM_PROMPT", () => {
 			expect(prompt).toContain("visible final assistant answer")
 			expect(prompt).not.toContain("attempt_completion")
 			expect(prompt).toContain("Current Workspace Directory: /test/path")
+			expect(alphaToolContract).toContain("When supplied, prefer search_files")
 			if (subagentRole === "worker") {
 				expect(prompt).toContain("approved write scope")
 				expect(alphaToolContract).toContain("exec_command")

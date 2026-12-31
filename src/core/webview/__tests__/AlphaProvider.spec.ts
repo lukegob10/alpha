@@ -38,7 +38,6 @@ import { MessageManager } from "../../message-manager"
 import { MessageQueueService } from "../../message-queue/MessageQueueService"
 import { TaskSessionRegistry } from "../TaskSessionRegistry"
 import { AgentControlStore, InMemoryAgentControlPersistence } from "../../agent/AgentControlStore"
-import type { CodeIndexManager } from "../../../services/code-index/manager"
 import { Terminal } from "../../../integrations/terminal/Terminal"
 import * as workspacePaths from "../../../utils/path"
 
@@ -972,13 +971,6 @@ describe("AlphaProvider", () => {
 			alwaysAllowReadOnly: false,
 			alwaysAllowReadOnlyOutsideWorkspace: false,
 			alwaysAllowWrite: false,
-			codebaseIndexConfig: {
-				codebaseIndexEnabled: true,
-				codebaseIndexQdrantUrl: "",
-				codebaseIndexEmbedderProvider: "openai",
-				codebaseIndexEmbedderBaseUrl: "",
-				codebaseIndexEmbedderModelId: "",
-			},
 			alwaysAllowWriteOutsideWorkspace: false,
 			alwaysAllowExecute: false,
 			alwaysAllowMcp: false,
@@ -2048,60 +2040,22 @@ describe("AlphaProvider", () => {
 		expect(vi.mocked(current.webview.onDidReceiveMessage).mock.results[0].value.dispose).not.toHaveBeenCalled()
 	})
 
-	test("cleans replaced view subscriptions and restores code index progress", async () => {
+	test("cleans up message and visibility subscriptions on view replacement and disposal", async () => {
 		const previous = replacementView()
 		const current = replacementView()
-		const progressSubscription = () => ({ dispose: vi.fn() })
-		const progressUpdate = {
-			systemStatus: "Standby" as const,
-			message: "",
-			processedItems: 0,
-			totalItems: 0,
-			currentItemUnit: "files",
-		}
-		const manager = {
-			onProgressUpdate: vi.fn().mockImplementation(progressSubscription),
-			getCurrentStatus: vi.fn().mockReturnValue(progressUpdate),
-		} as unknown as CodeIndexManager
-		const workspaceManager = vi.spyOn(provider, "getCurrentWorkspaceCodeIndexManager").mockReturnValue(manager)
-		try {
-			await provider.resolveWebviewView(previous)
-			const oldMessages = vi.mocked(previous.webview.onDidReceiveMessage).mock.results[0].value
-			const oldVisibility = vi.mocked(previous.onDidChangeVisibility).mock.results[0].value
-			const oldProgress = vi.mocked(manager.onProgressUpdate).mock.results[0].value
+		await provider.resolveWebviewView(previous)
+		const oldMessages = vi.mocked(previous.webview.onDidReceiveMessage).mock.results[0].value
+		const oldVisibility = vi.mocked(previous.onDidChangeVisibility).mock.results[0].value
 
-			await provider.resolveWebviewView(current)
+		await provider.resolveWebviewView(current)
 
-			expect(oldMessages.dispose).toHaveBeenCalledOnce()
-			expect(oldVisibility.dispose).toHaveBeenCalledOnce()
-			expect(oldProgress.dispose).toHaveBeenCalledOnce()
-			expect(manager.onProgressUpdate).toHaveBeenCalledTimes(2)
-			mockPostMessage.mockClear()
-			vi.mocked(manager.onProgressUpdate).mock.calls[1][0](progressUpdate)
-			expect(mockPostMessage).toHaveBeenCalledWith({
-				type: "indexingStatusUpdate",
-				values: manager.getCurrentStatus(),
-			})
-
-			const activeProgress = vi.mocked(manager.onProgressUpdate).mock.results[1].value
-			const publishProgress = vi.mocked(manager.onProgressUpdate).mock.calls[1][0]
-			const [workspaceChanged] = vi.mocked(vscode.workspace.onDidChangeWorkspaceFolders).mock.calls.at(-1)!
-			mockPostMessage.mockClear()
-			workspaceManager.mockReturnValue(undefined)
-			workspaceChanged({ added: [], removed: [] })
-			expect(mockPostMessage).toHaveBeenCalledExactlyOnceWith({
-				type: "indexingStatusUpdate",
-				codeIndexWorkspaceSelected: true,
-				values: { systemStatus: "Standby", message: expect.any(String), processedItems: 0, totalItems: 0 },
-			})
-			mockPostMessage.mockClear()
-			publishProgress(progressUpdate)
-			expect(mockPostMessage).not.toHaveBeenCalled()
-			await vi.mocked(current.onDidDispose).mock.calls[0][0]()
-			expect(activeProgress.dispose).toHaveBeenCalledOnce()
-		} finally {
-			workspaceManager.mockRestore()
-		}
+		expect(oldMessages.dispose).toHaveBeenCalledOnce()
+		expect(oldVisibility.dispose).toHaveBeenCalledOnce()
+		const currentMessages = vi.mocked(current.webview.onDidReceiveMessage).mock.results[0].value
+		const currentVisibility = vi.mocked(current.onDidChangeVisibility).mock.results[0].value
+		await vi.mocked(current.onDidDispose).mock.calls[0][0]()
+		expect(currentMessages.dispose).toHaveBeenCalledOnce()
+		expect(currentVisibility.dispose).toHaveBeenCalledOnce()
 	})
 
 	test("ignores retained message and visibility callbacks from replaced or closed views", async () => {
@@ -2512,6 +2466,36 @@ describe("AlphaProvider", () => {
 		expect((await provider.getStateToPostToWebview()).autoSteer).toBe(autoSteer === true)
 	})
 
+	test.each(["additionalContextGetter", "mcpDirectCallMixedOutput"])(
+		"captures only a user opt-in for %s, independently of workspace settings",
+		async (key) => {
+			const original = vscode.workspace.getConfiguration()
+			let globalValue: unknown
+			vi.mocked(vscode.workspace.getConfiguration).mockReturnValue({
+				...original,
+				inspect: vi
+					.fn()
+					.mockImplementation((setting: string) =>
+						setting === key ? { globalValue, workspaceValue: true, workspaceFolderValue: true } : undefined,
+					),
+			})
+			try {
+				const disabled = { additionalContextGetter: false, mcpDirectCallMixedOutput: false }
+				expect(await provider.getState()).toMatchObject(disabled)
+				globalValue = "true"
+				expect(await provider.getState()).toMatchObject(disabled)
+				globalValue = true
+				const request = provider.getState({ includeTaskHistory: false, includeScheduledTasks: false })
+				globalValue = false
+				expect(await request).toMatchObject({ ...disabled, [key]: true })
+				expect(await provider.getState()).toMatchObject(disabled)
+				expect(await provider.getStateToPostToWebview()).not.toHaveProperty(key)
+			} finally {
+				vi.mocked(vscode.workspace.getConfiguration).mockReturnValue(original)
+			}
+		},
+	)
+
 	test("preserves leftover chips instead of deriving an inferred Ask grant", async () => {
 		await provider.contextProxy.setValue("approvalMode", undefined)
 		await provider.contextProxy.setValues({
@@ -2747,20 +2731,6 @@ describe("AlphaProvider", () => {
 		const webviewState = await provider.getStateToPostToWebview()
 
 		expect(webviewState.currentTaskAutoApprovalRestricted).toBe(false)
-	})
-
-	test("getState preserves code index embedding rate limit settings", async () => {
-		await provider.contextProxy.setValue("codebaseIndexConfig", {
-			codebaseIndexEnabled: true,
-			codebaseIndexEmbedderProvider: "openai",
-			codebaseIndexEmbeddingRateLimitEnabled: true,
-			codebaseIndexEmbeddingRateLimitSeconds: 2.5,
-		})
-
-		const state = await provider.getState()
-
-		expect(state.codebaseIndexConfig?.codebaseIndexEmbeddingRateLimitEnabled).toBe(true)
-		expect(state.codebaseIndexConfig?.codebaseIndexEmbeddingRateLimitSeconds).toBe(2.5)
 	})
 
 	test("getState omits retired sub-agent routing selections", async () => {

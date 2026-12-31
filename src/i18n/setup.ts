@@ -1,6 +1,5 @@
 import i18next from "i18next"
 import common from "./locales/en/common.json"
-import embeddings from "./locales/en/embeddings.json"
 import htmlArtifactKit from "./locales/en/htmlArtifactKit.json"
 import htmlDocument from "./locales/en/htmlDocument.json"
 import mcp from "./locales/en/mcp.json"
@@ -22,7 +21,6 @@ i18next.init({
 			: {
 					en: {
 						common,
-						embeddings,
 						htmlArtifactKit,
 						htmlDocument,
 						mcp,

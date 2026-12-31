@@ -1,4 +1,5 @@
 import { registerBuiltinSkillInspection } from "./services/skills/builtinSkillInspection"
+import { clearSearchCache } from "./services/instant-grep"
 import { TicketPanel } from "./services/tickets/TicketPanel"
 import { TicketStore } from "./services/tickets/TicketStore"
 import * as vscode from "vscode"
@@ -27,7 +28,6 @@ import { applyStoredTerminalSettings } from "./core/webview/settingsSaveHandler"
 import { DIFF_VIEW_URI_SCHEME } from "./integrations/editor/DiffViewProvider"
 import { TerminalRegistry } from "./integrations/terminal/TerminalRegistry"
 import { McpServerManager } from "./services/mcp/McpServerManager"
-import { CodeIndexManager } from "./services/code-index/manager"
 import { ScheduledTaskService } from "./services/scheduled-tasks"
 import { migrateSettings } from "./utils/migrateSettings"
 import { autoImportSettings } from "./utils/autoImportSettings"
@@ -49,7 +49,6 @@ type ExtensionLifecycle = {
 	outputChannel?: vscode.OutputChannel
 	api?: API
 	stopChatGptAuth?: () => Promise<void>
-	codeIndexLifecycle?: ReturnType<typeof CodeIndexManager.startWorkspaceLifecycle>
 	scheduledTaskService?: ScheduledTaskService
 	terminalStarted?: boolean
 	providerStarted?: boolean
@@ -131,6 +130,7 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 	await loadExtensionEnvironment(path.join(__dirname, "..", ".env"))
 	const performanceObservabilityEnabled = process.env.ALPHA_TASK_OBSERVABILITY === "1"
 	context.subscriptions.push(registerBuiltinSkillInspection(context.extensionUri))
+	context.subscriptions.push({ dispose: clearSearchCache })
 	const outputChannel = createLifecycleSafeOutputChannel(vscode.window.createOutputChannel(Package.outputChannel))
 	lifecycle.outputChannel = outputChannel
 	context.subscriptions.push(outputChannel)
@@ -178,7 +178,7 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 	lifecycle.providerStarted = true
 	const provider = new AlphaProvider(context, outputChannel, "sidebar", contextProxy, startupConfigurationReady)
 
-	// Settle imported provider and approval settings before indexing, schedules, or task surfaces admit work.
+	// Settle imported provider and approval settings before schedules or task surfaces admit work.
 	try {
 		await autoImportSettings(outputChannel, {
 			providerSettingsManager: provider.providerSettingsManager,
@@ -191,10 +191,6 @@ async function activateExtension(lifecycle: ExtensionLifecycle, startupConfigura
 		)
 	}
 	applyStoredTerminalSettings(contextProxy)
-
-	lifecycle.codeIndexLifecycle = CodeIndexManager.startWorkspaceLifecycle(context, contextProxy, (message) =>
-		logLifecycle(lifecycle, message),
-	)
 
 	const ticketPanel = new TicketPanel(context, provider)
 	context.subscriptions.push(ticketPanel, { dispose: () => TicketStore.disposeSearchCaches() })
@@ -342,9 +338,6 @@ async function shutdownExtension(lifecycle: ExtensionLifecycle, rollbackSubscrip
 	// Signal model and authentication work before joining view operations.
 	const modelProbesStopped = lifecycle.api?.stopModelProbes()
 	const chatGptAuthStopped = lifecycle.stopChatGptAuth?.()
-	const codeIndexStopped = lifecycle.codeIndexLifecycle
-		?.dispose()
-		.catch(() => log("Failed to stop workspace indexes"))
 	const subscriptionsStopped = rollbackSubscriptions
 		?.reverse()
 		.filter((subscription) => subscription !== outputChannel)
@@ -361,7 +354,6 @@ async function shutdownExtension(lifecycle: ExtensionLifecycle, rollbackSubscrip
 	}
 	await modelProbesStopped
 	await chatGptAuthStopped
-	await codeIndexStopped
 	if (subscriptionsStopped) await Promise.all(subscriptionsStopped)
 
 	if (lifecycle.providerStarted) {

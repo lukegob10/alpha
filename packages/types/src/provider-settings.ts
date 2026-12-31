@@ -7,7 +7,6 @@ import {
 	verbosityLevelsSchema,
 	type ModelInfo,
 } from "./model.js"
-import { codebaseIndexProviderSchema } from "./codebase-index.js"
 import {
 	vertexDefaultModelId,
 	vertexModels,
@@ -308,7 +307,6 @@ export const providerSettingsSchema = z.object({
 	...openRouterSchema.shape,
 	...vsCodeLmSchema.shape,
 	...fakeAiSchema.shape,
-	...codebaseIndexProviderSchema.shape,
 })
 
 export type ProviderSettings = z.infer<typeof providerSettingsSchema>

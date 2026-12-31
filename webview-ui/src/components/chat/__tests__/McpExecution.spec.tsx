@@ -30,6 +30,23 @@ function publishStatus(status: McpExecutionStatus) {
 }
 
 describe("McpExecution", () => {
+	it("replaces scoped progress as plain text without accumulating it as response output", () => {
+		const id = { executionId: "shared", taskId: "owner" }
+		const running = { ...id, status: "started" as const, serverName: "server", toolName: "tool" }
+		render(<McpExecution {...id} isExpanded />)
+		publishStatus({ ...running, progress: "Processing" })
+		publishStatus({ ...running, taskId: "other", progress: "Wrong task" })
+		expect(screen.getByRole("status")).toHaveTextContent("Processing")
+		publishStatus({ ...running, progress: "<b>Finishing</b>" })
+		expect(screen.getByRole("status")).toHaveTextContent("<b>Finishing</b>")
+		expect(screen.queryByText("Processing")).not.toBeInTheDocument()
+		publishStatus({ ...id, status: "output", response: "Final text" })
+		publishStatus({ ...id, status: "completed" })
+		publishStatus({ ...running, progress: "Stale progress" })
+		expect(screen.queryByRole("status")).not.toBeInTheDocument()
+		expect(screen.getByText("Final text")).toBeVisible()
+	})
+
 	it("prefers the correlated saved full response over its bounded streaming preview", () => {
 		render(
 			<McpExecution

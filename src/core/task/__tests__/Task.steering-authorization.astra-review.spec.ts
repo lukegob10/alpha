@@ -18,9 +18,6 @@ vi.mock("../../environment/getEnvironmentDetails", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../environment/getEnvironmentDetails")>()),
 	captureEnvironmentDetails: vi.fn(),
 }))
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: { getInstance: () => undefined },
-}))
 
 type Content = Anthropic.Messages.ContentBlockParam[]
 const stopBeforeProvider = new Error("fixture: committed input reached provider boundary")

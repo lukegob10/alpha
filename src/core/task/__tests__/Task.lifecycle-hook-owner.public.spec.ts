@@ -53,9 +53,6 @@ vi.mock("../../environment/getEnvironmentDetails", async (original) => ({
 	...(await original<typeof import("../../environment/getEnvironmentDetails")>()),
 	captureEnvironmentDetails: vi.fn(async () => ({ details: "", commit() {}, release() {} })),
 }))
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: { getInstance: () => undefined },
-}))
 
 const warningText = "OWNER_A_WARNING"
 const contextText = "OWNER_A_CONTEXT"

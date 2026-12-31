@@ -13,6 +13,7 @@ import type { ToolUse } from "../../shared/tools"
 
 import { BaseTool, ToolCallbacks } from "./BaseTool"
 import { fileEditContent, normalizeToLF } from "./fileEditContent"
+import { editMismatch } from "./helpers/editMismatch"
 import { getTaskReadablePath, isTaskPathOutsideWorkspace } from "./taskPathPresentation"
 
 interface EditParams {
@@ -118,9 +119,17 @@ export class EditTool extends BaseTool<"edit"> {
 			if (firstMatch === -1) {
 				task.consecutiveMistakeCount++
 				task.recordToolError("edit", "no_match")
+				const { hint, failure } = await editMismatch(
+					this.name,
+					relPath,
+					normalizedOld.split("\n", 12),
+					callbacks,
+				)
+				callbacks.signal?.throwIfAborted()
+				callbacks.setResultMetadata?.({ status: "error", failure })
 				pushToolResult(
 					formatResponse.toolError(
-						`No match found for 'old_string' in ${relPath}. Make sure the text to find appears exactly in the file, including whitespace and indentation.`,
+						`No match found for 'old_string' in ${relPath}. Make sure the text to find appears exactly in the file, including whitespace and indentation.\n${hint}`,
 					),
 				)
 				return

@@ -1,4 +1,7 @@
 import { strict as assert } from "node:assert"
+import * as fs from "node:fs/promises"
+import * as os from "node:os"
+import * as path from "node:path"
 import { test } from "node:test"
 import { assertWorkflowResult, MAX_WORKFLOW_CHECKS, MAX_WORKFLOW_TURNS, WorkflowFailure } from "./contracts"
 import {
@@ -55,6 +58,42 @@ test("unobserved task usage remains unknown, while independently observed zero r
 		outputTokens: null,
 		cost: null,
 	})
+})
+
+test("only engineering runs collect evidence and a missing trace leaves the task outcome intact", async () => {
+	const workspace = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "alpha-trace-"))
+	const previous = process.env.ALPHA_E2E_ENGINEERING_V2
+	try {
+		await fs.writeFile(path.join(workspace, "prompt.md"), "Solve the fixture")
+		const { deps } = fakeDependencies()
+		const flags: (boolean | undefined)[] = []
+		deps.host.startProblem = async (text, enabled) => {
+			assert.equal(text, "Solve the fixture")
+			flags.push(enabled)
+			return "task-1"
+		}
+		let reads = 0
+		deps.host.readEngineeringTrace = async (id) => {
+			assert.equal(id, "task-1")
+			if (++reads > 1) throw new Error("unavailable")
+			return []
+		}
+		const run = () => runWorkflowScenario({ ...options, workspace, scenarioId: "problem-solving-attempt" }, deps)
+		delete process.env.ALPHA_E2E_ENGINEERING_V2
+		assert.equal((await run()).engineeringTrace, undefined)
+		assert.equal(reads, 0)
+		process.env.ALPHA_E2E_ENGINEERING_V2 = "1"
+		assert.deepEqual((await run()).engineeringTrace, [])
+		const missing = await run()
+		assert.equal(missing.status, "passed")
+		assert.equal(missing.engineeringTrace, undefined)
+		assert.deepEqual(flags, [false, true, true])
+		assert.equal(reads, 2)
+	} finally {
+		if (previous === undefined) delete process.env.ALPHA_E2E_ENGINEERING_V2
+		else process.env.ALPHA_E2E_ENGINEERING_V2 = previous
+		await fs.rm(workspace, { recursive: true, force: true })
+	}
 })
 
 function fakeDependencies() {

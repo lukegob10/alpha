@@ -6,6 +6,12 @@ import { createMessagePayloadSelector } from "./messagePayload"
 const optionalText = z.string().optional()
 const optionalCount = z.number().optional()
 const optionalFlag = z.boolean().optional()
+const searchOptions = {
+	filePattern: optionalText,
+	literal: optionalFlag,
+	outputMode: z.enum(["content", "files", "count"]).optional(),
+	searchStatus: z.enum(["success", "error"]).optional(),
+}
 const fileSchema = z.object({ path: z.string(), key: optionalText })
 const diffPreviewSchema = z.object({
 	path: optionalText,
@@ -27,7 +33,7 @@ const toolPresentationSchema = diffPreviewSchema
 		mode: optionalText,
 		query: optionalText,
 		regex: optionalText,
-		filePattern: optionalText,
+		...searchOptions,
 		command: optionalText,
 		args: optionalText,
 		description: optionalText,
@@ -68,7 +74,7 @@ const toolPresentationSchema = diffPreviewSchema
 			)
 			.optional(),
 		batchSearches: z
-			.array(z.object({ path: z.string(), regex: z.string(), filePattern: optionalText, content: z.string() }))
+			.array(z.object({ path: z.string(), regex: z.string(), ...searchOptions, content: z.string() }))
 			.optional(),
 		todos: z.array(transcriptTodoSchema).optional(),
 	})

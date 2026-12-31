@@ -5,6 +5,7 @@ import type {
 	McpToolCallResponse,
 } from "@alpha-code/types"
 import { createHash } from "crypto"
+import { isDeepStrictEqual } from "node:util"
 import stringify from "safe-stable-stringify"
 
 import { Task } from "../task/Task"
@@ -12,14 +13,66 @@ import { formatResponse, type ToolResultContentItem } from "../prompts/responses
 import { t } from "../../i18n"
 import type { ToolUse } from "../../shared/tools"
 import { toolNamesMatch } from "../../utils/mcp-name"
+import { McpTaskCancelledError } from "../../services/mcp/toolTask"
+import { redactAgentCredentialText } from "../agent/redactCredentials"
 
-import { BaseTool, ToolCallbacks } from "./BaseTool"
+import { BaseTool, ToolCallbacks, truncateToolOutputText } from "./BaseTool"
 import { createToolFailure, type ToolFailureMetadata } from "./ToolFailure"
 
 interface UseMcpToolParams {
 	server_name: string
 	tool_name: string
 	arguments?: Record<string, unknown>
+}
+
+function isEncryptedText(block: McpToolCallResponse["content"][number]) {
+	if (block.type !== "text" || !("_meta" in block)) return false
+	const meta = block._meta
+	return (
+		!!meta &&
+		typeof meta === "object" &&
+		"codex/encryptedContent" in meta &&
+		meta["codex/encryptedContent"] === true
+	)
+}
+
+// Compare validated decimal spellings without rounding, including exponent notation.
+function decimalIdentity(token: string) {
+	const [mantissa, exponent = "0"] = token.toLowerCase().split("e")
+	const [whole, fraction = ""] = mantissa.replace(/^-/, "").split(".")
+	const digits = (whole + fraction).replace(/^0+/, "")
+	const sign = token.startsWith("-") ? "-" : ""
+	if (!digits) return sign + "0"
+	let end = digits.length
+	while (digits[end - 1] === "0") end--
+	return sign + digits.slice(0, end) + "e" + (Number(exponent) - fraction.length + digits.length - end)
+}
+
+/** Codex cdb45df7 only drops equivalent bare JSON fallbacks on success. */
+function isJsonFallback(
+	block: McpToolCallResponse["content"][number],
+	structured: Record<string, unknown>,
+	json: string,
+) {
+	if (block.type !== "text" || Object.keys(block).length !== 2) return false
+	if (block.text === json) return true
+	// Keep ambiguous and oversized copies. JSON.parse alone loses duplicate keys and rounds long decimals.
+	if (block.text.length > 65_536 || !block.text.trimStart().startsWith("{")) return false
+	try {
+		const parsed: unknown = JSON.parse(block.text)
+		if (!isDeepStrictEqual(parsed, structured)) return false
+		// A duplicate key always loses at least one quoted token on parse. Skip quoted
+		// values when checking that each number survived the SDK's numeric precision.
+		const strings = /"(?:\\.|[^"\\])*"/g
+		const raw = block.text.split(strings)
+		if (raw.length !== JSON.stringify(parsed).split(strings).length) return false
+		for (const [token] of raw.join(" ").matchAll(/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+			if (decimalIdentity(token) !== decimalIdentity(String(Number(token)))) return false
+		}
+		return true
+	} catch {
+		return false
+	}
 }
 
 type ValidationResult =
@@ -347,7 +400,7 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 
 		for (const item of toolResult.content ?? []) {
 			if (item.type === "text") {
-				appendText(item.text)
+				appendText(isEncryptedText(item) ? t("tools:mcpMedia.contentUnsupported") : item.text)
 			} else if (item.type === "resource_link") {
 				// Preserve link metadata without following its URI or widening tool authority.
 				appendText(JSON.stringify(item, null, 2))
@@ -442,6 +495,25 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 			terminalStatusSent = true
 			await sendStatus(signal?.aborted ? { executionId, status: "cancelled" } : status)
 		}
+		// Error and cancellation receipts do not establish that a remote mutation rolled back.
+		const unknownOutcome = () =>
+			createToolFailure({
+				reason: "outcome_unknown",
+				scopeKind: "operation",
+				scopeIdentity: [serverName, source, toolName, parsedArguments],
+				effectsStarted: "unknown",
+				outcome: "unknown",
+				recovery: { kind: "verify-outcome" },
+			})
+		let taskDispatched = false
+		let previousProgress: string | undefined
+		const onProgress = async (message: string) => {
+			if (signal?.aborted || terminalStatusSent) return
+			const progress = truncateToolOutputText(redactAgentCredentialText(message).trim(), 512)
+			if (!progress || progress === previousProgress) return
+			previousProgress = progress
+			await sendStatus({ executionId, status: "started", serverName, toolName, progress })
+		}
 
 		try {
 			await task.markMemoryExternalContext?.()
@@ -454,15 +526,20 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 			if (!mcpHub) {
 				throw new Error("No MCP hub is available")
 			}
-			const dispatch = () =>
-				source === undefined
+			const dispatch = () => {
+				if (mcpHub.supportsToolTasks?.(serverName, toolName, source)) {
+					taskDispatched = true
+					return mcpHub.callTool(serverName, toolName, parsedArguments, source, signal, { onProgress })
+				}
+				return source === undefined
 					? signal === undefined
 						? mcpHub.callTool(serverName, toolName, parsedArguments)
 						: mcpHub.callTool(serverName, toolName, parsedArguments, undefined, signal)
 					: signal === undefined
 						? mcpHub.callTool(serverName, toolName, parsedArguments, source)
 						: mcpHub.callTool(serverName, toolName, parsedArguments, source, signal)
-			const toolResult =
+			}
+			const response =
 				task.taskKind === "primary" && mcpHub.withElicitation
 					? await mcpHub.withElicitation(
 							serverName,
@@ -496,30 +573,22 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 					: await dispatch()
 			signal?.throwIfAborted()
 
-			if (!toolResult) {
+			if (!response) {
 				throw new Error("No response from MCP server")
 			}
+			// Codex prioritizes opaque blocks over structured JSON. Alpha cannot forward encrypted
+			// blocks, so keep only their omission markers and the other ordered content.
+			const toolResult =
+				response.structuredContent != null && response.content?.some(isEncryptedText)
+					? { ...response, structuredContent: undefined }
+					: response
 
 			let toolResultPretty = "(No response)"
 			let images: string[] = []
 
 			const effectUncertain = toolResult.isError && mcpReadOnly === false
 			if (toolResult.isError) {
-				// An MCP execution error does not establish that the server rolled back its effects.
-				this.markFailure(
-					task,
-					callbacks,
-					effectUncertain
-						? createToolFailure({
-								reason: "outcome_unknown",
-								scopeKind: "operation",
-								scopeIdentity: [serverName, source, toolName, parsedArguments],
-								effectsStarted: "unknown",
-								outcome: "unknown",
-								recovery: { kind: "verify-outcome" },
-							})
-						: undefined,
-				)
+				this.markFailure(task, callbacks, effectUncertain ? unknownOutcome() : undefined)
 			}
 			const {
 				text: outputText,
@@ -544,22 +613,33 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 			signal?.throwIfAborted()
 			await task.say("mcp_server_response", toolResultPretty, images)
 			signal?.throwIfAborted()
-			// Codex ac558e2a (protocol/models.rs, 2026-11-03) selects structured JSON for model input.
-			// Preserve the complete display evidence above without mixing it into that authoritative result.
-			if (effectUncertain && toolResult.structuredContent != null) {
-				callbacks.setResultMetadata?.({ outputFormat: "json" })
-			}
-			pushToolResult(
-				toolResult.structuredContent != null
-					? formatResponse.toolResult(JSON.stringify(toolResult.structuredContent))
-					: images.length > 0
+			const structured = toolResult.structuredContent
+			if (structured != null) {
+				const json = JSON.stringify(structured)
+				// One projection per source block. The final display-only JSON summary is excluded here.
+				const additional = callbacks.mcpDirectCallMixedOutput
+					? content.filter((_, index) => {
+							const block = toolResult.content?.[index]
+							return block && (toolResult.isError || !isJsonFallback(block, structured, json))
+						})
+					: []
+				if (effectUncertain && !additional.length) callbacks.setResultMetadata?.({ outputFormat: "json" })
+				pushToolResult(
+					additional.length
+						? formatResponse.toolResult(json, images, [{ type: "text", text: json }, ...additional])
+						: formatResponse.toolResult(json),
+				)
+			} else {
+				pushToolResult(
+					images.length > 0
 						? formatResponse.toolResult(
 								toolResultPretty,
 								images,
 								toolResult.isError ? [{ type: "text", text: "Error:\n" }, ...content] : content,
 							)
 						: formatResponse.toolResult(toolResultPretty, images),
-			)
+				)
+			}
 			if (!toolResult.isError)
 				callbacks.setResultMetadata?.({
 					status: "success",
@@ -574,6 +654,15 @@ export class UseMcpToolTool extends BaseTool<"use_mcp_tool"> {
 					: { executionId, status: "completed", response: toolResultPretty },
 			)
 		} catch (error) {
+			if (taskDispatched && !signal?.aborted) {
+				if (mcpReadOnly === false) callbacks.setResultMetadata?.({ failure: unknownOutcome() })
+				if (error instanceof McpTaskCancelledError) {
+					callbacks.setResultMetadata?.({ status: "cancelled" })
+					pushToolResult(t("mcp:errors.taskCancelled"))
+					await finishExecution({ executionId, status: "cancelled" })
+					return
+				}
+			}
 			await finishExecution({
 				executionId,
 				status: "error",

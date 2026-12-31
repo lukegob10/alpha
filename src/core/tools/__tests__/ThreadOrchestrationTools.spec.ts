@@ -137,6 +137,22 @@ describe("native thread orchestration tools", () => {
 		expect(results).toHaveLength(3)
 	})
 
+	it("searches the caller through the authorized thread reader and never expands search to a peer", async () => {
+		const { task, provider, callbacks, metadata } = fixture()
+		const signal = new AbortController().signal
+		const query = { query: "TS2345", includeOutputs: true, cursor: "next" }
+		await readThreadTool.execute(query, task, { ...callbacks, signal })
+		expect(provider.readIndependentThread).toHaveBeenCalledWith(
+			task,
+			task.taskId,
+			expect.objectContaining(query),
+			signal,
+		)
+		await readThreadTool.execute({ ...query, threadId: "peer" }, task, callbacks)
+		expect(provider.readIndependentThread).toHaveBeenCalledOnce()
+		expect(metadata).toEqual([{ status: "success" }, { status: "error" }])
+	})
+
 	it("forwards provider, saved profile, model, and effort independently for creation, forks, and messages", async () => {
 		const { task, provider, callbacks, results } = fixture()
 		const selection = {

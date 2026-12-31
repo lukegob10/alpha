@@ -35,6 +35,113 @@ function createCountingHandler(): ApiHandler {
 }
 
 describe("bounded context recovery policy", () => {
+	// Codex 78fb2490 keeps pending input out of the summary request.
+	it.each([false, true])(
+		"preserves the entire unsampled user batch through compaction (forced=%s)",
+		async (forceCompaction) => {
+			const handler = createCountingHandler()
+			const instruction = `<user_message>${"x".repeat(600)}Keep 3750 ms.${"y".repeat(600)}</user_message>`
+			const pending: ApiMessage[] = [
+				{ role: "user", content: [{ type: "text", text: instruction }], queued_message_ids: ["opener"] },
+				{
+					role: "user",
+					input_origin: "human",
+					content: [
+						{ type: "text", text: "Follow this sketch." },
+						{ type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } },
+					],
+				},
+				{ role: "user", input_origin: "agent", agent_message_id: "m1", content: "Evidence from the worker" },
+			]
+			const messages: ApiMessage[] = [
+				{ role: "user", content: "Inspect." },
+				{ role: "assistant", content: "Older work. ".repeat(400) },
+				...pending,
+			]
+			const before = structuredClone(messages)
+			const result = await manageContext({
+				messages,
+				totalTokens: 4_000,
+				contextWindow: 8_000,
+				maxTokens: 500,
+				apiHandler: handler,
+				autoCondenseContext: true,
+				autoCondenseContextPercent: 60,
+				systemPrompt: "System",
+				taskId: "pending-input",
+				forceCompaction,
+			})
+			expect(result.status).toBe("reduced")
+			expect(messages).toEqual(before)
+			const summaryInput = JSON.stringify(vi.mocked(handler.createMessage).mock.calls[0][1])
+			expect(summaryInput).toContain("Older work")
+			expect(summaryInput).not.toMatch(/3750 ms|Follow this sketch|Evidence from the worker/)
+			const active = getEffectiveApiHistory(JSON.parse(JSON.stringify(result.messages)))
+			expect(active.slice(1)).toEqual(pending)
+			expect(result.prevContextTokens).toBe(await condenseModule.countContextTokens(messages, handler, "System"))
+			expect(result.newContextTokens).toBe(await condenseModule.countContextTokens(active, handler, "System"))
+			expect(result.newContextTokens).toBeLessThanOrEqual(result.targetContextTokens!)
+		},
+	)
+
+	it("preserves the complete transaction when a queued correction accompanies a tool result", async () => {
+		const handler = createCountingHandler()
+		const messages: ApiMessage[] = [
+			{ role: "user", content: "Inspect." },
+			{ role: "assistant", content: "Older work. ".repeat(400) },
+			{ role: "user", content: "Read the code." },
+			{ role: "assistant", content: [{ type: "tool_use", id: "read-2", name: "read_file", input: {} }] },
+			{
+				role: "user",
+				input_origin: "human",
+				queued_message_ids: ["correction"],
+				content: [
+					{ type: "tool_result", tool_use_id: "read-2", content: "Evidence." },
+					{ type: "text", text: "<user_message>Use 3750 ms.</user_message>" },
+				],
+			},
+		]
+		const result = await manageContext({
+			messages,
+			totalTokens: 5_000,
+			contextWindow: 8_000,
+			maxTokens: 500,
+			apiHandler: handler,
+			autoCondenseContext: true,
+			autoCondenseContextPercent: 60,
+			systemPrompt: "System",
+			taskId: "mixed-result",
+		})
+		expect(result.status).toBe("reduced")
+		const summaryInput = JSON.stringify(vi.mocked(handler.createMessage).mock.calls[0][1])
+		expect(summaryInput).not.toMatch(/3750 ms|read-2/)
+		const active = getEffectiveApiHistory(JSON.parse(JSON.stringify(result.messages)))
+		expect(active.slice(1)).toEqual(messages.slice(2))
+		expect(hasToolCallResultIntegrity(active)).toBe(true)
+	})
+
+	it.each([
+		["unchanged", 650],
+		["exhausted", 900],
+	] as const)("keeps a large first prompt out of compaction (%s)", async (status, length) => {
+		const handler = createCountingHandler()
+		const messages: ApiMessage[] = [{ role: "user", input_origin: "human", content: "x".repeat(length) }]
+		const result = await manageContext({
+			messages,
+			totalTokens: 0,
+			contextWindow: 1000,
+			maxTokens: 100,
+			apiHandler: handler,
+			autoCondenseContext: true,
+			autoCondenseContextPercent: 50,
+			systemPrompt: "System",
+			taskId: "first",
+		})
+		expect(result.status).toBe(status)
+		expect(result.messages).toBe(messages)
+		expect(handler.createMessage).not.toHaveBeenCalled()
+	})
+
 	it("uses explicit no-tools metadata for summarization without mutating the caller", async () => {
 		const handler = createCountingHandler()
 		const tools = [

@@ -41,11 +41,14 @@ const SearchRow = ({ type }: { type: "ask" | "say" }) => {
 									path: "frontend/src",
 									filePattern: "*.tsx",
 									regex: "fetch|submit",
+									literal: false,
+									outputMode: "files",
 									content: "frontend result",
 								},
 								{
 									path: "backend/app/(*.py)",
 									regex: "@router|def ",
+									searchStatus: "error",
 									content: "backend result",
 								},
 							],
@@ -83,12 +86,15 @@ describe("ChatRow - search_files batch", () => {
 
 		fireEvent.click(frontend)
 		expect(screen.getByText("fetch|submit")).toBeVisible()
+		expect(screen.getByText("chat:directoryOperations.regex · chat:directoryOperations.output.files")).toBeVisible()
+		expect(screen.queryByText("chat:directoryOperations.searchFailed")).not.toBeInTheDocument()
 		expect(screen.getByText("fetch|submit")).toHaveStyle({ color: "var(--vscode-foreground)" })
 		expect(screen.getByText("frontend result")).toBeVisible()
 		expect(screen.queryByText("backend result")).not.toBeInTheDocument()
 		expect(toggle).toHaveAttribute("aria-expanded", "true")
 
 		fireEvent.click(backend)
+		expect(screen.getByText("chat:directoryOperations.searchFailed")).toBeVisible()
 		expect(screen.getByText("backend result")).toBeVisible()
 		fireEvent.click(frontend)
 		expect(screen.queryByText("frontend result")).not.toBeInTheDocument()

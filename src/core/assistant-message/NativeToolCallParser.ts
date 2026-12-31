@@ -11,7 +11,11 @@ import {
 	toolNames,
 	type FileEntry,
 	type SearchFilesQuery,
+	SEARCH_FILES_INPUT_LIMITS,
+	searchFilesParamsSchema,
+	searchFilesQuerySchema,
 	discoverToolsParamsSchema,
+	getAdditionalContextParamsSchema,
 	navigateCodeParamsSchema,
 	toolSearchParamsSchema,
 	subagentSpawnAgentArgsSchema,
@@ -224,24 +228,6 @@ export class NativeToolCallParser {
 		return undefined
 	}
 
-	private static isSearchFilesQuery(value: unknown): value is SearchFilesQuery {
-		if (typeof value !== "object" || value === null || Array.isArray(value)) return false
-		const query = value as Record<string, unknown>
-		return (
-			typeof query.path === "string" &&
-			typeof query.regex === "string" &&
-			(query.file_pattern === undefined ||
-				query.file_pattern === null ||
-				typeof query.file_pattern === "string") &&
-			(query.output_mode === undefined ||
-				query.output_mode === null ||
-				query.output_mode === "content" ||
-				query.output_mode === "files" ||
-				query.output_mode === "count") &&
-			(query.literal === undefined || query.literal === null || typeof query.literal === "boolean")
-		)
-	}
-
 	private static isBoundedNonEmptyStringArray(value: unknown, minItems: number, maxItems: number): value is string[] {
 		return (
 			Array.isArray(value) &&
@@ -380,14 +366,16 @@ export class NativeToolCallParser {
 					} catch {
 						return null
 					}
-					if (!this.isSearchFilesQuery(parsed)) return null
-					queries.push(parsed)
+					if (queries.length >= SEARCH_FILES_INPUT_LIMITS.queries) return null
+					const query = searchFilesQuerySchema.safeParse(parsed)
+					if (!query.success) return null
+					queries.push(query.data)
 					objectStart = -1
 				}
 			}
 		}
 
-		return objectStart === -1 && !inString && queries.length > 1 && queries.length <= 8 ? queries : null
+		return objectStart === -1 && !inString && queries.length > 1 ? queries : null
 	}
 
 	/**
@@ -838,15 +826,6 @@ export class NativeToolCallParser {
 				}
 				break
 
-			case "codebase_search":
-				if (partialArgs.query !== undefined) {
-					nativeArgs = {
-						query: partialArgs.query,
-						path: partialArgs.path,
-					}
-				}
-				break
-
 			case "generate_image":
 				if (partialArgs.prompt !== undefined || partialArgs.path !== undefined) {
 					nativeArgs = {
@@ -882,21 +861,11 @@ export class NativeToolCallParser {
 				}
 				break
 
-			case "search_files":
-				if (Array.isArray(partialArgs.queries) && partialArgs.queries.length > 0) {
-					nativeArgs = {
-						queries: partialArgs.queries.filter((query: unknown) => this.isSearchFilesQuery(query)),
-					}
-				} else if (partialArgs.path !== undefined || partialArgs.regex !== undefined) {
-					nativeArgs = {
-						path: partialArgs.path,
-						regex: partialArgs.regex,
-						file_pattern: partialArgs.file_pattern,
-						output_mode: partialArgs.output_mode,
-						literal: partialArgs.literal,
-					}
-				}
+			case "search_files": {
+				const parsed = searchFilesParamsSchema.safeParse(partialArgs)
+				if (parsed.success) nativeArgs = parsed.data
 				break
+			}
 
 			case "update_plan":
 				if (isUpdatePlanArgs(partialArgs, originalName ?? name)) nativeArgs = partialArgs
@@ -998,6 +967,12 @@ export class NativeToolCallParser {
 					}
 				}
 				break
+
+			case "get_additional_context": {
+				const parsed = getAdditionalContextParamsSchema.safeParse(partialArgs)
+				if (parsed.success) nativeArgs = parsed.data
+				break
+			}
 
 			case "list_files":
 				if (partialArgs.path !== undefined) {
@@ -1405,15 +1380,6 @@ export class NativeToolCallParser {
 					}
 					break
 
-				case "codebase_search":
-					if (args.query !== undefined) {
-						nativeArgs = {
-							query: args.query,
-							path: args.path,
-						} as NativeArgsFor<TName>
-					}
-					break
-
 				case "generate_image":
 					if (args.prompt !== undefined && args.path !== undefined) {
 						nativeArgs = {
@@ -1450,24 +1416,11 @@ export class NativeToolCallParser {
 					}
 					break
 
-				case "search_files":
-					if (
-						Array.isArray(args.queries) &&
-						args.queries.length >= 1 &&
-						args.queries.length <= 8 &&
-						args.queries.every((query: unknown) => this.isSearchFilesQuery(query))
-					) {
-						nativeArgs = { queries: args.queries } as NativeArgsFor<TName>
-					} else if (this.isSearchFilesQuery(args)) {
-						nativeArgs = {
-							path: args.path,
-							regex: args.regex,
-							file_pattern: args.file_pattern,
-							output_mode: args.output_mode,
-							literal: args.literal,
-						} as NativeArgsFor<TName>
-					}
+				case "search_files": {
+					const parsed = searchFilesParamsSchema.safeParse(args)
+					if (parsed.success) nativeArgs = parsed.data as NativeArgsFor<TName>
 					break
+				}
 
 				case "create_goal":
 				case "get_goal":
@@ -1581,6 +1534,12 @@ export class NativeToolCallParser {
 						nativeArgs = { server: args.server, uri: args.uri } as NativeArgsFor<TName>
 					}
 					break
+
+				case "get_additional_context": {
+					const parsed = getAdditionalContextParamsSchema.safeParse(args)
+					if (parsed.success) nativeArgs = parsed.data as NativeArgsFor<TName>
+					break
+				}
 
 				case "tool_search": {
 					const parsed =

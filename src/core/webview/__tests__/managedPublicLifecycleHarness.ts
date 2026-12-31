@@ -39,11 +39,6 @@ vi.mock("../../../integrations/workspace/WorkspaceTracker", () => ({
 		dispose() {}
 	},
 }))
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
 vi.mock("../../../services/mcp/McpServerManager", () => ({
 	McpServerManager: {
 		getInstance: async () => ({
@@ -353,6 +348,8 @@ export async function createManagedPublicLifecycleHarness(
 			({
 				...settings,
 				apiConfiguration: contextProxy.getProviderSettings(),
+				additionalContextGetter: false,
+				mcpDirectCallMixedOutput: false,
 				customModes: [],
 				experiments: {},
 			}) as Awaited<ReturnType<AlphaProvider["getState"]>>,

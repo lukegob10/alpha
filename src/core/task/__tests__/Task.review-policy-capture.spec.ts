@@ -13,12 +13,6 @@ import type { TaskToolSurface } from "../../tools/TaskToolSurface"
 import { Task } from "../Task"
 import { TaskToolCatalogCache } from "../TaskToolCatalogCache"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
-
 const protectedWrite = JSON.stringify({ tool: "editedExistingFile", path: ".alphaignore", isOutsideWorkspace: false })
 const mcpUse = JSON.stringify({ type: "use_mcp_tool", serverName: "fixture", source: "global", toolName: "lookup" })
 

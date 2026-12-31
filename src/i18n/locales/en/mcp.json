@@ -1,5 +1,10 @@
 {
 	"errors": {
+		"taskUnsupported": "The MCP tool requires task execution but the server did not advertise support.",
+		"taskCancelled": "The MCP server cancelled the tool task.",
+		"taskTimedOut": "The MCP tool task timed out. Check the operation's outcome before retrying.",
+		"taskInvalid": "The MCP server returned an invalid or mismatched task response.",
+		"taskFailed": "The MCP tool task failed. Check the operation's outcome before retrying.",
 		"invalid_settings_format": "Invalid MCP settings JSON format. Please ensure your settings follow the correct JSON format.",
 		"invalid_settings_syntax": "Invalid MCP settings JSON format. Please check your settings file for syntax errors.",
 		"invalid_settings_validation": "Invalid MCP settings format: {{errorMessages}}",
@@ -14,6 +19,8 @@
 		"toolDisabled": "Tool '{{toolName}}' on server '{{serverName}}' is disabled. Available enabled tools: {{availableTools}}"
 	},
 	"info": {
+		"taskWorking": "Working",
+		"taskInput": "Waiting for input",
 		"server_restarting": "Restarting {{serverName}} MCP server...",
 		"server_connected": "{{serverName}} MCP server connected",
 		"server_deleted": "Deleted MCP server: {{serverName}}",

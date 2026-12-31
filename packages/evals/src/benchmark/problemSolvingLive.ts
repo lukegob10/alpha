@@ -4,17 +4,21 @@ import { createRequire } from "node:module"
 import * as fsSync from "node:fs"
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
+import { parseArgs } from "node:util"
+import { admitEngineeringAttempt, projectEngineeringAttempt } from "./engineeringReport"
 import type { ExecutedExperimentCapture } from "@alpha-code/types"
 
 import { ExecaHarnessProcessRunner } from "../orchestration/index"
 import { parseExecutedExperimentCapture } from "../evidence/executedExperimentCapture"
-import { loadProblemSolvingSet, selectLiveMeasurementTasks } from "./problemSolving"
+import { selectLiveMeasurementTasks } from "./problemSolving"
+import { loadCampaignSet, type ProblemSolvingSuite } from "./engineering"
 import {
 	defaultExtensionRunnerPath,
 	existingExtensionRunnerArguments,
 	problemSolvingHostFromReceipts,
 	problemSolvingPromptVariants,
 	runProblemSolvingAttempt,
+	workspaceMarker,
 	type ProblemSolvingAttemptReport,
 	type ProblemSolvingExtensionRequest,
 	type ProblemSolvingPromptVariant,
@@ -44,12 +48,6 @@ function loadNativeRunner(file: string): NativeRunner {
 	return value as NativeRunner
 }
 
-const workspaceMarker = {
-	schemaVersion: 1,
-	purpose: "alpha-vscode-e2e",
-	kind: "workspace",
-}
-
 const BUILD_INPUT_PATHS = [
 	"src",
 	"webview-ui",
@@ -65,25 +63,28 @@ const BUILD_INPUT_PATHS = [
 	"pnpm-lock.yaml",
 ]
 
-function workingTreeIdentity(repositoryRoot: string): { clean: boolean; digest: string } {
+export function workingTreeIdentity(
+	repositoryRoot: string,
+	suite: ProblemSolvingSuite,
+): { clean: boolean; digest: string } {
+	const inputs = suite === "engineering-v2" ? [...BUILD_INPUT_PATHS, "evals/engineering-v2"] : BUILD_INPUT_PATHS
 	const fullStatus = execFileSync("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
 		cwd: repositoryRoot,
 		maxBuffer: 8 * 1_024 * 1_024,
 	})
 	const inputStatus = execFileSync(
 		"git",
-		["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...BUILD_INPUT_PATHS],
+		["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...inputs],
 		{ cwd: repositoryRoot, maxBuffer: 8 * 1_024 * 1_024 },
 	)
-	const trackedDiff = execFileSync("git", ["diff", "--binary", "HEAD", "--", ...BUILD_INPUT_PATHS], {
+	const trackedDiff = execFileSync("git", ["diff", "--binary", "HEAD", "--", ...inputs], {
 		cwd: repositoryRoot,
 		maxBuffer: 64 * 1_024 * 1_024,
 	})
-	const untracked = execFileSync(
-		"git",
-		["ls-files", "--others", "--exclude-standard", "-z", "--", ...BUILD_INPUT_PATHS],
-		{ cwd: repositoryRoot, maxBuffer: 8 * 1_024 * 1_024 },
-	)
+	const untracked = execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ...inputs], {
+		cwd: repositoryRoot,
+		maxBuffer: 8 * 1_024 * 1_024,
+	})
 	const hash = createHash("sha256").update(inputStatus).update(trackedDiff)
 	for (const relativePath of untracked.toString("utf8").split("\0").filter(Boolean)) {
 		const filePath = path.join(repositoryRoot, relativePath)
@@ -190,11 +191,7 @@ export async function launchExtension(
 	const runnerPath = defaultExtensionRunnerPath(repositoryRoot)
 	const args = existingExtensionRunnerArguments(request, runnerPath)
 	if (limits.timeoutMs !== undefined) args.push("--execution-timeout-ms", String(timeoutMs))
-	await fs.writeFile(
-		path.join(request.workspace, ".alpha-e2e-owned.json"),
-		JSON.stringify(workspaceMarker, null, 2) + "\n",
-		{ flag: "wx" },
-	)
+	await fs.writeFile(path.join(request.workspace, ".alpha-e2e-owned.json"), workspaceMarker, { flag: "wx" })
 	const experimentEnvironment = {
 		ALPHA_E2E_SCENARIO_TIMEOUT_MS: String(scenarioTimeoutMs),
 		...(request.experimentAssignmentDigest
@@ -351,6 +348,9 @@ export async function launchExtension(
 			runnerFailureFromApi ??
 			(typeof runner?.failure === "string" ? runner.failure : timedOut ? "scenario_deadline" : null),
 	})
+	// Input to the privacy-safe v2 projection only. Never persist raw events on an attempt.
+	if (request.engineeringV2 && Array.isArray(workflow?.engineeringTrace))
+		observed.engineeringTrace = workflow.engineeringTrace
 	return cancelled || limits.signal?.aborted
 		? {
 				...observed,
@@ -371,6 +371,8 @@ export async function launchExtension(
 }
 
 export async function runLiveProblemSolvingCore(options: {
+	cacheState?: "cold" | "warm"
+	suite?: ProblemSolvingSuite
 	evalRoot: string
 	repositoryRoot: string
 	attemptRoot: string
@@ -385,6 +387,7 @@ export async function runLiveProblemSolvingCore(options: {
 	promptVariants?: ProblemSolvingPromptVariant[]
 	experimentEvidence?: boolean
 }): Promise<{
+	suite?: ProblemSolvingSuite
 	runId: string
 	hostVersion: string
 	modelId: string
@@ -396,7 +399,8 @@ export async function runLiveProblemSolvingCore(options: {
 	promptVariantInstructionSha256: string | null
 	attempts: ProblemSolvingAttemptReport[]
 }> {
-	const manifest = await loadProblemSolvingSet(options.evalRoot)
+	const manifest = await loadCampaignSet(options.evalRoot, options.suite)
+	const labels = manifest.id === "engineering-v2" ? { suite: manifest.id } : {}
 	const availableTasks = selectLiveMeasurementTasks(manifest.tasks)
 	const requestedIds = options.taskIds
 	if (requestedIds && (new Set(requestedIds).size !== requestedIds.length || requestedIds.length === 0)) {
@@ -465,18 +469,22 @@ export async function runLiveProblemSolvingCore(options: {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
 	}
 	const buildIdentity = execSync("git rev-parse HEAD", { cwd: options.repositoryRoot, encoding: "utf8" }).trim()
-	const workingTree = workingTreeIdentity(options.repositoryRoot)
+	const workingTree = workingTreeIdentity(options.repositoryRoot, manifest.id)
 	const extensionBundleSha256 = await extensionBundleDigest(options.repositoryRoot)
 	await fs.mkdir(path.dirname(options.attemptRoot), { recursive: true })
 	await fs.mkdir(options.attemptRoot, { recursive: false })
 	const attempts: ProblemSolvingAttemptReport[] = []
+	const diagnostics = new Map<ProblemSolvingPromptVariant, Awaited<ReturnType<typeof projectEngineeringAttempt>>[]>()
 	for (const task of tasks) {
 		for (let repetition = 1; repetition <= repetitions; repetition++) {
 			for (const promptVariant of orderProblemSolvingPromptVariants(promptVariants, repetition)) {
-				const report = await runProblemSolvingAttempt({
+				let trace: unknown[] | undefined
+				let report = await runProblemSolvingAttempt({
+					...labels,
 					evalRoot: options.evalRoot,
 					repositoryRoot: options.repositoryRoot,
 					taskId: task.id,
+					...(manifest.id === "engineering-v2" ? { predeclaredDigest: task.digest } : {}),
 					attemptRoot: options.attemptRoot,
 					attemptId: `ps-${task.id}-r${repetition}-${promptVariant}`,
 					repetition,
@@ -492,14 +500,43 @@ export async function runLiveProblemSolvingCore(options: {
 					effort,
 					profileDir: options.profileDir,
 					requestLimit,
-					runExtension: (request) => launchExtension(request, options.repositoryRoot, buildIdentity),
+					runExtension: async (request) => {
+						const host = await launchExtension(request, options.repositoryRoot, buildIdentity)
+						trace = host.engineeringTrace
+						return host
+					},
 				})
+				if (manifest.id === "engineering-v2") {
+					const identity = {
+						revision: buildIdentity,
+						workingTree: workingTree.clean ? ("clean" as const) : ("modified" as const),
+						sourceDigest: "sha256:" + workingTree.digest,
+						cacheState: options.cacheState ?? ("unknown" as const),
+						declaredSampleCount: repetitions,
+						promptIds: selection.taskIds,
+						provider: "live-copilot",
+						hostVersion,
+						modelId,
+						reasoningPreference: effort,
+						extensionBundleSha256,
+					}
+					const reports = diagnostics.get(promptVariant) ?? []
+					const projected = await projectEngineeringAttempt(report, trace, identity)
+					report = admitEngineeringAttempt(report, projected)
+					reports.push(projected)
+					diagnostics.set(promptVariant, reports)
+					await fs.writeFile(
+						path.join(options.attemptRoot, `engineering-${promptVariant}.json`),
+						JSON.stringify({ identity, reports }, null, 2) + "\n",
+					)
+				}
 				attempts.push(report)
 				await fs.writeFile(
 					path.join(options.attemptRoot, "report.json"),
 					JSON.stringify(
 						{
 							schemaVersion: 1,
+							...labels,
 							runId,
 							startedAt,
 							generatedAt: new Date().toISOString(),
@@ -530,6 +567,7 @@ export async function runLiveProblemSolvingCore(options: {
 					Boolean(report.providerFailureCode)
 				) {
 					return {
+						...labels,
 						runId,
 						hostVersion,
 						modelId,
@@ -546,6 +584,7 @@ export async function runLiveProblemSolvingCore(options: {
 		}
 	}
 	return {
+		...labels,
 		runId,
 		hostVersion,
 		modelId,
@@ -561,6 +600,14 @@ export async function runLiveProblemSolvingCore(options: {
 
 const isDirectRun = process.argv[1]?.replaceAll("\\", "/").endsWith("problemSolvingLive.ts")
 if (isDirectRun) {
+	const {
+		values: { suite, cacheState },
+	} = parseArgs({ options: { suite: { type: "string" }, cacheState: { type: "string" } } })
+	if (cacheState !== undefined && (suite !== "engineering-v2" || (cacheState !== "cold" && cacheState !== "warm")))
+		throw new Error("engineering-v2 cacheState must be cold or warm")
+	if (suite !== undefined && suite !== "engineering-v2" && suite !== "problem-solving-v1") {
+		throw new Error("Unknown problem-solving suite")
+	}
 	const repositoryRoot = path.resolve(import.meta.dirname, "../../../..")
 	const evalRoot = path.join(repositoryRoot, "evals")
 	const runId =
@@ -574,6 +621,8 @@ if (isDirectRun) {
 	const promptVariants = parsePromptVariants(process.env.PROBLEM_SOLVING_PROMPT_VARIANTS)
 	const requestLimit = Number(process.env.PROBLEM_SOLVING_REQUEST_LIMIT ?? String(DEFAULT_REQUEST_LIMIT))
 	const report = await runLiveProblemSolvingCore({
+		suite,
+		cacheState,
 		evalRoot,
 		repositoryRoot,
 		attemptRoot,
@@ -592,6 +641,7 @@ if (isDirectRun) {
 		JSON.stringify(
 			{
 				runId: report.runId,
+				suite: report.suite,
 				attempts: report.attempts.length,
 				promptVariants: report.promptVariants,
 				solved: report.attempts.filter((attempt) => attempt.countsAsSolving).length,

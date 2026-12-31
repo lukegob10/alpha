@@ -1,16 +1,10 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import { openAiModelInfoSaneDefaults } from "@alpha-code/types"
 
 import { buildTaskToolSurface, type BuildToolsOptions } from "../../task/build-tools"
 import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
 import { isCommandDeniedByPolicy } from "../../agent/ToolPolicy"
-
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
 
 const claudeFamilies = ["claude-sonnet-4.6", "claude-opus-4.7", "claude-haiku-4.5"] as const
 const mutations = [

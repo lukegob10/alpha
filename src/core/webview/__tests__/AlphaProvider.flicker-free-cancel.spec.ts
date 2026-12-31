@@ -63,10 +63,6 @@ vi.mock("../../../utils/path", () => ({
 	getWorkspacePath: vi.fn().mockReturnValue("/test/workspace"),
 }))
 
-vi.mock("../../../shared/embeddingModels", () => ({
-	EMBEDDING_MODEL_PROFILES: [],
-}))
-
 describe("AlphaProvider flicker-free cancel", () => {
 	let provider: AlphaProvider
 	let mockContext: any

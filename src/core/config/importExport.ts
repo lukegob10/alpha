@@ -165,9 +165,6 @@ export async function importSettingsFromPath(
 			providerProfiles.migrations = { ...providerProfiles.migrations, rateLimitSecondsMigrated: true }
 		}
 
-		// OpenAI Compatible settings are now correctly stored in codebaseIndexConfig
-		// They will be imported automatically with the config - no special handling needed
-
 		const referencedIds = [
 			globalSettings.subagentDefaultApiConfigId,
 			...Object.values(globalSettings.subagentApiConfigByRole ?? {}),

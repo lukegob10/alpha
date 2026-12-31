@@ -204,11 +204,13 @@ function commandFixture(
 		terminalProcess,
 		emitLine: (line: string) => handlers.onLine(line, terminalProcess as unknown as AlphaTerminalProcess),
 		surface,
-		finish: async (exit: number | ExitCodeDetails) => {
+		finish: async (exit: number | ExitCodeDetails, output?: string) => {
 			const details = typeof exit === "number" ? { exitCode: exit } : exit
-			unreadOutput = details.signalName
-				? `process terminated by ${details.signalName}`
-				: `process completed with ${details.exitCode ?? "unknown exit code"}`
+			unreadOutput =
+				output ??
+				(details.signalName
+					? `process terminated by ${details.signalName}`
+					: `process completed with ${details.exitCode ?? "unknown exit code"}`)
 			handlers.onShellExecutionComplete(details, terminalProcess as unknown as AlphaTerminalProcess)
 			await handlers.onCompleted(unreadOutput, terminalProcess as unknown as AlphaTerminalProcess)
 			await evidenceSettled
@@ -558,6 +560,37 @@ describe("native command transaction consistency", () => {
 		} finally {
 			commandSessionRegistry.releaseForTask(fixture.task)
 		}
+	})
+
+	it.each([false, true])("adds verification feedback only to the model projection (polled: %s)", async (poll) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+		const fixture = commandFixture()
+		const output = "not ok 1 - totals\n  stack: |-\n    calculate (src/totals.js:44:6)"
+		const launch = fixture.run("start", "exec_command", { cmd: "node --test" })
+		expect(await Promise.race([fixture.launched.then(() => "launched"), launch])).toBe("launched")
+		if (poll) await vi.advanceTimersByTimeAsync(10_100)
+		await fixture.finish(1, output)
+		await vi.advanceTimersByTimeAsync(100)
+		const initial = (await launch).results[0]
+		const final = poll
+			? (
+					await fixture.run("end", "write_stdin", {
+						session_id: initial.commandResult!.session_id,
+						yield_time_ms: 0,
+					})
+				).results[0]
+			: initial
+		if (poll) expect(initial.content).not.toContain("Verification failed")
+		expect(final).toMatchObject({
+			status: "success",
+			executionStatus: "error",
+			exitCode: 1,
+			commandResult: { exit_code: 1, output },
+		})
+		expect(final.content).toContain("Verification failed")
+		expect(final.content).toContain("src/totals.js:44:6")
+		expect(final.content).toContain(output)
+		expect(fixture.task.getCommandExecutionEvidence()[0]).toMatchObject({ status: "failed", exitCode: 1 })
 	})
 
 	it("retains a normal nonzero exec_command exit as a successful transaction", async () => {

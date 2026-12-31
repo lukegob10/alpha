@@ -173,7 +173,7 @@ test("rejects shell text supplied as an editor option", () => {
 })
 
 test("checks the host-targeted artifact and requires answers to interactive prompts", async () => {
-	const { hostVsixTarget } = await import("../src/lancedb-native.mjs")
+	const { hostVsixTarget } = await import("./vsix-target.mjs")
 	const artifactName = `alpha-1.2.3-${hostVsixTarget()}.vsix`
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alpha-installer-target-")))
 	try {

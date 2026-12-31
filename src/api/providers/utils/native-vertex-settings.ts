@@ -4,7 +4,7 @@ import { t } from "../../../i18n"
 
 /** Preserve saved route intent: removing a gateway must never silently dispatch to Google instead. */
 export function assertNativeVertexSettings(options: object): void {
-	if (hasCustomVertexConnection(options)) throw new Error(t("embeddings:serviceFactory.vertexGatewayRemoved"))
+	if (hasCustomVertexConnection(options)) throw new Error(t("common:errors.vertexGatewayRemoved"))
 }
 
 const requiredString = z.string().min(1)
@@ -62,9 +62,9 @@ export function getNativeVertexGoogleAuthOptions({
 	try {
 		decoded = JSON.parse(vertexJsonCredentials)
 	} catch {
-		throw new Error(t("embeddings:serviceFactory.vertexInvalidCredentials"))
+		throw new Error(t("common:errors.vertexInvalidCredentials"))
 	}
 	const credential = googleCredentialSchema.safeParse(decoded)
-	if (!credential.success) throw new Error(t("embeddings:serviceFactory.vertexInvalidCredentials"))
+	if (!credential.success) throw new Error(t("common:errors.vertexInvalidCredentials"))
 	return { credentials: credential.data }
 }

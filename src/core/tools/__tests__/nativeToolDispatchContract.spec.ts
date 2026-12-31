@@ -137,14 +137,17 @@ describe("native tool production dispatch contract", () => {
 	it.each([
 		{ name: "Code", mode: "code", schemas: getNativeTools() },
 		{ name: "Plan", mode: "architect", schemas: getNativeTools({ planMode: true }) },
-	])("never registers retired file descriptors on the $name surface", ({ mode, schemas }) => {
+	])("exposes only active file tools on the $name surface", ({ mode, schemas }) => {
 		const registry = new ToolRegistry({
 			nativeTools: [...schemas, ...getLegacyFileToolSchemas()],
 		})
 		const surface = createTaskToolSurface({ registry, schemas, mode })
 		const names = schemas.flatMap((schema) => (schema.type === "function" ? [schema.function.name] : []))
 
-		for (const name of ["read_file", "list_files", "search_files"]) {
+		expect(names).toContain("search_files")
+		expect(surface.isCallable("search_files")).toBe(true)
+		expect(surface.resolve("search_files")?.execute).toBeTypeOf("function")
+		for (const name of ["read_file", "list_files"]) {
 			expect(names, name).not.toContain(name)
 			expect(registry.resolve(name), name).toBeUndefined()
 			expect(surface.resolve(name), name).toBeUndefined()

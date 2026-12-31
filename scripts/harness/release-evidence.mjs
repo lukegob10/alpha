@@ -5,7 +5,7 @@ import { lstat, mkdir, readdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { promisify } from "node:util"
 import { pathToFileURL } from "node:url"
-import { hostVsixTarget } from "../../src/lancedb-native.mjs"
+import { hostVsixTarget } from "../vsix-target.mjs"
 import { pnpmInvocation } from "./pnpm.mjs"
 import { readJson } from "./release-quality.mjs"
 

@@ -16,12 +16,6 @@ import type { TaskToolSurface } from "../../tools/TaskToolSurface"
 import { Task } from "../Task"
 import { TaskToolCatalogCache } from "../TaskToolCatalogCache"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
-
 const READ_COMMAND = "rg --no-config -n ALPHA_E2E_EARLY_READ_PROOF alpha-e2e-stream-read-proof.txt"
 const LATER_READ_COMMAND = "rg --no-config -n ALPHA_E2E_LATER_READ_PROOF alpha-e2e-stream-read-proof.txt"
 

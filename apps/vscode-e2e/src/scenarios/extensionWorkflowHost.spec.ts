@@ -1293,6 +1293,7 @@ test("E2E approval identity hashes effective settings without binding to workspa
 	const first = createHost(path.join(workspace, "first"), 40)
 	const samePolicy = createHost(path.join(workspace, "second"), 40)
 	const differentRequestLimit = createHost(path.join(workspace, "third"), 41)
+	const engineering = createHost(path.join(workspace, "fourth"), 40)
 	try {
 		assert.equal(
 			first.host.e2eApprovalPolicySha256(),
@@ -1303,15 +1304,27 @@ test("E2E approval identity hashes effective settings without binding to workspa
 			first.host.startProblem("Run the workspace task."),
 			samePolicy.host.startProblem("Run the workspace task."),
 			differentRequestLimit.host.startProblem("Run the workspace task."),
+			engineering.host.startProblem("Run the workspace task.", true),
 		])
 		const firstDigest = first.host.e2eApprovalPolicySha256()
 		assert.match(firstDigest ?? "", /^[a-f0-9]{64}$/)
 		assert.equal(samePolicy.host.e2eApprovalPolicySha256(), firstDigest)
 		assert.notEqual(differentRequestLimit.host.e2eApprovalPolicySha256(), firstDigest)
 		assert.equal(first.getConfiguration()?.alwaysAllowExecute, true)
+		assert.ok(first.getConfiguration()?.disabledTools?.includes("navigate_code"))
+		assert.deepEqual(
+			engineering.getConfiguration()?.disabledTools,
+			first.getConfiguration()?.disabledTools?.filter((name) => name !== "navigate_code"),
+		)
+		assert.notEqual(engineering.host.e2eApprovalPolicySha256(), firstDigest)
 		assert.deepEqual(first.getConfiguration()?.allowedCommands, [])
 		assert.equal(first.getConfiguration()?.alwaysAllowWriteOutsideWorkspace, false)
 	} finally {
-		await Promise.all([first.host.dispose(), samePolicy.host.dispose(), differentRequestLimit.host.dispose()])
+		await Promise.all([
+			first.host.dispose(),
+			samePolicy.host.dispose(),
+			differentRequestLimit.host.dispose(),
+			engineering.host.dispose(),
+		])
 	}
 })

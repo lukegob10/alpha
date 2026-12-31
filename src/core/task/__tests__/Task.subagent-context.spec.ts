@@ -624,14 +624,7 @@ describe("Task managed-child context authority", () => {
 					},
 				],
 				runtimePolicy: {
-					allowedTools: [
-						"read_file",
-						"search_files",
-						"list_files",
-						"codebase_search",
-						"skill",
-						"attempt_completion",
-					],
+					allowedTools: ["read_file", "search_files", "list_files", "skill", "attempt_completion"],
 				},
 			},
 		}) as Task

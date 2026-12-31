@@ -103,9 +103,9 @@ class ProportionalContextScriptedAI {
 
 		const turn = runtime.requests.length
 		if (this.scenario === "known-file-lookup" && turn === 1) {
-			assert.ok(metadata.tools.some((tool) => record(record(tool)?.function)?.name === "exec_command"))
-			for (const legacyName of ["read_file", "list_files", "search_files", "codebase_search"])
-				assert.ok(!metadata.tools.some((tool) => record(record(tool)?.function)?.name === legacyName))
+			const names = metadata.tools.map((tool) => record(record(tool)?.function)?.name)
+			for (const name of ["exec_command", "search_files"]) assert.ok(names.includes(name), name)
+			for (const legacyName of ["read_file", "list_files"]) assert.ok(!names.includes(legacyName), legacyName)
 			runtime.emittedToolCalls.push("exec_command")
 			yield {
 				type: "tool_call",

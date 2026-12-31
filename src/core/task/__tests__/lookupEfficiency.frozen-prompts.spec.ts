@@ -3,7 +3,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import type { TaskWorkPlan } from "@alpha-code/types"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import { classifyRequestWorkClass } from "../../agent/requestWorkClass"
 import { isToolAllowed } from "../../agent/ToolPolicy"
@@ -12,18 +12,12 @@ import { Task, type CommandExecutionEvidence } from "../Task"
 import { buildNativeToolsArrayWithRestrictions, type BuildToolsOptions } from "../build-tools"
 import { TaskToolCatalogCache } from "../TaskToolCatalogCache"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isSearchAvailable: true }),
-	},
-}))
-
 const casesPath = path.join(
 	path.dirname(fileURLToPath(import.meta.url)),
 	"../../../../evals/lookup-efficiency/cases.json",
 )
 
-const RETIRED_LOOKUP_NAMES = ["list_files", "read_file", "search_files"]
+const RETIRED_LOOKUP_NAMES = ["list_files", "read_file"]
 
 const leftoverPlan: TaskWorkPlan = {
 	objective: "Fix behavior",
@@ -140,8 +134,10 @@ describe("lookup-efficiency frozen prompts CI shape", () => {
 		for (const fixture of cases) {
 			const result = await buildNativeToolsArrayWithRestrictions(options({ userRequestText: fixture.prompt }))
 			expect(namesOf(result.tools), fixture.id).toEqual(namesOf(baseline.tools))
-			expect(namesOf(result.tools), fixture.id).toContain("codebase_search")
-			expect(result.surface?.isCallable("codebase_search"), fixture.id).toBe(true)
+			expect(namesOf(result.tools), fixture.id).toContain("navigate_code")
+			expect(result.surface?.isCallable("navigate_code"), fixture.id).toBe(true)
+			expect(namesOf(result.tools), fixture.id).toContain("search_files")
+			expect(result.surface?.isCallable("search_files"), fixture.id).toBe(true)
 			for (const retired of RETIRED_LOOKUP_NAMES) {
 				expect(result.surface?.isCallable(retired), `${fixture.id} ${retired}`).toBe(false)
 			}

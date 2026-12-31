@@ -102,6 +102,7 @@ describe("getSharedToolUseSection", () => {
 			"interrupt_agent",
 			"list_agents",
 			"request_user_input",
+			"search_files",
 			"send_message",
 			"spawn_agent",
 			"update_plan",
@@ -113,7 +114,7 @@ describe("getSharedToolUseSection", () => {
 		for (const name of referencedNames) {
 			expect(suppliedNames, `${name} is named in the prompt`).toContain(name)
 		}
-		expect(prompt).not.toMatch(/\b(?:read_file|list_files|search_files|codebase_search)\b/)
+		expect(prompt).not.toMatch(/\b(?:read_file|list_files)\b/)
 	})
 
 	it("removes retired tool names from current prompt overlays", () => {

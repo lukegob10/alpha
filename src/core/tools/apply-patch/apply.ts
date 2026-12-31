@@ -10,7 +10,10 @@ import { seekSequence } from "./seek-sequence"
  * Error during patch application.
  */
 export class ApplyPatchError extends Error {
-	constructor(message: string) {
+	constructor(
+		message: string,
+		readonly expectedLines?: readonly string[],
+	) {
 		super(message)
 		this.name = "ApplyPatchError"
 	}
@@ -48,7 +51,9 @@ function computeReplacements(
 		if (chunk.changeContext !== null) {
 			const idx = seekSequence(originalLines, [chunk.changeContext], lineIndex, false)
 			if (idx === null) {
-				throw new ApplyPatchError(`Failed to find context '${chunk.changeContext}' in ${filePath}`)
+				throw new ApplyPatchError(`Failed to find context '${chunk.changeContext}' in ${filePath}`, [
+					chunk.changeContext,
+				])
 			}
 			lineIndex = idx + 1
 		}
@@ -94,6 +99,7 @@ function computeReplacements(
 		} else {
 			throw new ApplyPatchError(
 				`Failed to find expected lines in ${filePath}:\n${chunk.oldLines.join("\n").substring(0, 200)}${chunk.oldLines.join("\n").length > 200 ? "..." : ""}`,
+				chunk.changeContext ? [chunk.changeContext, ...chunk.oldLines.slice(0, 12)] : chunk.oldLines,
 			)
 		}
 	}

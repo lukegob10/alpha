@@ -1,0 +1,27 @@
+[
+	{
+		"path": "src/packages/settings/policy.js",
+		"before": "value < 1",
+		"after": "value < 0"
+	},
+	{
+		"path": "src/packages/settings/resolve.js",
+		"before": "parseRefresh(workspace.refreshSeconds) || parseRefresh(profile.refreshSeconds)",
+		"after": "parseRefresh(workspace.refreshSeconds) ?? parseRefresh(profile.refreshSeconds)"
+	},
+	{
+		"path": "src/packages/settings/store.js",
+		"before": "if (refreshSeconds && refreshSeconds !== defaultRefresh)",
+		"after": "if (refreshSeconds !== defaultRefresh)"
+	},
+	{
+		"path": "src/packages/inbox/sync.js",
+		"before": "const handle = clock.repeat(tick, refreshSeconds * 1000)",
+		"after": "if (refreshSeconds === 0) return () => {}\n\tconst handle = clock.repeat(tick, refreshSeconds * 1000)"
+	},
+	{
+		"path": "src/packages/console/summary.js",
+		"before": "const refresh = \"Every \" + refreshSeconds + \"s\"",
+		"after": "const refresh = refreshSeconds === 0 ? \"Paused\" : \"Every \" + refreshSeconds + \"s\""
+	}
+]

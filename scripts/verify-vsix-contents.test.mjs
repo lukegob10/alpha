@@ -11,7 +11,7 @@ import process from "node:process"
 import vm from "node:vm"
 import { zipSync } from "fflate"
 
-import { hostVsixTarget, lanceDbBindingForTarget } from "../src/lancedb-native.mjs"
+import { hostVsixTarget } from "./vsix-target.mjs"
 import treeSitterGrammars from "../src/services/tree-sitter/grammars.json" with { type: "json" }
 import {
 	captureExtensionBuildSource,
@@ -98,7 +98,6 @@ const required = [
 	...toolRuntimeEntries,
 	...noticeEntries,
 ]
-if (lanceDbBindingForTarget(hostTarget)) required.push(`extension/dist/${lanceDbBindingForTarget(hostTarget)}`)
 if (/^(?:win32|darwin)-/u.test(hostTarget))
 	required.push(
 		`extension/dist/node_modules/@vscode/ripgrep/bin/${hostTarget.startsWith("win32-") ? "rg.exe" : "rg"}`,
@@ -362,47 +361,41 @@ test("VSIX content verification rejects a truncated ZIP directory", async () => 
 	})
 })
 
-for (const [target, binding] of [
-	["win32-x64", "lancedb.win32-x64-msvc.node"],
-	["win32-arm64", "lancedb.win32-arm64-msvc.node"],
-	["darwin-arm64", "lancedb.darwin-arm64.node"],
-	["darwin-x64", null],
-	["linux-x64", "lancedb.linux-x64-gnu.node"],
-	["linux-arm64", "lancedb.linux-arm64-gnu.node"],
-	["alpine-x64", "lancedb.linux-x64-musl.node"],
-	["alpine-arm64", "lancedb.linux-arm64-musl.node"],
-])
-	test(`VSIX verification requires the declared ${target} platform's binding independently of the verifier host`, async () => {
-		const platformEntries = required.filter(
-			(entry) =>
-				!entry.endsWith(".node") && !entry.startsWith("extension/dist/node_modules/@vscode/ripgrep/bin/"),
-		)
-		if (binding) platformEntries.push(`extension/dist/${binding}`)
-		if (/^(?:win32|darwin)-/u.test(target))
-			platformEntries.push(
-				`extension/dist/node_modules/@vscode/ripgrep/bin/${target.startsWith("win32-") ? "rg.exe" : "rg"}`,
-			)
+for (const target of [
+	"win32-x64",
+	"win32-arm64",
+	"darwin-arm64",
+	"darwin-x64",
+	"linux-x64",
+	"linux-arm64",
+	"alpine-x64",
+	"alpine-arm64",
+]) {
+	test(`VSIX verification checks ${target} ripgrep independently of the verifier host`, async () => {
+		const bin = "extension/dist/node_modules/@vscode/ripgrep/bin/"
+		const entries = required.filter((entry) => !entry.startsWith(bin))
+		const executable = bin + (target.startsWith("win32-") ? "rg.exe" : "rg")
+		const bundled = /^(?:win32|darwin)-/u.test(target)
+		if (bundled) entries.push(executable)
 		await withArchive(
-			platformEntries,
+			entries,
 			async ({ archive, content, pack }) => {
-				assert.equal(runVerifier([archive, "--target", target]).status, 0)
-				if (binding) {
-					await rm(path.join(content, "extension/dist", binding))
-					pack()
-					const missing = runVerifier([archive])
-					assert.equal(missing.status, 1)
-					assert.ok(missing.stderr.includes(binding))
-				} else {
-					await writeFile(path.join(content, "extension/dist/lancedb.darwin-arm64.node"), "wrong platform")
-					pack()
-					const incompatible = runVerifier([archive])
-					assert.equal(incompatible.status, 1)
-					assert.match(incompatible.stderr, /incompatible LanceDB bindings/u)
+				const verified = runVerifier([archive, "--target", target])
+				assert.equal(verified.status, 0, verified.stderr)
+				if (bundled) await rm(path.join(content, executable))
+				else {
+					await mkdir(path.join(content, bin), { recursive: true })
+					await writeFile(path.join(content, executable), "unexpected executable")
 				}
+				pack()
+				const wrong = runVerifier([archive])
+				assert.equal(wrong.status, 1)
+				assert.ok(wrong.stderr.includes(executable))
 			},
 			target,
 		)
 	})
+}
 
 test("VSIX verification refuses untargeted, unsupported, mismatched and ambiguous platform metadata", async () => {
 	await withArchive(required, async ({ archive, content, pack }) => {
@@ -474,16 +467,7 @@ for (const [label, manifest] of [
 	})
 }
 
-test("VSIX verification refuses extra native platforms and oversized manifest allocations", async () => {
-	const otherBinding =
-		lanceDbBindingForTarget(hostTarget) === "lancedb.linux-x64-gnu.node"
-			? "lancedb.win32-x64-msvc.node"
-			: "lancedb.linux-x64-gnu.node"
-	await withArchive([...required, `extension/dist/${otherBinding}`], ({ archive }) => {
-		const result = runVerifier([archive])
-		assert.equal(result.status, 1)
-		assert.match(result.stderr, /incompatible LanceDB bindings/u)
-	})
+test("VSIX verification refuses oversized manifest allocations", async () => {
 	await withArchive(required, ({ archive }) => {
 		updateZipEntry(archive, "extension.vsixmanifest", (bytes, central, local) => {
 			bytes.writeUInt32LE(32 * 1024 * 1024, central + 24)

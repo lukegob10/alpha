@@ -10,12 +10,7 @@ import type {
 	AlphaApiReqInfo,
 	AlphaAskUseMcpServer,
 } from "@alpha-code/types"
-import {
-	browserToolNames,
-	codebaseSearchResultSchema,
-	followUpDataSchema,
-	userInputResponseDataSchema,
-} from "@alpha-code/types"
+import { browserToolNames, followUpDataSchema, userInputResponseDataSchema } from "@alpha-code/types"
 
 import { Mode } from "@alpha/modes"
 import { parseProposedPlan } from "@alpha/plan-mode"
@@ -59,9 +54,7 @@ import { CommandExecution } from "./CommandExecution"
 import { CommandExecutionError } from "./CommandExecutionError"
 import { AutoApprovedRequestLimitWarning } from "./AutoApprovedRequestLimitWarning"
 import { InProgressRow, CondensationResultRow, CondensationErrorRow, TruncationResultRow } from "./context-management"
-import CodebaseSearchResultsDisplay from "./CodebaseSearchResultsDisplay"
-import { CodebaseSearchActivity } from "./CodebaseSearchActivity"
-import { FileSearchBatch } from "./FileSearchBatch"
+import { FileSearchBatch, FileSearchQuery } from "./FileSearchBatch"
 import { McpExecution } from "./McpExecution"
 import { ChatTextArea } from "./ChatTextArea"
 import { useSelectedModel } from "../ui/hooks/useSelectedModel"
@@ -746,9 +739,6 @@ const ChatRowContentInner = ({
 						</div>
 					</ActivityStep>
 				)
-			case "codebaseSearch": {
-				return <CodebaseSearchActivity {...activityProps} query={tool.query} path={tool.path} />
-			}
 			case "ticket":
 				return <TicketActivity tool={tool} />
 			case "goal":
@@ -974,7 +964,7 @@ const ChatRowContentInner = ({
 						</div>
 					</ActivityStep>
 				)
-			case "searchFiles":
+			case "searchFiles": {
 				if (tool.batchSearches?.length) {
 					return (
 						<FileSearchBatch
@@ -990,6 +980,7 @@ const ChatRowContentInner = ({
 					)
 				}
 
+				const path = (tool.path ?? "") + (tool.filePattern ? `/(${tool.filePattern})` : "")
 				return (
 					<ActivityStep
 						{...activityProps}
@@ -1008,19 +999,22 @@ const ChatRowContentInner = ({
 							</>
 						}>
 						<div className="pl-6">
-							<code className="mb-2 block whitespace-pre-wrap break-words text-sm text-vscode-foreground [overflow-wrap:anywhere]">
-								{tool.regex}
-							</code>
-							<CodeAccordion
-								path={tool.path! + (tool.filePattern ? `/(${tool.filePattern})` : "")}
-								code={tool.content}
-								language="shellsession"
-								isExpanded={isExpanded}
-								onToggleExpand={handleToggleExpand}
-							/>
+							<FileSearchQuery search={tool} />
+							{tool.content ? (
+								<CodeAccordion
+									path={path}
+									code={tool.content}
+									language="shellsession"
+									isExpanded={isExpanded}
+									onToggleExpand={handleToggleExpand}
+								/>
+							) : (
+								<code className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{path}</code>
+							)}
 						</div>
 					</ActivityStep>
 				)
+			}
 			case "switchMode":
 				return (
 					<ActivityStep
@@ -1723,17 +1717,6 @@ const ChatRowContentInner = ({
 						return <TruncationResultRow data={message.contextTruncation} />
 					}
 					return null
-				case "codebase_search_result": {
-					const envelope = safeJsonParse<{ content?: unknown }>(message.text)
-					const parsed = codebaseSearchResultSchema.safeParse(envelope?.content)
-					return (
-						<CodebaseSearchResultsDisplay
-							results={parsed.success ? parsed.data.results : []}
-							diagnostics={parsed.success ? parsed.data.diagnostics : undefined}
-							{...activityProps}
-						/>
-					)
-				}
 				case "user_edit_todos":
 					return (
 						<ToolUseBlock>

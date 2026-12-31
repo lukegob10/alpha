@@ -421,22 +421,19 @@
 		"didViewRecursiveOutsideWorkspace": "Alpha recursively viewed all files in this directory (outside workspace)",
 		"wantsToViewMultipleDirectories": "Alpha wants to view multiple directories",
 		"wantsToSearch": "Alpha wants to search a directory",
+		"literal": "Literal text",
+		"regex": "Regular expression",
+		"output": {
+			"content": "Matching lines",
+			"files": "Matching files",
+			"count": "Match counts"
+		},
+		"searchFailed": "Search failed",
 		"didSearch": "Alpha searched a directory",
 		"wantsToSearchMultiple": "Alpha wants to run {{count}} file searches",
 		"didSearchMultiple": "Alpha ran {{count}} file searches",
 		"wantsToSearchOutsideWorkspace": "Alpha wants to search a directory (outside workspace)",
 		"didSearchOutsideWorkspace": "Alpha searched a directory (outside workspace)"
-	},
-	"codebaseSearch": {
-		"partialCoverageNote": "Showing available matches. The index or retrieval is incomplete; use file search to verify missing evidence.",
-		"title": "Codebase search",
-		"wantsToSearch": "Alpha wants to search the codebase for <code>{{query}}</code>",
-		"wantsToSearchWithPath": "Alpha wants to search the codebase for <code>{{query}}</code> in <code>{{path}}</code>",
-		"didSearch_one": "Found 1 result",
-		"didSearch_other": "Found {{count}} results",
-		"resultTooltip": "Hybrid rank score: {{score}} (click to open file)",
-		"contextBudgetNote": "Some matches did not fit within the search context budget.",
-		"resultLimitNote": "Additional matches were omitted at the configured chunk limit."
 	},
 	"commandOutput": "Command Output",
 	"commandExecution": {
@@ -566,7 +563,7 @@
 			"goToSettingsButton": "Go to Settings"
 		},
 		"release": {
-			"description": "Retry keeps your draft and attached images. Checkpoint restores stop if they find a nested Git repository. Scheduled tasks can now notify you when they need approval."
+			"description": "Alpha can search your workspace without indexing setup, follow symbols to their implementations and callers, and use diagnostics to recover from failed edits and tests."
 		}
 	},
 	"crossTasks": {
@@ -689,14 +686,6 @@
 			"description": "Alpha has reached the auto-approved cost limit of ${{count}}. Would you like to reset the cost and proceed with the task?",
 			"button": "Reset and Continue"
 		}
-	},
-	"indexingStatus": {
-		"ready": "Index ready",
-		"indexing": "Embeddings catching up ({{percentage}}%). Current saved edits remain searchable.",
-		"indexed": "Indexed",
-		"error": "Index error",
-		"status": "Index status",
-		"stopping": "Stopping indexing..."
 	},
 	"versionIndicator": {
 		"ariaLabel": "Version {{version}} - Click to view release notes"

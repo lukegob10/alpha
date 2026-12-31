@@ -1,16 +1,10 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import type { SubagentRole } from "@alpha-code/types"
 
 import { Task, getSubagentAllowedToolNames } from "../Task"
 import { buildNativeToolsArrayWithRestrictions } from "../build-tools"
 import type { AlphaProvider } from "../../webview/AlphaProvider"
-
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
 
 const managedChild = (role: SubagentRole, allowedTools?: string[], read = true): Task =>
 	Object.assign(Object.create(Task.prototype), {

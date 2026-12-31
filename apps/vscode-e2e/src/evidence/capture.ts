@@ -137,7 +137,6 @@ const TASK_PERFORMANCE_PHASES = new Set([
 const DECISIONS = new Set(["approved", "denied", "cancelled"])
 
 const TOOL_CATEGORIES: Readonly<Record<string, string>> = {
-	codebase_search: "search",
 	search_files: "search",
 	read_file: "read",
 	read_command_output: "read",

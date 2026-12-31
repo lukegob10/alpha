@@ -3,7 +3,7 @@
 	"displayName": "%extension.displayName%",
 	"description": "%extension.description%",
 	"publisher": "AlphaInc",
-	"version": "3.2.53",
+	"version": "3.2.54",
 	"icon": "assets/icons/icon.png",
 	"galleryBanner": {
 		"color": "#617A91",
@@ -758,6 +758,18 @@
 					"maximum": 1048576,
 					"description": "%settings.projectDocMaxBytes.description%"
 				},
+				"alpha.additionalContextGetter": {
+					"type": "boolean",
+					"scope": "application",
+					"default": false,
+					"description": "%settings.additionalContextGetter.description%"
+				},
+				"alpha.mcpDirectCallMixedOutput": {
+					"type": "boolean",
+					"scope": "application",
+					"default": false,
+					"description": "%settings.mcpDirectCallMixedOutput.description%"
+				},
 				"alpha.apiRequestTimeout": {
 					"type": "number",
 					"default": 600,
@@ -769,13 +781,6 @@
 					"type": "boolean",
 					"default": false,
 					"description": "%settings.newTaskRequireTodos.description%"
-				},
-				"alpha.codeIndex.embeddingBatchSize": {
-					"type": "number",
-					"default": 60,
-					"minimum": 1,
-					"maximum": 200,
-					"description": "%settings.codeIndex.embeddingBatchSize.description%"
 				},
 				"alpha.debugProxy.enabled": {
 					"type": "boolean",
@@ -818,14 +823,11 @@
 		"@aws/bedrock-token-generator": "1.1.0",
 		"@google/genai": "^1.47.0",
 		"@imagemagick/magick-wasm": "0.0.44",
-		"@lancedb/lancedb": "^0.27.2",
 		"@modelcontextprotocol/sdk": "1.32.0",
-		"@qdrant/js-client-rest": "^1.14.0",
 		"@alpha-code/core": "workspace:^",
 		"@alpha-code/ipc": "workspace:^",
 		"@alpha-code/types": "workspace:^",
 		"@vscode/ripgrep": "^1.17.0",
-		"async-mutex": "^0.5.0",
 		"axios": "^1.20.0",
 		"cheerio": "^1.0.0",
 		"chokidar": "^4.0.1",

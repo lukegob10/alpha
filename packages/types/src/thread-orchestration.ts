@@ -32,6 +32,8 @@ export interface ThreadListResult {
 }
 
 export interface ThreadReadOptions {
+	/** Case-sensitive literal search over visible history in the calling thread. */
+	query?: string
 	cursor?: string
 	turnLimit?: number
 	includeOutputs?: boolean
@@ -64,7 +66,7 @@ export interface ThreadReadResult {
 		createdAt: number
 		updatedAt: number
 	}
-	page: { order: "newest_first"; limit: number; hasMore: boolean; nextCursor: string | null }
+	page: { order: "newest_first"; limit: number; hasMore: boolean; nextCursor: string | null; excerpts?: true }
 	turns: ThreadTurnSummary[]
 }
 

@@ -6,7 +6,7 @@ import { createRequire } from "node:module"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { hostVsixTarget, lanceDbBindingForTarget, resolveLanceDbNativeDependencies } from "../src/lancedb-native.mjs"
+import { assertVsixTarget, hostVsixTarget } from "./vsix-target.mjs"
 import { validatePackageMetadata } from "./install-vsix.js"
 
 const repository = fileURLToPath(new URL("../", import.meta.url))
@@ -19,7 +19,7 @@ export function packageVsix(argv = [], { root = repository, hostTarget = hostVsi
 		}
 		target = argv[1]
 	}
-	lanceDbBindingForTarget(target)
+	assertVsixTarget(target)
 	if (target !== hostTarget) {
 		throw new Error(`Build VSIX target ${target} on a matching host; current host target is ${hostTarget}`)
 	}
@@ -28,7 +28,6 @@ export function packageVsix(argv = [], { root = repository, hostTarget = hostVsi
 	const manifestPath = path.join(extensionDirectory, "package.json")
 	const extensionRequire = createRequire(manifestPath)
 	const { name, version } = validatePackageMetadata(JSON.parse(readFileSync(manifestPath, "utf8")))
-	resolveLanceDbNativeDependencies(extensionRequire, target)
 	const outputDirectory = path.join(root, "bin")
 	const output = path.join(outputDirectory, `${name}-${version}-${target}.vsix`)
 	mkdirSync(outputDirectory, { recursive: true })

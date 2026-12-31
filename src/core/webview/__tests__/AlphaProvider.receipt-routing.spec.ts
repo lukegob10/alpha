@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { memorySettingsSchema, type TaskApprovalModeUpdate, type WebviewMessage } from "@alpha-code/types"
-import * as vscode from "vscode"
+import type * as vscode from "vscode"
 
 import { AlphaProvider } from "../AlphaProvider"
 import type { Task } from "../../task/Task"
@@ -73,47 +73,6 @@ const createProvider = () => {
 }
 
 describe("webview selection ownership at receipt", () => {
-	it.each([false, true])("binds a queued index clear to its registered workspace (removed: %s)", async (removed) => {
-		const { provider, receive, entered, finish } = createProvider()
-		const first = { uri: vscode.Uri.file("/workspace/first"), name: "first", index: 0 }
-		const second = { uri: vscode.Uri.file("/workspace/second"), name: "second", index: 1 }
-		const firstManager = { clearIndexData: vi.fn(async () => undefined) }
-		const secondManager = { clearIndexData: vi.fn(async () => undefined) }
-		const previousFolders = vscode.workspace.workspaceFolders
-		Object.assign(vscode.workspace, { workspaceFolders: [first, second] })
-		Object.assign(provider, {
-			getCurrentWorkspaceCodeIndexManager: () =>
-				vscode.workspace.workspaceFolders?.[0] === first ? firstManager : secondManager,
-		})
-		const pending = receive({ type: "condenseTaskContextRequest", text: "first" })
-		await entered.promise
-		const request = {
-			type: "clearIndexData",
-			codeIndexWorkspacePath: first.uri.fsPath,
-			requestId: "clear-first",
-		} satisfies WebviewMessage
-		const queued = receive(request)
-		try {
-			Object.assign(vscode.workspace, { workspaceFolders: removed ? [second, { ...first }] : [second, first] })
-			finish.resolve()
-			await Promise.all([pending, queued])
-			expect(firstManager.clearIndexData).toHaveBeenCalledTimes(removed ? 0 : 1)
-			expect(secondManager.clearIndexData).not.toHaveBeenCalled()
-			expect(provider.postMessageToWebview).toHaveBeenCalledWith({
-				type: "indexCleared",
-				requestId: "clear-first",
-				values: expect.objectContaining({ success: !removed, workspacePath: first.uri.fsPath }),
-			})
-
-			await receive({ ...request, requestId: "stale-renderer" })
-			expect(firstManager.clearIndexData).toHaveBeenCalledTimes(removed ? 0 : 1)
-			expect(secondManager.clearIndexData).not.toHaveBeenCalled()
-		} finally {
-			finish.resolve()
-			Object.assign(vscode.workspace, { workspaceFolders: previousFolders })
-		}
-	})
-
 	it("does not apply a queued project MCP action to a same-named server in a different project", async () => {
 		const { provider, receive, entered, finish } = createProvider()
 		let projectPath = "/workspace/first"

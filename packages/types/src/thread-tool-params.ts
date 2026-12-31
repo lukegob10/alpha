@@ -21,13 +21,15 @@ export const listArchivedThreadsParamsSchema = z
 	.strict()
 export const readThreadParamsSchema = z
 	.object({
-		threadId: threadIdSchema,
+		threadId: threadIdSchema.optional(),
+		query: z.string().min(1).max(256).regex(/\S/).optional(),
 		cursor: z.string().optional(),
 		turnLimit: z.number().int().min(1).max(10).optional(),
 		includeOutputs: z.boolean().optional(),
 		maxOutputCharsPerItem: z.number().int().min(0).max(20_000).optional(),
 	})
 	.strict()
+	.refine(({ threadId, query }) => threadId !== undefined || query !== undefined, "Provide threadId or query")
 export const waitThreadsParamsSchema = z
 	.object({
 		targets: z

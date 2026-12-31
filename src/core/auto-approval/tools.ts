@@ -5,12 +5,5 @@ export function isWriteToolAction(tool: AlphaSayTool): boolean {
 }
 
 export function isReadOnlyToolAction(tool: AlphaSayTool): boolean {
-	return [
-		"readFile",
-		"listFiles",
-		"listFilesTopLevel",
-		"listFilesRecursive",
-		"searchFiles",
-		"codebaseSearch",
-	].includes(tool.tool)
+	return ["readFile", "listFiles", "listFilesTopLevel", "listFilesRecursive", "searchFiles"].includes(tool.tool)
 }

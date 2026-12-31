@@ -1,4 +1,9 @@
 import { createHash } from "crypto"
+import type { GetAdditionalContextParams } from "@alpha-code/types"
+
+export type AdditionalContextSnapshot = Readonly<
+	Record<GetAdditionalContextParams["key"], string> & { taskId: string; instanceId: string }
+>
 
 export interface EnvironmentField {
 	name: string
@@ -32,6 +37,12 @@ export class EnvironmentContext {
 	private revision = 0
 	private outputCursor?: TerminalOutputCursor
 	private outputRevision = 0
+	private deferred?: AdditionalContextSnapshot
+
+	/** Tool catalogs capture this immutable reference, never an accessor to mutable editor state. */
+	get additionalContext(): AdditionalContextSnapshot | undefined {
+		return this.deferred
+	}
 
 	get terminalOutputCursor(): Readonly<TerminalOutputCursor> | undefined {
 		return this.outputCursor
@@ -47,6 +58,7 @@ export class EnvironmentContext {
 
 	reset(): void {
 		this.identity = undefined
+		this.deferred = undefined
 		this.fields.clear()
 		this.revision++
 	}
@@ -58,6 +70,7 @@ export class EnvironmentContext {
 		receipts: readonly EnvironmentReceipt[],
 		retainedFields: readonly string[] = [],
 		outputCursor?: TerminalOutputCursor,
+		additionalContext?: AdditionalContextSnapshot,
 	): EnvironmentCapture {
 		const full = this.requiresFullSnapshot(identity)
 		const revision = this.revision
@@ -99,6 +112,7 @@ export class EnvironmentContext {
 				if (this.revision === revision) {
 					this.identity = fingerprint(identity)
 					this.fields = nextFields
+					this.deferred = additionalContext
 					this.revision++
 				}
 			},

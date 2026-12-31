@@ -453,6 +453,31 @@ describe("request stream steering", () => {
 		}
 	})
 
+	it.each(["steering", "replacement"] as const)(
+		"rechecks %s after tool preparation before dispatch",
+		async (kind) => {
+			const { task, live, originalHandler } = harness()
+			Object.assign(task, {
+				isTaskLoopActive: true,
+				resetMistakeRecoveryState: vi.fn(),
+				resetCompletionRecoveryState: vi.fn(),
+				cancelAutoApprovalTimeout: vi.fn(),
+				emit: vi.fn(),
+			})
+			vi.mocked(buildNativeToolsArrayWithRestrictions).mockImplementationOnce(async () => {
+				if (kind === "steering") await task.steerUserMessage("new direction")
+				else Object.assign(task, { isCurrentApiConversationHistoryOwner: () => false })
+				return { tools: [...live.surface.schemas], surface: live.surface }
+			})
+			const stream = task.attemptApiRequest(0, { skipProviderRateLimit: true, ownerHandlesRetry: true })
+			await expect(stream.next()).rejects.toMatchObject({
+				name: kind === "steering" ? "SteerRequestInterruptError" : "AbortError",
+			})
+			expect(originalHandler.createMessage).not.toHaveBeenCalled()
+			expect(task.currentRequestAbortController).toBeUndefined()
+		},
+	)
+
 	it("does not publish a ready first chunk after steering is admitted", async () => {
 		vi.useFakeTimers()
 		try {
@@ -1359,6 +1384,31 @@ describe("Task retained retry wire inputs", () => {
 		} finally {
 			vi.useRealTimers()
 		}
+	})
+
+	it("does not terminate a same-ID replacement from a delayed recovery event", async () => {
+		const { task, provider } = harness()
+		const held = deferred()
+		let current = true
+		const publish = vi.fn(async () => ({ accepted: true }))
+		Object.assign(provider, { publishAgentLifecycleEvent: publish })
+		Object.assign(task, {
+			agentRunId: "shared-run",
+			agentTurnId: "shared-turn",
+			canonicalLifecycleQueue: held.promise,
+			isCurrentApiConversationHistoryOwner: () => current,
+		})
+		const pending = task["enqueueCanonicalLifecycleEvent"](
+			"turn_terminal",
+			{ status: "interrupted", reason: "process_recovery" },
+			undefined,
+			undefined,
+			{ required: true },
+		)
+		current = false
+		held.resolve()
+		await expect(pending).rejects.toThrow("superseded")
+		expect(publish).not.toHaveBeenCalled()
 	})
 
 	it("drops a queued canonical lifecycle event after its request guard becomes stale", async () => {

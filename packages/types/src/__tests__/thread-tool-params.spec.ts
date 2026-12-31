@@ -3,6 +3,22 @@ import { describe, expect, it } from "vitest"
 import { threadToolParamsSchemas } from "../thread-tool-params.js"
 
 describe("thread tool parameter contracts", () => {
+	it("accepts bounded literal history queries without requiring a thread ID", () => {
+		const read = threadToolParamsSchemas.read_thread
+		const search = { query: " E[0-9]+ ", includeOutputs: true, cursor: "next" }
+		expect(read.parse(search)).toEqual(search)
+		expect(read.parse({ threadId: "peer" })).toEqual({ threadId: "peer" })
+		for (const args of [
+			{},
+			{ query: "" },
+			{ query: "  " },
+			{ query: "x".repeat(257) },
+			{ query: "a", raw: true },
+		]) {
+			expect(read.safeParse(args).success).toBe(false)
+		}
+	})
+
 	it.each(["create_thread", "fork_thread", "send_message_to_thread"] as const)(
 		"accepts independent provider, saved profile, model, and effort controls for %s",
 		(name) => {

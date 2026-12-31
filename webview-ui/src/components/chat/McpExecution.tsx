@@ -165,7 +165,16 @@ export const McpExecution = ({
 
 						// Only update if this message is for our response
 						if (data.executionId === executionId && (!data.taskId || data.taskId === taskId)) {
-							setStatus(data)
+							setStatus((previous) => {
+								if (
+									data.status === "started" &&
+									previous?.executionId === data.executionId &&
+									previous.taskId === data.taskId &&
+									previous.status !== "started"
+								)
+									return previous
+								return data
+							})
 
 							if (data.status === "output" && data.response) {
 								setResponseText((prev) => prev + data.response)
@@ -269,6 +278,12 @@ export const McpExecution = ({
 					</div>
 				</div>
 			</div>
+
+			{status?.status === "started" && status.progress && (
+				<div role="status" className="mb-1 text-xs text-vscode-descriptionForeground [overflow-wrap:anywhere]">
+					{status.progress}
+				</div>
+			)}
 
 			<div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-sunken)] p-2">
 				{/* Tool information section */}

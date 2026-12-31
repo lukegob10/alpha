@@ -514,9 +514,15 @@ describe("canonical goal tool availability", () => {
 	)
 
 	it("honors disabled goal inspection in the schema and executable policy", () => {
-		const schemas = filterNativeToolsForMode(getNativeTools({ planMode: true }), "architect", [], {}, undefined, {
-			disabledTools: ["get_goal"],
-		})
+		const schemas = filterNativeToolsForMode(
+			getNativeTools({ planMode: true }),
+			"architect",
+			[],
+			{},
+			{
+				disabledTools: ["get_goal"],
+			},
+		)
 		const surface = createTaskToolSurface({ schemas, mode: "architect", disabledTools: ["get_goal"] })
 		expect(names(schemas)).not.toContain("get_goal")
 		expect(surface.isCallable("get_goal")).toBe(false)

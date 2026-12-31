@@ -330,6 +330,58 @@ class RetainedFollowupScriptedAI {
 	}
 }
 
+const PENDING_REQUIREMENT = "Keep the retry timeout at exactly 3750 ms."
+const PENDING_PROMPT = `ROUTE_START ${"route ".repeat(1_100)}${PENDING_REQUIREMENT}${" retry".repeat(1_100)} ROUTE_END`
+
+class PendingInputScriptedAI {
+	readonly id = "compaction-pending-input-scripted"
+	readonly requests: Array<{ taskId: string; summary: boolean; content: string }> = []
+	removeFromCache?: () => void
+
+	async *createMessage(
+		_systemPrompt: string,
+		messages: unknown[],
+		metadata?: { taskId?: string; attemptId?: string },
+	) {
+		if (metadata?.attemptId === "title") {
+			yield { type: "text" as const, text: "Check route retries" }
+			return
+		}
+		assert.ok(metadata?.taskId)
+		const summary = isDefaultCompactionRequest(messages)
+		this.requests.push({ taskId: metadata.taskId, summary, content: JSON.stringify(messages) })
+		if (summary) {
+			yield { type: "text" as const, text: "The router was inspected." }
+		} else if (this.requests.length === 1) {
+			yield { type: "text" as const, text: `${ARCHIVE_MARKER} ${"archive evidence ".repeat(300)}` }
+			yield { type: "usage" as const, inputTokens: 12_000, outputTokens: 1_400, totalCost: 0 }
+		} else {
+			yield { type: "text" as const, text: "The route retry timeout remains unchanged." }
+		}
+	}
+
+	getModel() {
+		return {
+			id: this.id,
+			info: { contextWindow: 20_000, maxTokens: 2_000, supportsImages: false, supportsPromptCache: false },
+		}
+	}
+
+	async countTokens(content: unknown[]): Promise<number> {
+		// Only the combined history and follow-up exceed the 15k trigger and 16k input allowance.
+		return content.reduce<number>((tokens, block) => {
+			const text = JSON.stringify(block)
+			if (text.includes(ARCHIVE_MARKER)) return tokens + 13_400
+			if (text.includes(PENDING_REQUIREMENT)) return tokens + Math.ceil(text.length / 4)
+			return tokens + 3
+		}, 0)
+	}
+
+	async completePrompt(): Promise<string> {
+		return ""
+	}
+}
+
 class SmallWindowExhaustionScriptedAI {
 	readonly id = "small-copilot-window-exhaustion-scripted"
 	readonly requests: Array<{ summary: boolean; tokens: number; rejected: boolean }> = []
@@ -543,6 +595,84 @@ suite("Alpha native compaction acceptance", function () {
 		})
 	}
 
+	test("compacts prior history before sending a long follow-up exactly once", async () => {
+		assert.equal(vscode.version, "1.141.0")
+		assert.equal(process.env.ALPHA_E2E_PROVIDER_MODE, "scripted")
+		const api = globalThis.api
+		const provider = (api as unknown as { sidebarProvider?: CompactionHost }).sidebarProvider
+		assert.ok(provider)
+		const original = api.getConfiguration()
+		const model = new PendingInputScriptedAI()
+		const completions: string[] = []
+		const onCompleted = (taskId: string) => completions.push(taskId)
+		api.on(AlphaCodeEventName.TaskCompleted, onCompleted)
+		try {
+			const taskId = await api.startNewTask({
+				configuration: {
+					...original,
+					apiProvider: "fake-ai",
+					fakeAi: model,
+					mode: "code",
+					approvalMode: "auto",
+					requestDelaySeconds: 0,
+					writeDelayMs: 0,
+					enableCheckpoints: false,
+					autoCondenseContext: true,
+					autoCondenseContextPercent: 75,
+					autoCondenseContextScope: "full-context",
+					postTurnCondenseContextPercent: 0,
+				},
+				text: "Inspect the router.",
+			})
+			for (let turn = 1; turn <= 2; turn++) {
+				if (turn === 2) await api.sendMessage(PENDING_PROMPT)
+				await waitFor(
+					() => {
+						const task = provider.getLiveTask(taskId)
+						if (task?.taskAsk?.ask === "completion_result") task.approveAsk()
+						return (
+							completions.filter((id) => id === taskId).length === turn &&
+							task?.isTaskLoopActive === false &&
+							provider.getAgentLifecycleSnapshot(taskId)?.status === "completed"
+						)
+					},
+					{ timeout: 30_000, description: `pending-input turn ${turn} to settle` },
+				)
+				await assertCompletedTaskState(provider, taskId)
+			}
+			assert.deepEqual(
+				model.requests.map(({ summary }) => summary),
+				[false, true, false],
+			)
+			assert.ok(model.requests.every((request) => request.taskId === taskId))
+			const summary = model.requests[1]!.content
+			assert.ok(summary.includes(ARCHIVE_MARKER))
+			for (const marker of ["ROUTE_START", PENDING_REQUIREMENT, "ROUTE_END"]) {
+				assert.ok(!summary.includes(marker), "The summary must exclude the pending input")
+			}
+			const followup = model.requests[2]!.content
+			assert.ok(followup.includes("The router was inspected."))
+			assert.ok(!followup.includes(ARCHIVE_MARKER))
+			assert.ok(followup.includes(PENDING_PROMPT), "The full follow-up must reach normal sampling unchanged")
+			assert.equal(followup.split(PENDING_REQUIREMENT).length - 1, 1)
+			const persisted = (await provider.getTaskWithId(taskId)).apiConversationHistory
+			const pending = persisted.filter(
+				({ role, content }) => role === "user" && JSON.stringify(content).includes(PENDING_PROMPT),
+			)
+			assert.equal(pending.length, 1)
+			assert.equal(
+				pending[0]!.condenseParent,
+				undefined,
+				"The current prompt must remain active after compaction",
+			)
+		} finally {
+			api.off(AlphaCodeEventName.TaskCompleted, onCompleted)
+			await api.clearCurrentTask().catch(() => undefined)
+			await api.setConfiguration(original)
+			model.removeFromCache?.()
+		}
+	})
+
 	test("makes irreducible 200k overflow resumable and can start a healthy task", async () => {
 		assert.equal(vscode.version, "1.141.0")
 		assert.equal(process.env.ALPHA_E2E_PROVIDER_MODE, "scripted")
@@ -585,8 +715,9 @@ suite("Alpha native compaction acceptance", function () {
 			}
 			assert.equal(requestError.cancelReason, "streaming_failed")
 			assert.ok(requestError.streamingFailedMessage?.includes("context_length_exceeded"))
-			assert.equal(model.requests.length, 2, "Only the original input and one rejected summary may be requested")
-			assert.ok(model.requests.every(({ rejected }) => rejected))
+			assert.equal(model.requests.length, 1, "A pending first prompt has no prior history to summarize")
+			assert.equal(model.requests[0]!.summary, false)
+			assert.equal(model.requests[0]!.rejected, true)
 			assert.equal(completions.length, 0, "Exhaustion must not report successful completion")
 			const persisted = (await provider.getTaskWithId(failedId)).apiConversationHistory
 			assert.ok(persisted.some((message) => JSON.stringify(message.content).includes(oversized)))
@@ -600,8 +731,9 @@ suite("Alpha native compaction acceptance", function () {
 				timeout: 30_000,
 				description: "a fresh task to complete after irreducible context exhaustion",
 			})
-			assert.equal(model.requests.length, 3)
-			assert.equal(model.requests[2]!.rejected, false)
+			assert.equal(model.requests.length, 2)
+			assert.equal(model.requests[1]!.summary, false)
+			assert.equal(model.requests[1]!.rejected, false)
 			await assertCompletedTaskState(provider, healthyId)
 		} finally {
 			api.off(AlphaCodeEventName.TaskCompleted, onCompleted)
@@ -678,6 +810,10 @@ suite("Alpha native compaction acceptance", function () {
 			assert.equal(createdTasks.length, createdTaskCount, "Recovery and follow-up must not create another task")
 			assert.equal(model.mainRequests.length, RETAINED_TURNS + 3, "Only the rejected request may be retried")
 			assert.equal(model.summaryRequests.length, 1, "Recovery must finish after one compaction")
+			assert.ok(
+				!JSON.stringify(model.summaryRequests[0]).includes(RECOVERY_PROMPT),
+				"Forced compaction must also exclude the pending follow-up",
+			)
 			assert.ok(model.mainRequests.every((request) => request.taskId === taskId))
 			for (let turn = 0; turn < RETAINED_TURNS; turn++) {
 				const prompt = `${RETAINED_PROMPT_PREFIX}${String(turn).padStart(2, "0")}`

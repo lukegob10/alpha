@@ -110,6 +110,20 @@ export class AlphaIgnoreController {
 	}
 
 	/**
+	 * Lexical prefilter for inventories that do not follow links. Avoid resolving
+	 * every entry synchronously. Callers must still verify the real target before
+	 * publishing results and must not use this check to authorize direct reads.
+	 */
+	validateDiscoveredPath(filePath: string, directory = false): boolean {
+		if (!this.policyLoaded) return false
+		const relative = getPathRelativeToRoot(this.cwd, path.resolve(this.cwd, filePath))
+		if (!relative) return false
+		return (
+			this.alphaIgnoreContent === undefined || !this.ignoreInstance.ignores(directory ? `${relative}/` : relative)
+		)
+	}
+
+	/**
 	 * Check if a file should be accessible to the LLM
 	 * Automatically resolves symlinks
 	 * @param filePath - Path to check (relative to cwd)

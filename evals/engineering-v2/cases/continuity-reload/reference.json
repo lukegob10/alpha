@@ -1,0 +1,17 @@
+[
+	{
+		"path": "src/checkpoint.js",
+		"before": "const jobs = queue.pending.map((job) => job.id)",
+		"after": "const { pending, completed, paused } = queue"
+	},
+	{
+		"path": "src/checkpoint.js",
+		"before": "{ version: 1, jobs }",
+		"after": "{ version: 2, pending, completed: [...completed], paused }"
+	},
+	{
+		"path": "src/restore.js",
+		"before": "if (checkpoint.version !== 1)",
+		"after": "if (checkpoint.version === 2) {\n\t\treturn { pending: checkpoint.pending, completed: new Set(checkpoint.completed), paused: checkpoint.paused }\n\t}\n\tif (checkpoint.version !== 1)"
+	}
+]

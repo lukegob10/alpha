@@ -29,16 +29,6 @@ import {
 	NOR28_SMALL_MCP_TOOL_NAMES,
 } from "./fixtures/nor28-catalog"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({
-			isFeatureEnabled: false,
-			isFeatureConfigured: false,
-			isInitialized: false,
-		}),
-	},
-}))
-
 afterEach(() => vi.restoreAllMocks())
 
 /**

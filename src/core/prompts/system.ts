@@ -186,14 +186,22 @@ function getAlphaToolContractSection(
 	isPlanMode = false,
 	subagentInheritsPermissions = false,
 ): string {
+	// Codex CLI cfbdbdcc recommends rg. Alpha exposes the same matcher through
+	// a workspace-scoped read that also fits a command-restricted profile.
+	const searchGuidance =
+		"When supplied, prefer search_files for workspace text searches. Batch independent patterns in queries."
 	if (subagentRole || isPlanMode) {
-		return getSharedToolUseSection(
-			subagentRole,
-			subagentHasInheritedSkills,
-			subagentCanDelegate,
-			subagentDelegationPolicy,
-			isPlanMode,
-			subagentInheritsPermissions,
+		return (
+			getSharedToolUseSection(
+				subagentRole,
+				subagentHasInheritedSkills,
+				subagentCanDelegate,
+				subagentDelegationPolicy,
+				isPlanMode,
+				subagentInheritsPermissions,
+			) +
+			"\n\n" +
+			searchGuidance
 		)
 	}
 	const delegationGuidance =
@@ -210,6 +218,8 @@ function getAlphaToolContractSection(
 ALPHA TOOL CONTRACT
 
 Use only provider-native tools supplied by Alpha for this turn. Their names, schemas, and host-enforced policy define the available actions and arguments. A tool name mentioned in the Codex instructions is callable only when the same tool is supplied by Alpha. Follow Alpha's active mode, workspace scope, and tool restrictions.
+
+${searchGuidance}
 
 Use multiple supplied native tool calls in the same assistant response for independent reads, searches, and read-only commands whose inputs are known. No batching wrapper is needed. Alpha settles approvals and returns all results before the next model request. Keep dependent work, mutations, interactive terminal input, and lifecycle barriers sequential; call tools that require isolation alone.${delegationGuidance}`
 }

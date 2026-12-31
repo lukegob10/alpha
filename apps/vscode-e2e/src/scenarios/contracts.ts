@@ -36,6 +36,7 @@ export interface WorkflowCheck {
 }
 
 export interface WorkflowResult {
+	engineeringTrace?: ReturnType<typeof import("../evidence/engineeringTrace").projectEngineeringTrace>
 	schemaVersion: 1
 	runId: string
 	scenarioId: WorkflowScenarioId

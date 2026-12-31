@@ -24,11 +24,6 @@ vi.mock("../../src/core/prompts/tools/native-tools", async (original) => {
 	const module = await original<typeof import("../../src/core/prompts/tools/native-tools")>()
 	return { ...module, getNativeTools: vi.fn(module.getNativeTools) }
 })
-vi.mock("../../src/services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
 
 const root = path.resolve(__dirname, "../..")
 const digest = (value: string) => createHash("sha256").update(value).digest("hex")

@@ -49,7 +49,6 @@ import { AutoApproveDropdown } from "./AutoApproveDropdown"
 import { ChatReasoningControl } from "../reasoning/ChatReasoningControl"
 import { MAX_IMAGES_PER_MESSAGE } from "./ChatView"
 import ContextMenu from "./ContextMenu"
-import { IndexingStatusBadge } from "./IndexingStatusBadge"
 import { usePromptHistory, type RestoreHistoryDraft } from "./hooks/usePromptHistory"
 import { useTicketSearch } from "./hooks/useTicketSearch"
 import { forkChatCommandName, parseForkChatCommand } from "./forkChatCommand"
@@ -1648,13 +1647,10 @@ export const ChatTextArea = memo(
 						</div>
 					</div>
 					{!isEditMode && (
-						<div className="chat-composer-utility">
-							<span className="chat-composer-help">
-								{enterBehavior === "newline"
-									? t("chat:composer.helpSend", { keyCombination: sendKeyCombination })
-									: t("chat:composer.help")}
-							</span>
-							<IndexingStatusBadge />
+						<div className="chat-composer-help">
+							{enterBehavior === "newline"
+								? t("chat:composer.helpSend", { keyCombination: sendKeyCombination })
+								: t("chat:composer.help")}
 						</div>
 					)}
 				</div>

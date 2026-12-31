@@ -12,7 +12,8 @@ import { fileExistsAtPath } from "../../utils/fs"
 import { arePathsEqual } from "../../utils/path"
 import { BaseTool, ToolCallbacks } from "./BaseTool"
 import type { ToolResponse, ToolUse } from "../../shared/tools"
-import { parsePatch, ParseError, processAllHunks } from "./apply-patch"
+import { ApplyPatchError, parsePatch, ParseError, processAllHunks } from "./apply-patch"
+import { editMismatch } from "./helpers/editMismatch"
 import type { ApplyPatchFileChange, Hunk } from "./apply-patch"
 import { formatPatchPreview } from "./helpers/formatPatchPreview"
 import { PatchRemovalRecoveryError, removeApprovedFile } from "./conditionalFileRemoval"
@@ -172,6 +173,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			}))
 			const prepared: Array<PreflightChange | undefined> = []
 			let status: ApplyPatchChangeOutcome["status"] = "success"
+			let mismatch: { file: PatchFileResult; expected: readonly string[] } | undefined
 			// Validate the full patch before approval. Report every target's outcome
 			// without reading ignored paths or partially applying an invalid patch.
 			for (const [index, hunk] of parsedPatch.hunks.entries()) {
@@ -220,6 +222,9 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 							: undefined
 					prepared[index] = { change, isWriteProtected, expectedMoveFileState, expectedRemovalStat }
 				} catch (error) {
+					if (error instanceof ApplyPatchError && error.expectedLines) {
+						mismatch ??= { file: files[index], expected: error.expectedLines }
+					}
 					files[index].status = "error"
 					files[index].reason = error instanceof Error ? error.message : String(error)
 					status = "error"
@@ -410,7 +415,19 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				}
 			}
 			if (status === "success" && isPatchCancelled(task, callbacks)) status = "cancelled"
-			callbacks.setResultMetadata?.({ status })
+			// Enrich only one failed preflight, after checking all targets. A later
+			// save failure cannot use this path because effects may have started.
+			if (status === "error" && mismatch) {
+				const { file, expected } = mismatch
+				const { hint, failure } = await editMismatch(this.name, file.path, expected, callbacks)
+				if (isPatchCancelled(task, callbacks)) {
+					status = "cancelled"
+					callbacks.setResultMetadata?.({ status })
+				} else {
+					file.reason += "\n" + hint
+					callbacks.setResultMetadata?.({ status, failure, outputFormat: "json" })
+				}
+			} else callbacks.setResultMetadata?.({ status })
 			if (status === "success") {
 				task.consecutiveMistakeCount = 0
 				task.recordToolUsage("apply_patch")

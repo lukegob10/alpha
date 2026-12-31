@@ -38,7 +38,7 @@ const PLAN_MODE_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
 	"navigate_code",
 	"search_files",
 	"list_files",
-	"codebase_search",
+	"get_additional_context",
 	"skill",
 	"request_user_input",
 	"request_user_input_async",

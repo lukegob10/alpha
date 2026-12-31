@@ -17,16 +17,17 @@ import { test } from "node:test"
 import vm from "node:vm"
 
 import { packageVsix } from "./package-vsix.mjs"
+import { hostVsixTarget } from "./vsix-target.mjs"
 
 const { parse } = createRequire(new URL("../packages/evals/package.json", import.meta.url))("yaml")
 const releaseSha = "0123456789abcdef0123456789abcdef01234567"
 const releasePlatforms = [
-	{ os: "windows-latest", target: "win32-x64", native_index: true },
-	{ os: "windows-11-arm", target: "win32-arm64", native_index: true },
-	{ os: "macos-15", target: "darwin-arm64", native_index: true },
-	{ os: "macos-15-intel", target: "darwin-x64", native_index: false },
-	{ os: "ubuntu-latest", target: "linux-x64", native_index: true },
-	{ os: "ubuntu-24.04-arm", target: "linux-arm64", native_index: true },
+	{ os: "windows-latest", target: "win32-x64" },
+	{ os: "windows-11-arm", target: "win32-arm64" },
+	{ os: "macos-15", target: "darwin-arm64" },
+	{ os: "macos-15-intel", target: "darwin-x64" },
+	{ os: "ubuntu-latest", target: "linux-x64" },
+	{ os: "ubuntu-24.04-arm", target: "linux-arm64" },
 ]
 
 function runRelease(root, { extraVsix = false, missingTarget, existingRelease = false } = {}) {
@@ -82,9 +83,6 @@ function fixture(check) {
 			path.join(root, "src", "package.json"),
 			JSON.stringify({ name: "alpha", version: "1.2.3", publisher: "Alpha" }),
 		)
-		writePackage("@lancedb/lancedb", {
-			optionalDependencies: { "@lancedb/lancedb-win32-x64-msvc": "0.27.2" },
-		})
 		writePackage(
 			"@vscode/vsce",
 			{ bin: { vsce: "vsce" } },
@@ -92,7 +90,7 @@ function fixture(check) {
 				vsce: `require('node:fs').writeFileSync(${JSON.stringify(path.join(root, "called.json"))}, JSON.stringify({ args: process.argv.slice(2), target: process.env.ALPHA_VSIX_TARGET, cwd: process.cwd() }))`,
 			},
 		)
-		check({ root, writePackage })
+		check({ root })
 	} finally {
 		const resolved = realpathSync(root)
 		assert.equal(path.dirname(resolved), realpathSync(os.tmpdir()))
@@ -101,13 +99,20 @@ function fixture(check) {
 	}
 }
 
+test("VSIX targets respect host architecture and Linux libc", () => {
+	for (const [platform, arch, libc, expected] of [
+		["win32", "arm64", undefined, "win32-arm64"],
+		["darwin", "x64", undefined, "darwin-x64"],
+		["linux", "x64", "gnu", "linux-x64"],
+		["linux", "arm64", "musl", "alpine-arm64"],
+	])
+		assert.equal(hostVsixTarget({ platform, arch, libc }), expected)
+	assert.throws(() => hostVsixTarget({ platform: "win32", arch: "ia32" }), /Unsupported VSIX target/u)
+	assert.throws(() => hostVsixTarget({ platform: "linux", arch: "x64", libc: "unknown" }), /Unsupported Linux libc/u)
+})
+
 test("packaging labels the host VSIX and passes the same target to its native bundle", () => {
-	fixture(({ root, writePackage }) => {
-		writePackage(
-			"@lancedb/lancedb-win32-x64-msvc",
-			{ main: "lancedb.win32-x64-msvc.node" },
-			{ "lancedb.win32-x64-msvc.node": "non-executed fixture binding" },
-		)
+	fixture(({ root }) => {
 		const output = packageVsix([], { root, hostTarget: "win32-x64" })
 		assert.equal(output, path.join(root, "bin", "alpha-1.2.3-win32-x64.vsix"))
 		assert.deepEqual(JSON.parse(readFileSync(path.join(root, "called.json"), "utf8")), {
@@ -118,14 +123,7 @@ test("packaging labels the host VSIX and passes the same target to its native bu
 	})
 })
 
-test("packaging rejects a missing native dependency before running the packager", () => {
-	fixture(({ root }) => {
-		assert.throws(() => packageVsix([], { root, hostTarget: "win32-x64" }), /Missing LanceDB binding/u)
-		assert.throws(() => readFileSync(path.join(root, "called.json")), { code: "ENOENT" })
-	})
-})
-
-test("Intel macOS packages preserve core extension support without claiming native indexing", () => {
+test("packaging accepts the explicit Intel macOS target on that host", () => {
 	fixture(({ root }) => {
 		assert.equal(
 			packageVsix(["--target", "darwin-x64"], { root, hostTarget: "darwin-x64" }),
@@ -152,7 +150,7 @@ test("the Docker evaluator installs the package produced for its host target", (
 			require: (name) => {
 				if (name === "node:fs") return { copyFileSync: (...args) => copies.push(args) }
 				if (name === "./src/package.json") return { name: "alpha", version: "1.2.3" }
-				if (name === "./src/lancedb-native.mjs") return { hostVsixTarget: () => target }
+				if (name === "./scripts/vsix-target.mjs") return { hostVsixTarget: () => target }
 				throw new Error(`Unexpected evaluator dependency: ${name}`)
 			},
 		})
@@ -174,10 +172,6 @@ test("release publication waits for all six verified native host packages", () =
 		matrix: { include: releasePlatforms },
 	})
 	assert.ok(packaging.steps.some((step) => step.run === "pnpm vsix"))
-	const nativeIndex = packaging.steps.find(
-		(step) => step.run === "pnpm --dir src test services/code-index/vector-store/__tests__/lancedb-native.spec.ts",
-	)
-	assert.equal(nativeIndex.if, "matrix.native_index")
 	const verification = packaging.steps.find((step) => step.id === "artifact")
 	assert.ok(verification.run.includes("bin/alpha-$version-${{ matrix.target }}.vsix"))
 	assert.ok(verification.run.includes('--check-source --require-clean-build --target "${{ matrix.target }}"'))
@@ -216,7 +210,6 @@ test("publication preserves every verified platform package and the historical r
 		const metadata = args.slice(3 + releasePlatforms.length)
 		assert.deepEqual(metadata.slice(0, 3), ["--title", "Alpha VSIX v3.2.10 (0123456)", "--notes"])
 		assert.match(metadata[3], /code --install-extension <downloaded-file\.vsix>/u)
-		assert.match(metadata[3], /Intel macOS.*Qdrant/u)
 		assert.deepEqual(metadata.slice(4), ["--target", releaseSha])
 		assert.deepEqual(readdirSync(path.join(root, "bin")).sort(), [...verifiedBytes.keys()].sort())
 		for (const asset of assets) assert.deepEqual(readFileSync(asset), verifiedBytes.get(path.basename(asset)))

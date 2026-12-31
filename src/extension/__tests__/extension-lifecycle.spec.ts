@@ -33,8 +33,6 @@ const mocks = vi.hoisted(() => {
 		stopModelProbes: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
 		initializeScheduledTasks: vi.fn().mockResolvedValue(undefined),
 		disposeScheduledTasks: vi.fn().mockResolvedValue(undefined),
-		startIndexLifecycle: vi.fn(),
-		stopIndexLifecycle: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
 		registerCommands: vi.fn(),
 		workspaceFolders: undefined as undefined | Array<{ uri: { scheme: string; fsPath: string } }>,
 		registerUriHandler: vi.fn((_handler: { handleUri: (uri: unknown) => unknown }) => ({
@@ -93,11 +91,6 @@ vi.mock("../../integrations/terminal/TerminalRegistry", () => ({
 }))
 vi.mock("../../services/mcp/McpServerManager", () => ({
 	McpServerManager: { cleanup: mocks.cleanupMcp },
-}))
-vi.mock("../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		startWorkspaceLifecycle: mocks.startIndexLifecycle.mockReturnValue({ dispose: mocks.stopIndexLifecycle }),
-	},
 }))
 vi.mock("../../services/scheduled-tasks", () => ({
 	ScheduledTaskService: vi.fn(function () {
@@ -248,7 +241,6 @@ describe("extension lifecycle", () => {
 				expect(mocks.initializeScheduledTasks).not.toHaveBeenCalled()
 				expect(window.registerWebviewViewProvider).not.toHaveBeenCalled()
 				expect(mocks.registerCommands).not.toHaveBeenCalled()
-				expect(mocks.startIndexLifecycle).not.toHaveBeenCalled()
 
 				settleImport()
 				await activating
@@ -259,11 +251,6 @@ describe("extension lifecycle", () => {
 				expect(mocks.registerCommands).toHaveBeenCalledOnce()
 				expect(mocks.provider.createTask).toHaveBeenCalledWith("scheduled task")
 				expect(mocks.provider.createTask).toHaveBeenCalledWith("restored sidebar task")
-				expect(mocks.startIndexLifecycle).toHaveBeenCalledExactlyOnceWith(
-					context,
-					mocks.provider.contextProxy,
-					expect.any(Function),
-				)
 			} finally {
 				settleImport()
 				await activating
@@ -299,9 +286,7 @@ describe("extension lifecycle", () => {
 		}
 	})
 
-	it("waits for workspace index shutdown independently of provider cleanup", async () => {
-		let finishIndexShutdown!: () => void
-		mocks.stopIndexLifecycle.mockReturnValueOnce(new Promise<void>((resolve) => (finishIndexShutdown = resolve)))
+	it("cleans up terminals even if provider shutdown fails", async () => {
 		mocks.disposeProviders.mockRejectedValueOnce(new Error("Task cleanup failed"))
 		const context = {
 			extensionPath: "/extension",
@@ -312,16 +297,8 @@ describe("extension lifecycle", () => {
 			subscriptions: [],
 		} as unknown as vscode.ExtensionContext
 		await activate(context)
-		const shutdown = deactivate()
-		try {
-			expect(mocks.stopIndexLifecycle).toHaveBeenCalledOnce()
-			await new Promise<void>((resolve) => setImmediate(resolve))
-			expect(mocks.disposeProviders).toHaveBeenCalledOnce()
-			expect(mocks.cleanupTerminal).not.toHaveBeenCalled()
-		} finally {
-			finishIndexShutdown()
-			await shutdown
-		}
+		await deactivate()
+		expect(mocks.disposeProviders).toHaveBeenCalledOnce()
 		expect(mocks.cleanupTerminal).toHaveBeenCalledOnce()
 	})
 

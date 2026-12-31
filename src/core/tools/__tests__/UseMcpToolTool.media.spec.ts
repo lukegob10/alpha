@@ -4,6 +4,7 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { beforeAll, describe, expect, it, vi } from "vitest"
 
 import type { Task } from "../../task/Task"
+import { McpTaskCancelledError, type McpTaskProgress } from "../../../services/mcp/toolTask"
 import { ToolScheduler } from "../../agent/ToolScheduler"
 import { createToolPolicySnapshot } from "../../agent/ToolPolicy"
 import type { AgentResponse } from "../../agent/AgentResponse"
@@ -48,6 +49,8 @@ function fixture(
 	},
 	options: {
 		supportsImages?: boolean
+		mcpDirectCallMixedOutput?: boolean
+		taskSupport?: boolean
 		deferResultCommit?: boolean
 		maxOutputChars?: number
 		readOnly?: boolean
@@ -55,8 +58,14 @@ function fixture(
 ) {
 	const history: Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam | Anthropic.ToolResultBlockParam> = []
 	const callTool = vi.fn(
-		(_server: string, _tool: string, _args?: Record<string, unknown>, _source?: string, _signal?: AbortSignal) =>
-			Promise.resolve(result),
+		(
+			_server: string,
+			_tool: string,
+			_args?: Record<string, unknown>,
+			_source?: string,
+			_signal?: AbortSignal,
+			_options?: { onProgress?: McpTaskProgress },
+		) => Promise.resolve(result),
 	)
 	const postMessageToWebview = vi.fn(async (_message: { type: string; text?: string }) => {})
 	const say = vi.fn(async () => {})
@@ -77,6 +86,7 @@ function fixture(
 			deref: () => ({
 				getMcpHub: () => ({
 					getAllServers: () => [{ name: "media-server", tools: [{ name: "inspect" }] }],
+					supportsToolTasks: () => options.taskSupport === true,
 					callTool,
 				}),
 				postMessageToWebview,
@@ -100,6 +110,7 @@ function fixture(
 			[toolName, { serverName: "media-server", toolName: "inspect", parallelRead: options.readOnly }],
 		]),
 		supportsImages: options.supportsImages ?? true,
+		mcpDirectCallMixedOutput: options.mcpDirectCallMixedOutput,
 	})
 	const controller = new AbortController()
 	const scheduler = new ToolScheduler({
@@ -130,6 +141,135 @@ function receipt(history: ReturnType<typeof fixture>["history"]): Anthropic.Tool
 }
 
 describe("MCP media result projection", () => {
+	it("redacts and coalesces task progress without adding it to the final tool receipt", async () => {
+		const result = { content: [text("done")] }
+		const execution = fixture(result, { taskSupport: true })
+		let progress: McpTaskProgress | undefined
+		execution.callTool.mockImplementation(async (...args) => {
+			progress = args[5]?.onProgress
+			await progress?.("Building token=secret")
+			await progress?.("Building token=another")
+			await progress?.("x".repeat(600))
+			return result
+		})
+		await execution.scheduler.run(modelResponse())
+		await progress?.("late")
+		const statuses = execution.postMessageToWebview.mock.calls.map(([message]) => JSON.parse(message.text!))
+		expect(statuses.map((event) => event.status)).toEqual(["started", "started", "started", "output", "completed"])
+		expect(statuses[1]).toMatchObject({
+			progress: "Building token=[redacted]",
+			taskId: "mcp-media-test",
+			toolCallId: callId,
+		})
+		expect(statuses[2].progress).toHaveLength(512)
+		expect(receipt(execution.history).content).toBe("done")
+	})
+
+	it("preserves unknown outcomes on task transport failure without redispatching a mutation", async () => {
+		const execution = fixture({ content: [] }, { taskSupport: true, readOnly: false })
+		execution.callTool.mockRejectedValue(new Error("Task result unavailable"))
+		const outcome = await execution.scheduler.run(modelResponse())
+		expect(outcome.results[0]).toMatchObject({ status: "error", failure: { reason: "outcome_unknown" } })
+		expect(receipt(execution.history).is_error).toBe(true)
+		expect(execution.callTool).toHaveBeenCalledOnce()
+	})
+
+	it("records one cancelled receipt and uncertain effects when the server cancels a mutation", async () => {
+		const execution = fixture({ content: [] }, { taskSupport: true, readOnly: false })
+		execution.callTool.mockRejectedValue(new McpTaskCancelledError())
+		const outcome = await execution.scheduler.run(modelResponse())
+		expect(outcome.results[0]).toMatchObject({ status: "cancelled", failure: { reason: "outcome_unknown" } })
+		expect(receipt(execution.history).is_error).toBe(true)
+		expect(execution.postMessageToWebview.mock.calls.map(([message]) => JSON.parse(message.text!).status)).toEqual([
+			"started",
+			"cancelled",
+		])
+		expect(execution.callTool).toHaveBeenCalledOnce()
+	})
+
+	it.each([false, true])(
+		"excludes encrypted content and its structured alternative with mixed output %s",
+		async (mcpDirectCallMixedOutput) => {
+			const opaque = { type: "text" as const, text: "ciphertext", _meta: { "codex/encryptedContent": true } }
+			const execution = fixture(
+				{ structuredContent: { n: "private" }, content: [opaque] },
+				{ mcpDirectCallMixedOutput },
+			)
+			await execution.scheduler.run(modelResponse())
+			expect(receipt(execution.history).content).toBe("<unsupported MCP content omitted>")
+			expect(JSON.stringify(execution.say.mock.calls)).not.toMatch(/ciphertext|private/)
+		},
+	)
+
+	it("prepends JSON once, retaining annotated text, distinct values and ordered media without metadata", async () => {
+		const structuredContent = { n: 1, b: [true] }
+		const json = JSON.stringify(structuredContent)
+		const annotated = { type: "text" as const, text: json, annotations: { audience: ["assistant"] } }
+		const distinct = ['{"n":1.00000000000000001,"b":[true]}', '{"n":2,"n":1,"b":[true]}', json + " notes"]
+		const input = {
+			structuredContent,
+			content: [
+				text('{ "b": [true], "n": 1.0 }'),
+				text("Before"),
+				{ type: "image" as const, mimeType: "image/png", data: "Zmlyc3Q=" },
+				annotated,
+				...distinct.map(text),
+			],
+			_meta: { private: "private-result" },
+		}
+		const before = structuredClone(input)
+		const execution = fixture(input, { mcpDirectCallMixedOutput: true })
+		const result = await execution.scheduler.run(modelResponse())
+		const expected = [text(json), text("Before"), image("Zmlyc3Q="), text(json), ...distinct.map(text)]
+		expect(result.results[0]).toMatchObject({ status: "success", content: expected })
+		expect(receipt(execution.history).content).toEqual(expected)
+		expect(JSON.stringify(execution.say.mock.calls)).not.toContain("private-result")
+		expect(input).toEqual(before)
+	})
+
+	it("keeps structured-only output parseable when all text blocks are equivalent fallbacks", async () => {
+		const execution = fixture(
+			{
+				structuredContent: { n: 1 },
+				content: [text('{"n":1}'), text(' { "n": 1.0 } '), text('{"\\u006e":100e-2}')],
+			},
+			{ mcpDirectCallMixedOutput: true },
+		)
+		await execution.scheduler.run(modelResponse())
+		expect(receipt(execution.history).content).toBe('{"n":1}')
+	})
+
+	it("retains error fallbacks and recovery status even for a text-only model", async () => {
+		const execution = fixture(
+			{
+				structuredContent: { n: 1 },
+				content: [text('{"n":1}'), { type: "image", mimeType: "image/png", data: "Zmlyc3Q=" }, text("reason")],
+				isError: true,
+			},
+			{ mcpDirectCallMixedOutput: true, supportsImages: false },
+		)
+		const result = await execution.scheduler.run(modelResponse())
+		// A mixed error is no longer a JSON document. Retain the scheduler's mutation recovery warning.
+		const content = result.results[0].content
+		expect(result.results[0]).toMatchObject({ status: "error", failure: { reason: "outcome_unknown" } })
+		expect(content).toContain(`{"n":1}\n{"n":1}\n${imagePlaceholder}\nreason\n\n`)
+		expect(content).toContain("Verify the current state before retrying.")
+		expect(receipt(execution.history)).toMatchObject({ is_error: true, content })
+	})
+
+	it("bounds mixed content as one result using the same scheduler text budget", async () => {
+		const execution = fixture(
+			{ structuredContent: { a: 1 }, content: [text("Long description ".repeat(100))] },
+			{ mcpDirectCallMixedOutput: true, maxOutputChars: 160 },
+		)
+		const result = await execution.scheduler.run(modelResponse())
+		const output = textOf(result.results[0].content)
+		expect(result.results[0].truncated).toBe(true)
+		expect(output).toMatch(/^\{"a":1\}/)
+		expect(output.length).toBeLessThanOrEqual(160)
+		expect(output).toContain(TOOL_OUTPUT_TRUNCATION_SUFFIX)
+	})
+
 	it.each([
 		{
 			name: "conflicting display text",

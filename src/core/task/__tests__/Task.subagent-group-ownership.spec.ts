@@ -35,9 +35,6 @@ vi.mock("../../../integrations/editor/DiffViewProvider", () => ({
 		async revertChanges() {}
 	},
 }))
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: { getInstance: () => undefined },
-}))
 
 type Operation = "create" | "update"
 type Settled = { status: "fulfilled" } | { status: "rejected"; error: unknown }

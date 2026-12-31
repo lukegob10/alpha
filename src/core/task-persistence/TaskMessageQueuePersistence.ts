@@ -18,7 +18,13 @@ export class TaskMessageQueuePersistence implements MessageQueuePersistence {
 	constructor(
 		private readonly taskId: string,
 		private readonly globalStoragePath: string,
+		private readonly ownsQueue: () => boolean = () => true,
 	) {}
+
+	// A save queued by a previous instance can enter the file lock after its replacement has loaded.
+	private assertOwner(): void {
+		if (!this.ownsQueue()) throw new Error("The pending message queue was superseded")
+	}
 
 	private async filePath(): Promise<string> {
 		return path.join(await getTaskDirectoryPath(this.globalStoragePath, this.taskId), "pending_queue.json")
@@ -27,6 +33,7 @@ export class TaskMessageQueuePersistence implements MessageQueuePersistence {
 	async load(): Promise<QueuedMessage[]> {
 		const file = await this.filePath()
 		return withFileLock(file, async () => {
+			this.assertOwner()
 			let messages: QueuedMessage[]
 			try {
 				if ((await fs.stat(file)).size > MAX_QUEUED_MESSAGE_BYTES + 1) {
@@ -48,6 +55,7 @@ export class TaskMessageQueuePersistence implements MessageQueuePersistence {
 			const history = await readApiMessages({ taskId: this.taskId, globalStoragePath: this.globalStoragePath })
 			const consumed = new Set(history.flatMap((message) => message.queued_message_ids ?? []))
 			const pending = messages.filter((message) => !consumed.has(message.id))
+			this.assertOwner()
 			// Repair the stale snapshot before a later compaction can remove the
 			// transcript receipts that proved consumption. Failed repair blocks replay.
 			if (pending.length !== messages.length) {
@@ -60,6 +68,9 @@ export class TaskMessageQueuePersistence implements MessageQueuePersistence {
 	async save(messages: readonly QueuedMessage[]): Promise<void> {
 		assertMessageQueueBounds(messages)
 		const file = await this.filePath()
-		await withFileLock(file, () => atomicWriteJson(file, messages, { requireAtomicReplace: true }))
+		await withFileLock(file, async () => {
+			this.assertOwner()
+			await atomicWriteJson(file, messages, { requireAtomicReplace: true })
+		})
 	}
 }

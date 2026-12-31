@@ -1,4 +1,5 @@
 import { useId, useState } from "react"
+import { useTranslation } from "react-i18next"
 import { ChevronRight, Search } from "lucide-react"
 import type { AlphaSayTool } from "@alpha-code/types"
 import { cn } from "@/lib/utils"
@@ -12,6 +13,32 @@ interface FileSearchBatchProps {
 	label: string
 	isExpanded: boolean
 	onToggleExpand: () => void
+}
+
+export function FileSearchQuery({
+	search,
+}: {
+	search: Pick<AlphaSayTool, "regex" | "literal" | "outputMode" | "searchStatus">
+}) {
+	const { t } = useTranslation()
+	const labels = []
+	if (search.literal !== undefined) {
+		labels.push(t(search.literal ? "chat:directoryOperations.literal" : "chat:directoryOperations.regex"))
+	}
+	if (search.outputMode) labels.push(t(`chat:directoryOperations.output.${search.outputMode}`))
+	return (
+		<>
+			{labels.length > 0 && <div className="text-xs text-vscode-descriptionForeground">{labels.join(" · ")}</div>}
+			<code
+				className="mb-2 block whitespace-pre-wrap break-words text-sm [overflow-wrap:anywhere]"
+				style={{ color: "var(--vscode-foreground)" }}>
+				{search.regex}
+			</code>
+			{search.searchStatus === "error" && (
+				<div className="text-vscode-errorForeground">{t("chat:directoryOperations.searchFailed")}</div>
+			)}
+		</>
+	)
 }
 
 function FileSearchItem({ search }: { search: FileSearch }) {
@@ -37,11 +64,7 @@ function FileSearchItem({ search }: { search: FileSearch }) {
 			<div id={detailsId} hidden={!isExpanded} className="mb-2 ml-8 mr-2 min-w-0">
 				{isExpanded && (
 					<>
-						<code
-							className="mb-2 block whitespace-pre-wrap break-words text-sm [overflow-wrap:anywhere]"
-							style={{ color: "var(--vscode-foreground)" }}>
-							{search.regex}
-						</code>
+						<FileSearchQuery search={search} />
 						{search.content && <CodeBlock source={search.content} language="shellsession" />}
 					</>
 				)}

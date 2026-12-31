@@ -3,7 +3,7 @@
 import os from "os"
 import * as path from "path"
 
-import { arePathsEqual, getReadablePath, getWorkspacePath, getWorkspacePathForContext } from "../path"
+import { arePathsEqual, getReadablePath, getWorkspacePath } from "../path"
 
 type MockUri = { scheme: string; fsPath: string }
 type MockWorkspaceFolder = { uri: MockUri; name: string; index: number }
@@ -85,16 +85,6 @@ describe("Path Utilities", () => {
 		it("preserves the caller's fallback in a folderless window", () => {
 			expect(getWorkspacePath()).toBe("")
 			expect(getWorkspacePath("/fallback")).toBe("/fallback")
-		})
-
-		it("resolves a file context against its workspace folder instead of the active editor", () => {
-			const uri = { scheme: "file", fsPath: "/projects/second/index.ts" }
-			vscodeMocks.window.activeTextEditor = { document: { uri: first.uri } }
-			vscodeMocks.workspace.workspaceFolders = [first, second]
-			vscodeMocks.workspace.getWorkspaceFolder.mockReturnValue(second)
-
-			expect(getWorkspacePathForContext(uri.fsPath)).toBe(second.uri.fsPath)
-			expect(vscodeMocks.workspace.getWorkspaceFolder).toHaveBeenCalledWith(uri)
 		})
 	})
 	describe("arePathsEqual", () => {

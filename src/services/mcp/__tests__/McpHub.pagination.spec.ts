@@ -24,6 +24,7 @@ import { MAX_MCP_PAGINATION_CURSOR_BYTES } from "../pagination"
 type CatalogMethod = "tools/list" | "resources/list" | "resources/templates/list"
 type CatalogRequest = { method: CatalogMethod; params?: { cursor: string } }
 type CatalogResult = {
+	content?: []
 	tools?: { name: string; inputSchema: { type: "object" } }[]
 	resources?: { name: string; uri: string }[]
 	resourceTemplates?: { name: string; uriTemplate: string }[]
@@ -866,6 +867,7 @@ describe("McpHub complete paginated catalogs", () => {
 		await connect(client, source, { ...config, timeout: 60 })
 		await hub.updateServerTimeout("shared", 120, source)
 		client.request.mockClear()
+		client.request.mockResolvedValueOnce({ content: [] })
 		await hub.callTool("shared", "old", {}, source)
 
 		expect(client.request.mock.calls[0]?.[0].method).toBe("tools/call")
@@ -1294,6 +1296,22 @@ describe("McpHub complete paginated catalogs", () => {
 		expect(connection.server.errorHistory).toEqual(
 			expect.arrayContaining([expect.objectContaining({ message: "resource catalog unavailable" })]),
 		)
+	})
+
+	it("keeps required tasks hidden when server support is missing, even on a failed grant refresh", async () => {
+		const client = createClient()
+		client.getServerCapabilities.mockReturnValue({ tools: {} })
+		const required = {
+			name: "job",
+			inputSchema: { type: "object" as const },
+			execution: { taskSupport: "required" },
+		}
+		client.request.mockResolvedValueOnce({ tools: [required] })
+		const connection = await connect(client)
+		expect(connection.server.tools?.[0]?.enabledForPrompt).toBe(false)
+		client.request.mockRejectedValueOnce(new Error("no catalog"))
+		await expect(hub.toggleToolAlwaysAllow("shared", "global", "job", true)).rejects.toThrow("no catalog")
+		expect(connection.server.tools?.[0]).toMatchObject({ alwaysAllow: true, enabledForPrompt: false })
 	})
 
 	it("treats explicitly unadvertised catalogs as empty without unsupported requests", async () => {

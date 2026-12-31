@@ -639,25 +639,15 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 				expect(await fs.readFile(ignoredFile, "utf-8")).toBe("Modified ignored content")
 			})
 
-			it("excludes the generated Alpha code index from the initial snapshot but keeps Alpha documents", async () => {
-				const generatedIndexFile = path.join(
-					service.workspaceDir,
-					".alpha",
-					"code-index",
-					"lancedb",
-					"data",
-					"index.lance",
-				)
+			it("keeps Alpha documents in the initial snapshot", async () => {
 				const documentFile = path.join(service.workspaceDir, ".alpha", "documents", "review.html")
-				await fs.mkdir(path.dirname(generatedIndexFile), { recursive: true })
 				await fs.mkdir(path.dirname(documentFile), { recursive: true })
-				await fs.writeFile(generatedIndexFile, "generated index data")
 				await fs.writeFile(documentFile, "<h1>Review</h1>")
 
 				const logs: string[] = []
 				const initialService = new klass(
 					service.taskId,
-					path.join(tmpDir, `${prefix}-generated-index-${Date.now()}`),
+					path.join(tmpDir, `${prefix}-documents-${Date.now()}`),
 					service.workspaceDir,
 					(message) => logs.push(message),
 				)
@@ -665,12 +655,8 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 
 				const shadowGit = simpleGit(initialService.checkpointsDir)
 				const trackedPaths = await shadowGit.raw(["ls-files"])
-				expect(trackedPaths.split(/\r?\n/)).not.toContain(".alpha/code-index/lancedb/data/index.lance")
 				expect(trackedPaths.split(/\r?\n/)).toContain(".alpha/documents/review.html")
 				expect(logs.join("\n")).toMatch(/git add \d+ms, index validation \d+ms, initial commit \d+ms/)
-
-				await fs.writeFile(generatedIndexFile, "updated generated index data")
-				expect(await initialService.saveCheckpoint("Ignore generated index changes")).toBeUndefined()
 			})
 
 			it("does not create a checkpoint for LFS files", async () => {
@@ -764,46 +750,6 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 				expect((await shadowGit.raw(["ls-files", "--", ".venv/tracked.txt"])).trim()).toBe("")
 				expect(migratedService.baseHash).toBe(await shadowGit.revparse(["HEAD"]))
 				expect(migratedService.baseHash).not.toBe(legacyCommit.commit)
-			})
-
-			it("migrates tracked Alpha code-index files without deleting workspace data or checkpoint history", async () => {
-				const codeIndexFile = path.join(
-					service.workspaceDir,
-					".alpha",
-					"code-index",
-					"lancedb",
-					"data",
-					"legacy.lance",
-				)
-				await fs.mkdir(path.dirname(codeIndexFile), { recursive: true })
-				await fs.writeFile(codeIndexFile, "Keep workspace cache data")
-
-				const shadowGit = simpleGit(service.checkpointsDir)
-				await shadowGit.addConfig("user.name", "Alpha")
-				await shadowGit.addConfig("user.email", "support@alpha.invalid")
-				await shadowGit.add(["-f", ".alpha/code-index/lancedb/data/legacy.lance"])
-				const legacyCommit = await shadowGit.commit("Legacy code-index baseline")
-				expect(legacyCommit.commit).toBeTruthy()
-
-				const migratedService = new klass(
-					service.taskId,
-					service.checkpointsDir,
-					service.workspaceDir,
-					() => {},
-				)
-				await migratedService.initShadowGit()
-
-				expect(await fs.readFile(codeIndexFile, "utf-8")).toBe("Keep workspace cache data")
-				expect((await shadowGit.raw(["ls-files", "--", ".alpha/code-index"])).trim()).toBe("")
-				expect(migratedService.baseHash).not.toBe(legacyCommit.commit)
-				expect(
-					await shadowGit.raw([
-						"merge-base",
-						"--is-ancestor",
-						legacyCommit.commit,
-						migratedService.baseHash!,
-					]),
-				).toBe("")
 			})
 
 			it("initializes a git repository if one does not already exist", async () => {
@@ -942,7 +888,6 @@ describe.each([[RepoPerTaskCheckpointService, "RepoPerTaskCheckpointService"]])(
 				const searchArgs = searchSpy.mock.calls[0][0].args
 				expect(searchArgs).toContain("!**/.venv/**")
 				expect(searchArgs).toContain("!**/node_modules/**")
-				expect(searchArgs).toContain("!**/.alpha/code-index/**")
 				expect(searchArgs).toContain("--follow")
 
 				// Clean up.

@@ -27,7 +27,7 @@ const editTools = new Set([
 /** Roles describe work. The captured parent catalog and policy determine authority. */
 export function getInheritedSubagentToolNames(
 	parentTools: readonly string[],
-	policy: Pick<InternalTaskPolicy, "execute" | "mutate" | "delegate" | "network" | "externalSideEffects">,
+	policy: Omit<InternalTaskPolicy, "requireApproval">,
 	hasInheritedSkills: boolean,
 ): string[] {
 	return [...new Set(parentTools.map(canonicalizeToolName))].filter((name) => {
@@ -39,6 +39,7 @@ export function getInheritedSubagentToolNames(
 		)
 			return false
 		if (!policy.delegate && delegationTools.has(name)) return false
+		if (!policy.read && (name === "search_files" || name === "navigate_code")) return false
 		if (!policy.mutate && editTools.has(name)) return false
 		if (!policy.execute && name === "manage_command") return false
 		if (!hasInheritedSkills && name === "skill") return false

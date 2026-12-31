@@ -46,6 +46,8 @@ import { safeWriteJson } from "../../utils/safeWriteJson"
 import { getProjectMcpConfigPath } from "../config-paths"
 import { collectPaginatedCatalog, MAX_MCP_CATALOG_ITEMS, validateMcpPaginationCursor } from "./pagination"
 import { McpElicitationRouter, type McpElicitationOwner } from "./elicitation"
+import { requestWithAbort } from "./requestWithAbort"
+import { assertToolResult, callToolTask, type McpTaskProgress } from "./toolTask"
 
 // Discriminated union for connection states
 export type ConnectedMcpConnection = {
@@ -96,48 +98,6 @@ const mixedFieldsErrorMessage =
 	"Cannot mix 'stdio' and ('sse' or 'streamable-http') fields. For 'stdio' use 'command', 'args', and 'env'. For 'sse'/'streamable-http' use 'url' and 'headers'"
 const missingFieldsErrorMessage =
 	"Server configuration must include either 'command' (for stdio) or 'url' (for sse/streamable-http) and a corresponding 'type' if 'url' is used."
-
-/**
- * Dispatch an MCP request synchronously, forward cancellation to the SDK, and
- * still settle promptly when a transport ignores that signal. The handlers on
- * the request promise remain attached after cancellation so late settlement is
- * observed without changing the cancelled caller's result.
- */
-function requestWithAbort<T>(dispatch: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-	signal?.throwIfAborted()
-	const request = dispatch()
-
-	if (!signal) {
-		return request
-	}
-
-	return new Promise<T>((resolve, reject) => {
-		let settled = false
-		const cleanup = () => signal.removeEventListener("abort", onAbort)
-		const onAbort = () => {
-			if (settled) return
-			settled = true
-			cleanup()
-			reject(signal.reason)
-		}
-		const settle = (callback: () => void) => {
-			if (settled) return
-			settled = true
-			cleanup()
-			callback()
-		}
-
-		signal.addEventListener("abort", onAbort, { once: true })
-		if (signal.aborted) {
-			onAbort()
-		}
-
-		request.then(
-			(value) => settle(() => resolve(value)),
-			(error) => settle(() => reject(error)),
-		)
-	})
-}
 
 // Helper function to create a refined schema with better error messages
 const createServerTypeSchema = () => {
@@ -207,6 +167,13 @@ const McpSettingsFileSchema = McpSettingsSchema.extend({ mcpServers: z.record(z.
 export interface McpHubOptions {
 	getProvider?: () => AlphaProvider | undefined
 	notifyProviders?: (message: ExtensionMessage) => Promise<void>
+}
+
+function toolExecution(client: Client, tool?: McpTool): "direct" | "task" | "unsupported" {
+	const support = tool?.execution?.taskSupport
+	if (support !== "required" && support !== "optional") return "direct"
+	if (client.getServerCapabilities?.()?.tasks?.requests?.tools?.call) return "task"
+	return support === "required" ? "unsupported" : "direct"
 }
 
 export class McpHub {
@@ -1005,7 +972,7 @@ export class McpHub {
 					version: this.getProvider()?.context.extension?.packageJSON?.version ?? "1.0.0",
 				},
 				{
-					capabilities: { elicitation: { form: {} } },
+					capabilities: { elicitation: { form: {} }, tasks: {} },
 				},
 			)
 			provisionalClient = client
@@ -1528,7 +1495,8 @@ export class McpHub {
 		return listedTools.map((tool) => ({
 			...tool,
 			alwaysAllow: hasWildcard || grants.alwaysAllow.includes(tool.name),
-			enabledForPrompt: !grants.disabledTools.includes(tool.name),
+			enabledForPrompt:
+				!grants.disabledTools.includes(tool.name) && toolExecution(connection.client, tool) !== "unsupported",
 		}))
 	}
 
@@ -2252,13 +2220,20 @@ export class McpHub {
 		return router.run({ ...owner, signal }, dispatch)
 	}
 
+	supportsToolTasks(serverName: string, toolName: string, source?: "global" | "project"): boolean {
+		const connection = this.findConnection(serverName, source)
+		if (connection?.type !== "connected" || connection.server.disabled) return false
+		const tool = connection.server.tools?.find((candidate) => candidate.name === toolName)
+		return toolExecution(connection.client, tool) === "task"
+	}
+
 	async callTool(
 		serverName: string,
 		toolName: string,
 		toolArguments?: Record<string, unknown>,
 		source?: "global" | "project",
 		signal?: AbortSignal,
-		options?: { transportTimeoutMs?: number },
+		options?: { transportTimeoutMs?: number; onProgress?: McpTaskProgress },
 	): Promise<McpToolCallResponse> {
 		const connection = this.findConnection(serverName, source)
 		if (!connection || connection.type !== "connected") {
@@ -2290,22 +2265,29 @@ export class McpHub {
 		}
 		const requestSignal = this.getConnectionSignal(connection, signal)
 
-		const response = await requestWithAbort(
-			() =>
-				connection.client.request(
-					{
-						method: "tools/call",
-						params: {
-							name: toolName,
-							arguments: toolArguments,
-						},
-					},
-					CallToolResultSchema,
-					{ timeout, signal: requestSignal },
-				),
-			requestSignal,
-		)
+		const params = { name: toolName, arguments: toolArguments }
+		const tool = connection.server.tools?.find((candidate) => candidate.name === toolName)
+		const mode = toolExecution(connection.client, tool)
+		if (mode === "unsupported") throw new Error(t("mcp:errors.taskUnsupported"))
+		const response =
+			mode === "task"
+				? await callToolTask(connection.client, params, {
+						timeout,
+						signal: requestSignal,
+						connectionSignal: this.getConnectionSignal(connection),
+						onProgress: options?.onProgress,
+						bindInput: this.elicitationRouters.get(connection.client)?.captureTaskBinding(),
+					})
+				: await requestWithAbort(
+						() =>
+							connection.client.request({ method: "tools/call", params }, CallToolResultSchema, {
+								timeout,
+								signal: requestSignal,
+							}),
+						requestSignal,
+					)
 		this.assertConnectionCurrent(connection, requestSignal)
+		if (mode === "direct") assertToolResult(response)
 		return response
 	}
 
@@ -2351,7 +2333,8 @@ export class McpHub {
 			current.server.tools = current.server.tools?.map((tool) => ({
 				...tool,
 				alwaysAllow: hasWildcard || grants.alwaysAllow.includes(tool.name),
-				enabledForPrompt: !grants.disabledTools.includes(tool.name),
+				enabledForPrompt:
+					!grants.disabledTools.includes(tool.name) && toolExecution(current.client, tool) !== "unsupported",
 			}))
 			await this.waitForCurrentCatalog(current, this.refreshServerCatalog(current, true))
 			await this.notifyWebviewOfServerChanges()

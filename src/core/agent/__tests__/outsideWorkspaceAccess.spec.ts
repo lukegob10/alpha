@@ -116,10 +116,38 @@ describe("outside workspace execution", () => {
 		return { host, prompt, provider, run }
 	}
 
+	it("denies navigation previews outside the workspace before approval", async () => {
+		const fixture = harness("navigate_code", {
+			operation: "document_symbols",
+			path: "../outside/code.ts",
+			preview: true,
+		})
+		const outcome = await fixture.run(new ToolRegistry())
+		expect(outcome.results).toMatchObject([{ callId: "call", status: "denied" }])
+		expect(fixture.host.askApproval).not.toHaveBeenCalled()
+		expect(fixture.prompt).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		{ path: "../outside", regex: "code" },
+		{
+			queries: [
+				{ path: ".", regex: "safe" },
+				{ path: "../outside", regex: "code" },
+			],
+		},
+	])("denies workspace-escaping search even with outside approval enabled (%j)", async (args) => {
+		const fixture = harness("search_files", args)
+		const outcome = await fixture.run(new ToolRegistry())
+		expect(outcome.results).toMatchObject([{ callId: "call", status: "denied" }])
+		expect(String(outcome.results[0].content)).toContain("outside the allowed workspace roots")
+		expect(fixture.host.askApproval).not.toHaveBeenCalled()
+		expect(fixture.prompt).not.toHaveBeenCalled()
+	})
+
 	it.each([
 		["read_file", { files: [{ path: "../outside/code.ts" }] }],
 		["list_files", { path: "../outside" }],
-		["search_files", { queries: [{ path: "../outside", regex: "code" }] }],
 	] as const)("returns an unknown-tool receipt for retired saved %s calls without approval", async (name, args) => {
 		const fixture = harness(name, args)
 		const outcome = await fixture.run(new ToolRegistry())

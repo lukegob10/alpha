@@ -19,7 +19,6 @@ vi.mock("../ChatView", () => ({ MAX_IMAGES_PER_MESSAGE: 20 }))
 vi.mock("../ApiConfigSelector", () => ({ ApiConfigSelector: () => null }))
 vi.mock("../AutoApproveDropdown", () => ({ AutoApproveDropdown: () => null }))
 vi.mock("../../reasoning/ChatReasoningControl", () => ({ ChatReasoningControl: () => null }))
-vi.mock("../IndexingStatusBadge", () => ({ IndexingStatusBadge: () => null }))
 
 const noOp = () => {}
 const shellState = {

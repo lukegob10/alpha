@@ -379,6 +379,7 @@ import { digestValue, type StepContext } from "../agent/StepContext"
 import {
 	getCompactionTargetTokens,
 	getContextLimits,
+	getContextManagementInput,
 	getContextManagementLastMessageTokens,
 	isPostTurnCondenseDue,
 	manageContext,
@@ -2351,11 +2352,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.assistantMessageParser = undefined
 
 		this.messageQueueService = new MessageQueueService(
-			new TaskMessageQueuePersistence(this.taskId, this.globalStoragePath),
+			new TaskMessageQueuePersistence(this.taskId, this.globalStoragePath, () =>
+				this.isCurrentApiConversationHistoryOwner(),
+			),
 		)
 
 		let queuedMessageCount = 0
 		this.messageQueueStateChangedHandler = () => {
+			if (!this.isCurrentApiConversationHistoryOwner()) return
 			const currentMessageCount = this.messageQueueService.messages.length
 			if (currentMessageCount > queuedMessageCount) {
 				this.invalidateGoalContinuation()
@@ -2523,6 +2527,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (this.queuedInputWakePromise) return this.queuedInputWakePromise
 		const canWake = () =>
 			this.taskKind === "primary" &&
+			this.isCurrentApiConversationHistoryOwner() &&
 			this.isInitialized &&
 			this._started &&
 			!this.abort &&
@@ -2552,11 +2557,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			let persisted = false
 			try {
 				await this.prepareForRetainedLifecycle()
+				if (!this.isCurrentApiConversationHistoryOwner()) return
 				if (this.abort || this.abandoned) throw new Error("Queued follow-up was cancelled")
 				// Preparation can release old claims or let the user edit, reorder or delete the FIFO head.
 				message = this.messageQueueService.dequeueMessage()
 				if (!message) return
 				await this.messageQueueService.flush()
+				if (!this.isCurrentApiConversationHistoryOwner()) return
 				let resolvePersisted!: () => void
 				let rejectPersisted!: (error: unknown) => void
 				const admission = new Promise<void>((resolve, reject) => {
@@ -2607,7 +2614,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private async prepareForRetainedLifecycle(retainedInputIds: readonly string[] = []): Promise<void> {
 		// A Stop published during preparation owns its receipt until its own cleanup settles.
 		const termination = this.taskTerminationPromise
-		const ownsPreparation = () => this.taskTerminationPromise === termination
+		const ownsPreparation = () =>
+			this.taskTerminationPromise === termination && this.isCurrentApiConversationHistoryOwner()
 		if (termination) await termination
 		if (!ownsPreparation()) throw new Error("Retained task preparation was cancelled")
 		this.messageQueueService?.activate?.()
@@ -3481,7 +3489,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	/** Add a fresh baseline to the next request without removing already acknowledged transient events. */
 	private async refreshEnvironmentContext(state?: TaskRequestState, signal?: AbortSignal): Promise<void> {
 		if (!this.environmentContext.needsFullSnapshot) return
-		const capture = await captureEnvironmentDetails(this, true, state, { context: this.environmentContext, signal })
+		const capture = await captureEnvironmentDetails(this, true, state, {
+			context: this.environmentContext,
+			deferAdditionalContext: this.canDeferAdditionalContext(state),
+			signal,
+		})
 		// A separate boundary preserves the exact retained user/tool-result records.
 		// Consecutive user messages are merged only in the provider request projection.
 		await this.persistUserContentWithEnvironment(
@@ -5786,6 +5798,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	private dequeueQueuedMessage() {
+		if (!this.isCurrentApiConversationHistoryOwner()) return undefined
 		const message = this.messageQueueService.dequeueMessage()
 		if (message) {
 			this.recordTaskPerformanceDuration("queued_message_wait", Math.max(0, Date.now() - message.timestamp))
@@ -5810,8 +5823,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// constructed with a newer run/turn merely because the queue settled late.
 		const runId = this.agentRunId
 		const turnId = this.agentTurnId
+		// Recovery can reuse both public IDs. Even its terminal event belongs to one execution (Codex #69151).
+		const ownsEvent = () => this.isCurrentApiConversationHistoryOwner() && (!guard || guard())
 		const operation = this.canonicalLifecycleQueue.then(async () => {
-			if (guard && !guard()) {
+			if (!ownsEvent()) {
 				if (options.required) throw new Error(`Required lifecycle event ${type} was superseded.`)
 				return
 			}
@@ -5837,7 +5852,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				if (options.required) throw new Error(`Lifecycle event ${type} cannot append to a terminal turn.`)
 				return
 			}
-			if (guard && !guard()) return
+			if (!ownsEvent()) return
 			const event = {
 				version: 1,
 				eventId: crypto.randomUUID(),
@@ -5854,7 +5869,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			// The host append is atomic once admitted, but a cancellation/replacement
 			// that wins while it is in flight must not let its late rejection poison
 			// the newer turn's local lifecycle state.
-			if (guard && !guard()) return
+			if (!ownsEvent()) return
 			if (!result.accepted) {
 				const error =
 					result.error instanceof Error
@@ -5871,7 +5886,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 		})
 		const observed = operation.catch((error) => {
-			if (guard && !guard()) return
+			if (!ownsEvent()) return
 			const normalizedError = error instanceof Error ? error : new Error(String(error))
 			this.canonicalLifecyclePersistenceFailure ??= { type, error: normalizedError }
 			this.notifyCanonicalLifecyclePersistenceFailure()
@@ -7270,7 +7285,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const projected = projectMcpExecutionStatus(this.alphaMessages[index], status, this.taskId)
 		if (!projected) return
 		this.alphaMessages[index] = projected
-		await this.publishExecutionStatus(projected, status.status !== "output", "MCP execution status")
+		const durable = status.status !== "output" && !(status.status === "started" && status.progress !== undefined)
+		await this.publishExecutionStatus(projected, durable, "MCP execution status")
 	}
 
 	private async publishExecutionStatus(message: AlphaMessage, durable: boolean, context: string): Promise<void> {
@@ -12003,6 +12019,24 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		return this.taskKind === "primary"
 	}
 
+	private canDeferAdditionalContext(state?: TaskRequestState): boolean {
+		return (
+			state?.additionalContextGetter === true &&
+			this.taskKind === "primary" &&
+			!this.diagnosticSession &&
+			!state.disabledTools?.includes("get_additional_context") &&
+			!this.api.getModel().info?.excludedTools?.includes("get_additional_context")
+		)
+	}
+
+	private captureOptionalToolInputs(state?: TaskRequestState) {
+		return {
+			additionalContext:
+				state?.additionalContextGetter === true ? this.environmentContext.additionalContext : undefined,
+			mcpDirectCallMixedOutput: state?.mcpDirectCallMixedOutput === true,
+		}
+	}
+
 	private getDisabledToolsForStep(state?: TaskRequestState): ToolName[] | undefined {
 		return state?.subagentsEnabled === false
 			? [...(state.disabledTools ?? []), "spawn_agent"]
@@ -12939,13 +12973,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			})
 			return
 		}
-		if (this.abort) throw new Error("The task is stopped and cannot accept input")
+		const assertAdmission = () => {
+			if (this.abort || this.abandoned || !this.isCurrentApiConversationHistoryOwner())
+				throw new Error("The task is stopped and cannot accept input")
+		}
+		assertAdmission()
 		if (mode) {
 			await provider.setTaskMode(this.taskId, mode)
+			assertAdmission()
 		}
 
 		if (providerProfile) {
 			await provider.setTaskProviderProfile(this.taskId, providerProfile)
+			assertAdmission()
 		}
 
 		// showTaskWithId acknowledges navigation before asynchronous history
@@ -12961,9 +13001,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		try {
 			const message = queuedMessageIds?.length
 				? undefined
-				: await this.messageQueueService.addMessageDurably(text, images, receiptId)
+				: await this.messageQueueService.addMessageDurably(text, images, receiptId, assertAdmission)
 			const ids = queuedMessageIds ?? (message ? [message.id] : [])
 			await this.messageQueueService.flush()
+			if (this.abort || this.abandoned || !this.isCurrentApiConversationHistoryOwner()) return
 			// Only a fresh durable human admission can lift a Stop restore's fence.
 			// Receipt retries returned above without reauthorizing the retained queue.
 			this.resumeRequiresExplicitInput = false
@@ -13010,6 +13051,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				console.warn(`[Task#${this.taskId}] Accepted input remains queued after reply selection failed`)
 				return
 			}
+			if (!this.isCurrentApiConversationHistoryOwner()) return
 			if (
 				this.activeAsk !== originatingAsk ||
 				this.activeToolApprovalRequest ||
@@ -13038,8 +13080,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		return accepted
 	}
 
-	public matchesExpectedTurn(expectedTurnId: string): boolean {
-		return (this.agentTurnId ?? this.getCanonicalLifecycleSnapshot()?.turnId) === expectedTurnId
+	public matchesExpectedTurn(expectedTurnId: string | undefined): boolean {
+		return (
+			this.isCurrentApiConversationHistoryOwner() &&
+			(expectedTurnId === undefined ||
+				(this.agentTurnId ?? this.getCanonicalLifecycleSnapshot()?.turnId) === expectedTurnId)
+		)
 	}
 
 	/** One webview action can select at most one queued input, even when its reply is lost. */
@@ -13060,7 +13106,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const requests = this.queuedSteerReceipts.requests
 		// Eviction within an eligible turn would let a replay steer a later FIFO item.
 		if (requests.size >= MAX_QUEUED_STEER_RECEIPTS_PER_TURN) return Promise.resolve("unknown")
-		const receipt = Promise.resolve().then(admit)
+		const receipt = Promise.resolve().then(() =>
+			this.matchesExpectedTurn(expectedTurnId) ? admit() : ("stale_turn" as const),
+		)
 		requests.set(requestId, receipt)
 		return receipt
 	}
@@ -13083,7 +13131,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		options?: { canAcceptInput: () => boolean },
 	): Promise<"followup" | void> {
 		const assertExpectedTurn = () => {
-			if (expectedTurnId !== undefined && !this.matchesExpectedTurn(expectedTurnId)) {
+			if (!this.matchesExpectedTurn(expectedTurnId)) {
 				throw new Error("The active turn changed before steering admission")
 			}
 		}
@@ -13136,8 +13184,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	): Promise<"steer_pending" | undefined> {
 		const turnId = expectedTurnId ?? this.agentTurnId ?? this.getCanonicalLifecycleSnapshot()?.turnId
 		const assertExpectedTurn = () => {
-			if (turnId !== undefined && !this.matchesExpectedTurn(turnId))
-				throw new Error("The active turn changed before steering admission")
+			if (!this.matchesExpectedTurn(turnId)) throw new Error("The active turn changed before steering admission")
 		}
 		assertExpectedTurn()
 		return this.enqueueDurableSteer(async () => {
@@ -13199,6 +13246,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	public canAcceptSteerMessage(): boolean {
+		if (this.abandoned || !this.isCurrentApiConversationHistoryOwner()) return false
 		const managedChildIsIdle =
 			this.taskKind === "subagent" &&
 			this.isInitialized &&
@@ -13294,6 +13342,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	public async receiveAgentMessage(message: AgentMessage): Promise<void> {
 		if (this.abort && !this.didComplete) throw new Error("The task is stopped and cannot accept an agent message")
 		await this.agentMessageInbox.receive(message)
+		if (!this.isCurrentApiConversationHistoryOwner()) return
 		await this.presentIncomingAgentMessage(message)
 	}
 
@@ -13556,7 +13605,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	/** Persist agent guidance before interrupting an active independent task. */
 	public async steerAgentMessage(message: AgentMessage): Promise<"steered" | "buffered"> {
-		if (this.abort || this.abandoned || this.didComplete) {
+		if (this.abort || this.abandoned || this.didComplete || !this.isCurrentApiConversationHistoryOwner()) {
 			throw new Error("The task cannot accept a steering message")
 		}
 		await this.admitAgentMessage(() => this.receiveAgentMessage(message))
@@ -13564,6 +13613,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// Admission may race a human response, approval, stop, or completion. Keep
 		// accepted guidance in the existing inbox for the next authorized boundary.
 		if (
+			!this.isCurrentApiConversationHistoryOwner() ||
 			this.abort ||
 			this.abandoned ||
 			this.didComplete ||
@@ -13598,11 +13648,16 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private interruptForSteering(): void {
 		if (this.taskKind === "primary") this.interruptHookPending = true
 		const interrupt = new SteerRequestInterruptError()
-		this.agentWaitAbortController?.abort(interrupt)
-		this.postTurnCompactionAbortController?.abort(interrupt)
-		this.toolAdmissionController?.abort(interrupt)
-		this.stepInterruptionController?.abort(interrupt)
-		this.currentRequestAbortController?.abort(interrupt)
+		// An abort listener can synchronously install the successor's controller.
+		for (const controller of [
+			this.agentWaitAbortController,
+			this.postTurnCompactionAbortController,
+			this.toolAdmissionController,
+			this.stepInterruptionController,
+			this.currentRequestAbortController,
+		]) {
+			controller?.abort(interrupt)
+		}
 	}
 
 	private async presentSteeringInput(steering: NonNullable<Task["pendingSteerMessage"]>): Promise<void> {
@@ -13626,10 +13681,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (text.length === 0 && images.length === 0) {
 			return
 		}
-		this.invalidateGoalContinuation()
-		if (this.abort || this.didComplete) {
+		if (this.abort || this.abandoned || this.didComplete || !this.isCurrentApiConversationHistoryOwner()) {
 			throw new Error("The task cannot accept a steering message")
 		}
+		this.invalidateGoalContinuation()
 		if (this.contextCondenseAbortController) {
 			throw new Error("Context compaction is in progress")
 		}
@@ -14066,6 +14121,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					taskKind: this.taskKind,
 					diagnosticSession: this.diagnosticSession,
 					memoryToolsEnabled: this.shouldExposeMemoryTools(),
+					...this.captureOptionalToolInputs(state),
 					diagnosticSourceTaskId: this.diagnosticSourceTaskId,
 					enableAgentLifecycleTools: this.shouldExposeAgentLifecycleTools(),
 					crossTaskRole: this.getCrossTaskRole(),
@@ -15239,6 +15295,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		isGoalStillActive?: () => Promise<boolean>,
 	): Promise<void> {
 		const instruction = text.trim()
+		if (!this.isCurrentApiConversationHistoryOwner()) throw new Error("Completed-task follow-up was cancelled")
 		if (this.taskKind !== "primary") throw new Error("Only a primary task can be resumed from the composer")
 		if (!instruction && images.length === 0) throw new Error("A follow-up instruction or image is required")
 		if (!this.didComplete) {
@@ -15286,7 +15343,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if ((isGoalStillActive && !(await isGoalStillActive())) || (isStillAdmissible && !isStillAdmissible())) {
 				return
 			}
-			if (this.abort || this.abandoned) throw new Error("Completed-task follow-up was cancelled")
+			if (this.abort || this.abandoned || !this.isCurrentApiConversationHistoryOwner())
+				throw new Error("Completed-task follow-up was cancelled")
 			if (!this.didComplete) throw new Error("The task has not completed")
 			if (this.isTaskLoopActive || this.isStreaming || this.isAgentTurnEngineActive) {
 				throw new Error("The completed task is still finalizing")
@@ -15296,7 +15354,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			if ((isGoalStillActive && !(await isGoalStillActive())) || (isStillAdmissible && !isStillAdmissible())) {
 				return
 			}
-			if (this.abort || this.abandoned) throw new Error("Completed-task follow-up was cancelled")
+			if (this.abort || this.abandoned || !this.isCurrentApiConversationHistoryOwner())
+				throw new Error("Completed-task follow-up was cancelled")
 
 			completionStateReset = true
 			this._started = true
@@ -18678,6 +18737,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							(currentItem.retryAttempt ?? 0) === 0
 								? await captureEnvironmentDetails(this, currentIncludeFileDetails, state, {
 										context: this.environmentContext,
+										deferAdditionalContext: this.canDeferAdditionalContext(state),
 										signal: stepInterruptionSignal,
 									})
 								: undefined
@@ -21632,7 +21692,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				!isSubagent &&
 				this.shouldExposeAgentLifecycleTools() &&
 				this.isToolAllowedForTask("spawn_agent") &&
-				filterNativeToolsForMode([createSpawnAgentTool()], mode, customModes, experiments, undefined, {
+				filterNativeToolsForMode([createSpawnAgentTool()], mode, customModes, experiments, {
 					modelInfo,
 					disabledTools: this.getDisabledToolsForStep(state),
 				}).some((tool) => tool.type === "function" && tool.function.name === "spawn_agent")
@@ -21863,6 +21923,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							taskKind: this.taskKind,
 							diagnosticSession: this.diagnosticSession,
 							memoryToolsEnabled: this.shouldExposeMemoryTools(),
+							...this.captureOptionalToolInputs(state),
 							diagnosticSourceTaskId: this.diagnosticSourceTaskId,
 							enableAgentLifecycleTools: this.shouldExposeAgentLifecycleTools(),
 							crossTaskRole: this.getCrossTaskRole(),
@@ -21997,7 +22058,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							apiHandler,
 							systemPrompt,
 							metadata,
-							Math.max(0, compactionInputLimit - 1),
+							truncateResult.pendingInputResumeLimit ?? Math.max(0, compactionInputLimit - 1),
 							getEffectiveApiHistory(
 								this.apiConversationHistory,
 								apiHandler.nativeCompaction?.scope ?? null,
@@ -22290,12 +22351,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const goalStep = this.activeGoalStep
 		const goalAdmission = this.goalHostAdmission
 		const stepInterruptionSignal = options.interruptionSignal
-		this.throwIfStepInterrupted(stepInterruptionSignal)
-		throwIfAbsoluteDeadlineExceeded(options.retryDeadline)
+		// Like Codex #70124, recheck input after asynchronous preparation. Steering may arrive
+		// before the provider request has an abort controller of its own.
+		const assertRequestOwner = () => {
+			if (!this.isCurrentApiConversationHistoryOwner()) throw new LifecycleHookOwnershipError()
+			if (this.pendingSteerMessage) throw new SteerRequestInterruptError()
+		}
 		const assertPreflightWithinBudget = () => {
 			this.throwIfStepInterrupted(stepInterruptionSignal)
 			throwIfAbsoluteDeadlineExceeded(options.retryDeadline)
+			assertRequestOwner()
 		}
+		assertPreflightWithinBudget()
 		const waitForBoundedPreflight = <T>(operation: PromiseLike<T>): Promise<T> =>
 			this.waitForRequestControl(operation, stepInterruptionSignal, options.retryDeadline)
 		let compatibilityRetryStartedAt: number | undefined
@@ -22422,6 +22489,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				throwIfAbsoluteDeadlineExceeded(options.retryDeadline)
 				this.throwIfStepInterrupted(stepInterruptionSignal)
 				throwIfAbsoluteDeadlineExceeded(contextManagementDeadline, contextManagementDeadlineScope)
+				assertRequestOwner()
 			}
 			const waitForBoundedPreflight = async <T>(operation: PromiseLike<T>): Promise<T> => {
 				try {
@@ -22459,10 +22527,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				// Check if context management will likely run (threshold check)
 				// This allows us to show an in-progress indicator to the user
 				// We use the centralized willManageContext helper to avoid duplicating threshold logic
-				const lastMessage = this.apiConversationHistory[this.apiConversationHistory.length - 1]
+				const pendingInput = getContextManagementInput(this.apiConversationHistory)
 				const lastMessageTokens = await waitForBoundedPreflight(
 					getContextManagementLastMessageTokens(
-						lastMessage?.content,
+						pendingInput,
 						{
 							totalTokens: contextTokens,
 							contextWindow,
@@ -22551,6 +22619,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 									taskKind: this.taskKind,
 									diagnosticSession: this.diagnosticSession,
 									memoryToolsEnabled: this.shouldExposeMemoryTools(),
+									...this.captureOptionalToolInputs(state),
 									diagnosticSourceTaskId: this.diagnosticSourceTaskId,
 									enableAgentLifecycleTools: this.shouldExposeAgentLifecycleTools(),
 									crossTaskRole: this.getCrossTaskRole(),
@@ -22706,7 +22775,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								apiHandler,
 								systemPrompt,
 								contextMgmtMetadata,
-								resumeLimit,
+								truncateResult.pendingInputResumeLimit ?? resumeLimit,
 								getEffectiveApiHistory(
 									this.apiConversationHistory,
 									apiHandler.nativeCompaction?.scope ?? null,
@@ -22717,9 +22786,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						if (tokens >= truncateResult.prevContextTokens) throw new ContextRecoveryExhaustedError()
 						truncateResult.newContextTokens = tokens
 						truncateResult.newContextTokensAfterTruncation = tokens
-						compactedContextLimit = resumeLimit
+						compactedContextLimit = truncateResult.pendingInputResumeLimit ?? resumeLimit
 						contextTokensBeforeCompaction = truncateResult.prevContextTokens
-					} else if (truncateResult.status === "unchanged" && truncateResult.error) {
+					} else if (
+						truncateResult.status === "unchanged" &&
+						(truncateResult.error || truncateResult.pendingInputResumeLimit !== undefined)
+					) {
 						// Failed proactive compaction can retain fitting history, but the
 						// final provider content and dynamic tools are rebuilt below. Check
 						// that exact request against the safe limit, not the early trigger.
@@ -22960,6 +23032,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					taskKind: this.taskKind,
 					diagnosticSession: this.diagnosticSession,
 					memoryToolsEnabled: this.shouldExposeMemoryTools(),
+					...this.captureOptionalToolInputs(state),
 					diagnosticSourceTaskId: this.diagnosticSourceTaskId,
 					enableAgentLifecycleTools: this.shouldExposeAgentLifecycleTools(),
 					crossTaskRole: this.getCrossTaskRole(),
@@ -23090,6 +23163,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const requestMetadata: ApiHandlerCreateMessageMetadata = { ...request.metadata, ...attemptMetadata }
 		const lifecyclePreflightIsCurrent = () =>
 			this.currentAgentStep === step &&
+			this.isCurrentApiConversationHistoryOwner() &&
+			!this.pendingSteerMessage &&
 			!stepInterruptionSignal?.aborted &&
 			(requestAdmissionDeadline === undefined || Date.now() < requestAdmissionDeadline)
 		const lifecyclePreflight = (async () => {
@@ -23122,6 +23197,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 		this.throwIfStepInterrupted(stepInterruptionSignal)
 		throwIfAbsoluteDeadlineExceeded(requestDeadline)
+		assertRequestOwner()
 		if (this.currentAgentStep !== step) {
 			throw new Error("Request lifecycle preflight was superseded by a newer agent step")
 		}
@@ -23203,6 +23279,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		try {
 			await this.awaitLifecycleHookCleanup()
 			this.throwIfStepInterrupted(abortSignal)
+			assertRequestOwner()
 			if (this.currentAgentStep !== step) throw new LifecycleHookOwnershipError()
 			if (this.performanceRequestPending && this.performanceSubmissionStartedAt !== undefined) {
 				this.recordTaskPerformance(this.performanceRequestPhase, this.performanceSubmissionStartedAt)
@@ -23377,6 +23454,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							await this.awaitLifecycleHookCleanup()
 							this.throwIfStepInterrupted(stepInterruptionSignal)
 							throwIfAbsoluteDeadlineExceeded(compatibilityDeadline)
+							assertRequestOwner()
 							if (this.currentAgentStep !== activeRequestStep) throw new LifecycleHookOwnershipError()
 							const compatibilityStep = this.captureAgentStep(
 								compatibilityAttempt,
@@ -24149,7 +24227,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				name === "write_stdin" ||
 				(canonicalName === "manage_command" && argumentRecord?.action === "wait"))
 		const read =
-			["read_file", "list_files", "search_files", "codebase_search", "navigate_code"].includes(name) ||
+			["read_file", "list_files", "search_files", "navigate_code", "get_additional_context"].includes(name) ||
 			commandRead
 		const trustedExploration =
 			canonicalName === "exec_command" && status === "success" ? result?.trustedExploration : undefined

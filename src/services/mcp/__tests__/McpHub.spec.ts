@@ -1959,6 +1959,43 @@ describe("McpHub", () => {
 			}
 		}
 
+		it.each([
+			["optional", true, true],
+			["required", true, true],
+			["optional", false, false],
+			["forbidden", true, false],
+			[undefined, true, false],
+		] as const)(
+			"negotiates task support %s with advertised capability %s",
+			async (taskSupport, advertised, useTask) => {
+				const connection = await transportTimeoutConnection()
+				mcpHub.connections = [connection]
+				connection.server.tools = [{ name: "scan", execution: { taskSupport } }]
+				connection.client.getServerCapabilities = () =>
+					advertised ? { tasks: { requests: { tools: { call: {} } } } } : {}
+				const request = vi.mocked(connection.client.request)
+				if (useTask) request.mockResolvedValueOnce({ task: { taskId: "job", status: "completed" } })
+				expect(mcpHub.supportsToolTasks("hook-server", "scan")).toBe(useTask)
+				await expect(mcpHub.callTool("hook-server", "scan", { value: 1 })).resolves.toEqual({ content: [] })
+				expect(request.mock.calls.map(([message]) => message)).toEqual([
+					{
+						method: "tools/call",
+						params: { name: "scan", arguments: { value: 1 }, ...(useTask && { task: {} }) },
+					},
+					...(useTask ? [{ method: "tasks/result", params: { taskId: "job" } }] : []),
+				])
+			},
+		)
+
+		it("refuses required task execution without the matching server capability", async () => {
+			const connection = await transportTimeoutConnection()
+			mcpHub.connections = [connection]
+			connection.server.tools = [{ name: "scan", execution: { taskSupport: "required" } }]
+			connection.client.getServerCapabilities = () => ({ tasks: { cancel: {} } })
+			await expect(mcpHub.callTool("hook-server", "scan")).rejects.toThrow()
+			expect(connection.client.request).not.toHaveBeenCalled()
+		})
+
 		it("permits an owned hook SDK watchdog while preserving ordinary configured deadlines", async () => {
 			const connection = await transportTimeoutConnection()
 			mcpHub.connections = [connection]

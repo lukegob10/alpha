@@ -25,7 +25,6 @@ type CheckpointSimpleGitOptions = Partial<SimpleGitOptions> & {
 }
 
 const EXCLUDED_VENV_PATHSPECS = [":(glob).venv", ":(glob).venv/**", ":(glob)**/.venv", ":(glob)**/.venv/**"] as const
-const EXCLUDED_CHECKPOINT_PATHSPECS = [...EXCLUDED_VENV_PATHSPECS, ".alpha/code-index"] as const
 const CHECKPOINT_COMMIT_HASH_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i
 
 /**
@@ -356,22 +355,19 @@ export abstract class ShadowCheckpointService extends EventEmitter {
 		// from the last complete checkpoint before applying exclusion migrations.
 		await git.raw(["read-tree", "HEAD"])
 
-		const trackedExcludedPaths = await git.raw(["ls-files", "-z", "--", ...EXCLUDED_CHECKPOINT_PATHSPECS])
+		const trackedExcludedPaths = await git.raw(["ls-files", "-z", "--", ...EXCLUDED_VENV_PATHSPECS])
 		if (!trackedExcludedPaths) {
 			return
 		}
 
 		// Remove generated or dependency paths from the shadow index only. The user's
 		// workspace remains untouched and the new excludes prevent re-staging.
-		await git.raw(["rm", "-r", "-f", "--cached", "--ignore-unmatch", "--", ...EXCLUDED_CHECKPOINT_PATHSPECS])
+		await git.raw(["rm", "-r", "-f", "--cached", "--ignore-unmatch", "--", ...EXCLUDED_VENV_PATHSPECS])
 
 		const stagedChanges = await git.diffSummary(["--cached"])
 		const unexpectedChanges = stagedChanges.files.filter(({ file }) => {
 			const normalizedPath = file.replace(/\\/g, "/")
-			const isExcludedVenv = normalizedPath.split("/").includes(".venv")
-			const isExcludedCodeIndex =
-				normalizedPath === ".alpha/code-index" || normalizedPath.startsWith(".alpha/code-index/")
-			return !isExcludedVenv && !isExcludedCodeIndex
+			return !normalizedPath.split("/").includes(".venv")
 		})
 		if (unexpectedChanges.length > 0) {
 			throw new Error(

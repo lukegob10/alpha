@@ -31,7 +31,7 @@ const renderAnnouncement = (language = "en") =>
 
 describe("Announcement", () => {
 	const description =
-		"Retry keeps your draft and attached images. Checkpoint restores stop if they find a nested Git repository. Scheduled tasks can now notify you when they need approval."
+		"Alpha can search your workspace without indexing setup, follow symbols to their implementations and callers, and use diagnostics to recover from failed edits and tests."
 
 	it("renders the current release announcement", () => {
 		renderAnnouncement()

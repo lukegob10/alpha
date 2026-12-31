@@ -104,18 +104,43 @@ describe("ToolRegistry", () => {
 			function: { name: "request_user_input" },
 		})
 	})
+	it("advertises bounded searches and rejects malformed batches before dispatch", () => {
+		const search = new ToolRegistry().resolve("search_files")
+		expect(search?.statusSource).toBe("handler")
+		expect(search?.schema).toMatchObject({
+			function: {
+				name: "search_files",
+				parameters: {
+					properties: {
+						regex: { minLength: 1, maxLength: 8_192 },
+						literal: { type: ["boolean", "null"] },
+						output_mode: { enum: ["content", "files", "count", null] },
+						queries: { minItems: 1, maxItems: 8, items: { required: ["path", "regex"] } },
+					},
+				},
+			},
+		})
+		const query = { path: ".", regex: "target" }
+		expect(search?.argumentError?.(query, "search_files")).toBeUndefined()
+		expect(search?.argumentError?.({ queries: [query, { path: "." }] }, "search_files")).toBeTypeOf("string")
+	})
 	it("registers the built-in tools with their provider schemas", () => {
 		const registry = new ToolRegistry()
 
 		expect(registry.resolve("wait_agent")?.capabilities.concurrency).toBe("barrier")
 		expect(registry.resolve("exec_command")?.capabilities.concurrency).toBe("serial")
 		expect(registry.resolve("exec_command")?.schema).toMatchObject({ function: { name: "exec_command" } })
-		expect(registry.resolve("codebase_search")?.capabilities).toMatchObject({
+		expect(registry.resolve("navigate_code")?.capabilities).toMatchObject({
 			concurrency: "serial",
 			sideEffects: "none",
 			requiresApproval: true,
 		})
-		for (const name of ["read_file", "list_files", "search_files"]) {
+		expect(registry.resolve("search_files")?.capabilities).toMatchObject({
+			concurrency: "serial",
+			sideEffects: "none",
+			requiresApproval: true,
+		})
+		for (const name of ["read_file", "list_files"]) {
 			expect(registry.resolve(name), name).toBeUndefined()
 		}
 		expect(registry.resolve("write_stdin")?.capabilities.sideEffects).toBe("workspace")
@@ -161,7 +186,7 @@ describe("ToolRegistry", () => {
 		})
 		const catalogNames = catalog.flatMap((tool) => (tool.type === "function" ? [tool.function.name] : []))
 
-		for (const name of ["read_file", "list_files", "search_files"]) {
+		for (const name of ["read_file", "list_files"]) {
 			expect(catalogNames, name).not.toContain(name)
 			expect(registry.resolve(name), name).toBeUndefined()
 		}

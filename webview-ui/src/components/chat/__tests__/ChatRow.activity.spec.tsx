@@ -234,47 +234,6 @@ describe("compact activity steps", () => {
 		expect(screen.getByText("/other/outside.txt")).toBeVisible()
 	})
 
-	it("keeps a long code search query out of the activity heading and reveals it on demand", () => {
-		const query =
-			"How the backend application connects to the database, configures Oracle, and handles pooled connections"
-		renderRows([toolMessage({ tool: "codebaseSearch", query, path: "backend/app" })])
-		const toggle = screen.getByRole("button", { name: "codebaseSearch.title", expanded: false })
-		expect(toggle).not.toHaveTextContent(query)
-		expect(screen.getByText(query)).not.toBeVisible()
-		fireEvent.click(toggle)
-		expect(screen.getByText(query)).toBeVisible()
-		expect(screen.getByText("backend/app")).toBeVisible()
-	})
-
-	it("passes search context and previews through persisted result messages", () => {
-		renderRows([
-			{
-				ts: 1,
-				type: "say",
-				say: "codebase_search_result",
-				text: JSON.stringify({
-					tool: "codebaseSearch",
-					content: {
-						query: "database pooling",
-						results: [
-							{
-								filePath: "backend/app/database.py",
-								startLine: 12,
-								endLine: 20,
-								score: 0.87,
-								context: "Database.connect",
-								codeChunk: "return pool.acquire()",
-							},
-						],
-					},
-				}),
-			},
-		])
-		fireEvent.click(screen.getByRole("button", { name: "codebaseSearch.didSearch", expanded: false }))
-		expect(screen.getByText("Database.connect")).toBeVisible()
-		expect(screen.getByText("return pool.acquire()")).toBeVisible()
-	})
-
 	it("keeps errors identifiable while their details are collapsed", () => {
 		renderRows([{ ts: 1, type: "say", say: "error", text: "The search request failed" }])
 		const toggle = screen.getByRole("button", { name: "chat:error", expanded: false })
@@ -360,7 +319,6 @@ describe("compact activity steps", () => {
 			"tests",
 		],
 		["edit", { tool: "appliedDiff", path: "src/app.ts", content: "" }, "src/app.ts"],
-		["codebase search", { tool: "codebaseSearch", query: "timer cancellation", path: "src" }, "timer cancellation"],
 		["mode switch", { tool: "switchMode", mode: "code", reason: "Implement the delay" }, "Implement the delay"],
 		["skill", { tool: "skill", skill: "review", description: "Check the change" }, "Check the change"],
 		[

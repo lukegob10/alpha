@@ -452,7 +452,6 @@ describe("sidebar selection across host reload", () => {
 		const provider = makeProvider(storage())
 		Object.assign(provider.context, { workspaceState: state })
 		Object.assign(provider.taskHistoryStore, { get: (id: string) => (id === history.id ? history : undefined) })
-		vi.spyOn(provider, "getCurrentWorkspaceCodeIndexManager").mockReturnValue(undefined)
 		return provider
 	}
 
@@ -681,7 +680,6 @@ describe("sidebar readiness for keyboard commands", () => {
 				return { dispose: vi.fn() }
 			},
 		}
-		vi.spyOn(sidebar, "getCurrentWorkspaceCodeIndexManager").mockReturnValue(undefined)
 		vi.spyOn(sidebar, "removeTaskFromStack").mockResolvedValue(undefined)
 		await sidebar.resolveWebviewView(view as unknown as vscode.WebviewView)
 		sidebar.isViewLaunched = true

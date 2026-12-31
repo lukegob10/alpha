@@ -1007,7 +1007,7 @@ describe("captured parent profile identity", () => {
 				...original,
 				openAiModelId: "other-model",
 				reasoningEffort: "high",
-				codeIndexQdrantApiKey: "unrelated-secret",
+				geminiApiKey: "unrelated-secret",
 			},
 			parentApiConfigName: "Original name",
 			profileLoader: {

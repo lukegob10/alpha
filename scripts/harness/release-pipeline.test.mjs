@@ -91,7 +91,6 @@ test("the matrix selects complete existing lanes, preserves native checks, and r
 	const packaging = workflow.jobs["package-vsix"]
 	assert.deepEqual(packaging.strategy.matrix.include.map(({ target }) => target).sort(), [...releaseTargets].sort())
 	for (const target of packaging.strategy.matrix.include) {
-		assert.equal(target.native_index, target.target !== "darwin-x64")
 		assert.equal(
 			target.os,
 			{
@@ -104,15 +103,7 @@ test("the matrix selects complete existing lanes, preserves native checks, and r
 			}[target.target],
 		)
 	}
-	for (const command of [
-		"pnpm vsix",
-		"pnpm --dir src test __tests__/lancedb-native.spec.mjs services/code-index/vector-store/__tests__/lancedb-loading.spec.ts",
-		"pnpm --dir src test services/code-index/vector-store/__tests__/lancedb-native.spec.ts",
-	])
-		assert.ok(
-			packaging.steps.some((step) => step.run === command),
-			command,
-		)
+	assert.ok(packaging.steps.some((step) => step.run === "pnpm vsix"))
 	assert.ok(
 		packaging.steps.some((step) =>
 			step.run?.includes('--check-source --require-clean-build --target "${{ matrix.target }}"'),

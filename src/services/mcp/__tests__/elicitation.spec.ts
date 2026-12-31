@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest"
+import { RELATED_TASK_META_KEY } from "@modelcontextprotocol/sdk/types.js"
 import { McpElicitationRouter } from "../elicitation"
 
 const form = {
@@ -77,6 +78,29 @@ it("cancels ambiguous cross-task requests without asking either task", async () 
 	expect(ask).not.toHaveBeenCalled()
 })
 
+it("only delivers task input to the matching active owner, even with overlapping calls", async () => {
+	const router = new McpElicitationRouter()
+	const signal = new AbortController().signal
+	const first = vi.fn(async () => '{"region":"east"}')
+	const second = vi.fn(async () => '{"region":"west"}')
+	const askFor = (taskId: string) =>
+		router.handle({ ...form, params: { ...form.params, _meta: { [RELATED_TASK_META_KEY]: { taskId } } } }, signal)
+	await router.run({ signal, ask: first }, async () => {
+		const bind = router.captureTaskBinding()
+		expect(await router.handle(form, signal)).toEqual({ action: "cancel" })
+		bind("first")
+		await router.run({ signal, ask: second }, async () => {
+			router.captureTaskBinding()("second")
+			expect(await askFor("other")).toEqual({ action: "cancel" })
+			expect(await askFor("first")).toMatchObject({ action: "accept", content: { region: "east" } })
+		})
+		expect(await askFor("second")).toEqual({ action: "cancel" })
+		expect(await router.handle(form, signal)).toEqual({ action: "cancel" })
+	})
+	expect(first).toHaveBeenCalledOnce()
+	expect(second).not.toHaveBeenCalled()
+})
+
 it.each(["owner", "server", "timeout"] as const)("cancels a held form on %s cancellation", async (cause) => {
 	vi.useFakeTimers()
 	const router = new McpElicitationRouter()
@@ -90,4 +114,15 @@ it.each(["owner", "server", "timeout"] as const)("cancels a held form on %s canc
 	else await vi.advanceTimersByTimeAsync(60_000)
 	expect(await result).toEqual({ action: "cancel" })
 	expect(vi.getTimerCount()).toBe(0)
+})
+
+it("preserves the bound identity on a declined form without forwarding other metadata", async () => {
+	const router = new McpElicitationRouter()
+	const signal = new AbortController().signal
+	const related = { [RELATED_TASK_META_KEY]: { taskId: "first" } }
+	const result = await router.run({ signal, ask: async () => "invalid" }, () => {
+		router.captureTaskBinding()("first")
+		return router.handle({ ...form, params: { ...form.params, _meta: { ...related, untrusted: true } } }, signal)
+	})
+	expect(result).toEqual({ action: "decline", _meta: related })
 })

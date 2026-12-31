@@ -1,8 +1,33 @@
 import { delegate_task } from "../../../core/prompts/tools/native-tools/delegate_task"
 import { createAttemptCompletionTool } from "../../../core/prompts/tools/native-tools/attempt_completion"
+import navigateCode from "../../../core/prompts/tools/native-tools/navigate_code"
 import { toOpenAiStrictToolSchema } from "../openai-strict-tool-schema"
 
 describe("toOpenAiStrictToolSchema", () => {
+	it("keeps operation-specific navigation fields nullable in strict mode", () => {
+		const strict = toOpenAiStrictToolSchema(navigateCode.function.parameters)
+		expect(strict).toMatchObject({
+			required: expect.arrayContaining([
+				"operation",
+				"path",
+				"query",
+				"line",
+				"column",
+				"expected_text",
+				"preview",
+			]),
+			properties: {
+				operation: { type: "string" },
+				path: { type: "string" },
+				query: { type: ["string", "null"] },
+				line: { type: ["integer", "null"] },
+				column: { type: ["integer", "null"] },
+				expected_text: { type: ["string", "null"] },
+				preview: { type: ["boolean", "null"] },
+			},
+		})
+	})
+
 	it("marks every object property required while preserving optionality with null", () => {
 		const input = {
 			type: "object",

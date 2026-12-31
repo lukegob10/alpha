@@ -7,6 +7,7 @@ import { EnvironmentContext } from "../EnvironmentContext"
 import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import { listFiles } from "../../../services/glob/list-files"
 import type { Task } from "../../task/Task"
+import getAdditionalContext from "../../prompts/tools/native-tools/get_additional_context"
 
 vi.mock("vscode", () => ({
 	TabInputText: class TabInputText {
@@ -66,10 +67,13 @@ describe("deterministic environment request construction measurements", () => {
 		vi.useRealTimers()
 	})
 
-	async function measure(includeFiles: boolean) {
+	async function measure(includeFiles: boolean, deferAdditionalContext = false) {
 		const started = Date.now()
 		let settledAt = started
-		const promise = captureEnvironmentDetails(task, includeFiles, undefined, { context }).then((capture) => {
+		const promise = captureEnvironmentDetails(task, includeFiles, undefined, {
+			context,
+			deferAdditionalContext,
+		}).then((capture) => {
 			settledAt = Date.now()
 			capture.commit()
 			return capture.details
@@ -110,6 +114,17 @@ describe("deterministic environment request construction measurements", () => {
 		expect(listFiles).toHaveBeenCalledTimes(1)
 		expect(busy.preflightMs).toBe(0)
 		expect(edited.preflightMs).toBe(0)
+	})
+
+	it("keeps the 50-file initial prompt smaller including the additional context schema", async () => {
+		const eager = await measure(true)
+		context.reset()
+		const deferred = await measure(true, true)
+		const schemaTokens = encoder.encode(JSON.stringify(getAdditionalContext)).length
+		expect(deferred.tokens + schemaTokens).toBeLessThan(eager.tokens)
+		expect(context.additionalContext?.workspace_files.split("\n")).toHaveLength(50)
+		expect((await measure(false, true)).tokens).toBe(0)
+		console.log(JSON.stringify({ eager: eager.tokens, deferred: deferred.tokens, schemaTokens }))
 	})
 
 	it("records cancellation while workspace listing is outstanding", async () => {

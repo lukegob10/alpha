@@ -1,0 +1,12 @@
+[
+	{
+		"path": "src/policy.js",
+		"before": "settings.retries || 3",
+		"after": "Number.isSafeInteger(settings.retries) && settings.retries >= 0 ? settings.retries : 3"
+	},
+	{
+		"path": "src/policy.js",
+		"before": "serverDelayMs || fallback",
+		"after": "Number.isSafeInteger(serverDelayMs) && serverDelayMs >= 0 ? serverDelayMs : fallback"
+	}
+]

@@ -22,10 +22,19 @@ Open **About Alpha** from the settings footer for version information and settin
 
 - Plan systems and changes in **Plan**, then implement, investigate, and debug in **Code**. Press `Shift+Tab` in the
   chat composer to switch modes.
+- In either mode, ask Alpha to find text across the workspace. The `search_files` tool accepts literal text or Rust
+  regex, optional file patterns, and up to eight searches per request. It can return snippets, file paths, or counts.
+  It searches saved, non-hidden files using ripgrep's traversal rules from the requested directory and enforces
+  workspace `.alphaignore` rules. Instant Grep builds a bounded in-memory filter on demand and checks potential matches
+  against file contents. No setup or credentials are needed.
 - Search and edit files, run commands, and inspect whole-turn or per-file diffs in Alpha Diff. Agent file edits run in
   the background; open a file or diff whenever you want to review it.
-- In Code and Plan, GPT and Claude can look up definitions and references through the workspace's VS Code language
-  providers. In Code, GitHub Copilot's Claude Haiku 5.5 can also make targeted exact-text edits with the usual write approval.
+- In Code and Plan, GPT and Claude can use `navigate_code` to find definitions, references, implementations, incoming
+  callers, and document or workspace symbols. Results depend on installed VS Code language providers. Optional previews
+  include nearby source. In Code, GitHub Copilot's Claude Haiku 5.5 can also make targeted exact-text edits with the
+  usual write approval.
+- When an edit fails to match, Alpha can show the model a small excerpt where read permissions allow it. Failed checks
+  can include a short diagnostic summary. The model decides whether to retry under the usual approval rules.
 - Keep concurrent task sessions and delegate bounded work to managed agents while other sessions run in the background.
 - Ask “Create a new thread and work on this” to start a separate chat you can steer. Add “then use sub-agents”
   to delegate work inside that chat, or say “use sub-agents here” to keep their work in the current chat.
@@ -114,6 +123,13 @@ change it, up to 1 MiB. Set it to `0` to disable those files. Alpha warns when i
 guidance. Workspace settings cannot widen this budget. Plan can discover and load skills while its tools continue to
 enforce read-only work.
 
+Two optional VS Code user settings control what the model receives. Both default to `false`.
+
+- `alpha.additionalContextGetter` lets a primary task request the workspace file listing, open tabs, and visible files
+  on demand when `get_additional_context` is available. The active editor and workspace root stay in the prompt.
+- `alpha.mcpDirectCallMixedOutput` sends distinct text and supported images alongside structured JSON from direct MCP
+  tool calls. This can increase token usage.
+
 Default Windows keyboard shortcuts:
 
 | Shortcut                                | Action                               | Scope                                                |
@@ -166,11 +182,7 @@ OpenAI share the same model shortlist. Extension updates can retire older choice
 model IDs and report unsupported models without silently switching to a replacement. Choose reasoning separately in
 the task composer; levels follow the selected model without a discovery request. OpenAI Compatible remains available
 for explicitly configured custom endpoints and models.
-Code indexing supports GCP Vertex AI, Gemini, OpenAI, OpenAI Compatible, OpenRouter, and Amazon Bedrock embeddings.
-Vertex uses a Google Cloud project and region with Application Default Credentials, a service account key file, or JSON
-credentials. Indexing API keys are stored separately from chat credentials. OpenAI Compatible requires an embeddings base
-URL, model ID, and vector dimension for custom models. Bedrock uses an AWS profile, the default AWS credential chain, or a
-Bedrock API key. Changing the embedding model or endpoint requires rebuilding the index. Retired saved modes resume in Plan.
+Retired saved modes resume in Plan.
 
 Enable optional local memory in **Settings → Preferences → Memories**, then **Save**. Use and generation have separate
 controls; background generation uses the selected provider and can incur model usage. Memory uses eligible idle
@@ -231,6 +243,26 @@ use the retained release profile and package when investigating release bugs.
 ## Testing
 
 Start with the focused tests and owning typecheck in the [validation matrix](AGENTS.md#validation-matrix).
+Run `pnpm --dir src exec tsx ../scripts/benchmarks/instant-grep.ts` with `rg` on PATH to compare file discovery
+against plain ripgrep on Alpha's core. This measures local search and checks the matching file sets for equality.
+
+Run `pnpm --filter @alpha-code/evals benchmark:engineering` to verify that all 12 engineering-v2 tasks fail before
+the reference edits and pass visible and hidden tests afterward. For a reproducible extension comparison, run
+`pnpm bundle` in each checkout and `pnpm --filter @alpha-code/vscode-e2e compile` in the checkout with the new
+runner. Use the same runner for both builds, absolute paths and fresh output directories.
+
+```sh
+pnpm --filter @alpha-code/evals benchmark:engineering --host "<reference-checkout>" --output "<before>"
+pnpm --filter @alpha-code/evals benchmark:engineering --host "<candidate-checkout>" --output "<after>"
+node scripts/evals/lookup-efficiency-v2.mjs pair "<before>/engineering.json" "<after>/engineering.json" "<paired.json>"
+```
+
+These scripted runs exercise the extension on VS Code 1.141.0 with authored tool calls. They never count as model
+solves. For a live comparison set `PROBLEM_SOLVING_ATTEMPT_ROOT`, `PROBLEM_SOLVING_PROFILE_DIR` (dedicated signed-in
+profile), `PROBLEM_SOLVING_MODEL_ID` and `PROBLEM_SOLVING_EFFORT`. Run
+`pnpm --filter @alpha-code/evals benchmark:problem-solving-live --suite engineering-v2`. Declare `--cacheState cold`
+or `--cacheState warm` only when known. Pair the resulting `engineering-<variant>.json` files under matching conditions.
+
 The E2E runner uses the published VS Code 1.140.0 API declarations with the exact 1.141.0 test host; 1.141.0
 declarations are unavailable. The production extension continues to compile against 1.125.0.
 Tooling checks execute workflow scripts with PowerShell 7 (`pwsh`), which must be on `PATH` on every platform.
@@ -420,8 +452,7 @@ verified packages to GitHub Releases after its validation gates. Published downl
 | macOS            | `darwin-x64` | `darwin-arm64` |
 | Linux            | `linux-x64`  | `linux-arm64`  |
 
-Intel macOS supports core features and Qdrant code indexing; this LanceDB version has no Intel macOS native binding for
-local indexing. Publication requires every target to pass packaging and verification. The workflow runs automatically
+Publication requires every target to pass packaging and verification. The workflow runs automatically
 for `src/package.json` changes on `main` and supports manual dispatch on a selected release branch. It does not publish
 to the VS Code Marketplace. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 

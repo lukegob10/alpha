@@ -59,6 +59,7 @@ import {
 	type WorkspaceMutationState,
 } from "../agent/VerificationScope"
 import { getTrustedCommandExploration } from "./CommandExploration"
+import { withVerificationFeedback } from "./helpers/verificationFeedback"
 import { getCommandDecision } from "../auto-approval/commands"
 
 class ShellIntegrationError extends Error {
@@ -739,21 +740,32 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 				)
 			}
 		}
-		const pushCommandResult = (result: ToolResponse) => {
-			if (callbacks.commandResultFormat === "codex" && commandResult && callbacks.pushCommandResult) {
+		const currentEvidence = () =>
+			findLast(
+				task.getCommandExecutionEvidence?.() ?? [],
+				(item) =>
+					item.toolCallId === commandEvidenceId &&
+					(!commandProcessId || item.executionId === commandProcessId),
+			)
+		const pushCommandResult = async (result: ToolResponse) => {
+			const projection =
+				commandResult?.exit_code && typeof result === "string" && !failure
+					? await withVerificationFeedback(commandResult, currentEvidence(), task.cwd, callbacks)
+					: commandResult
+			if (callbacks.commandResultFormat === "codex" && projection && callbacks.pushCommandResult) {
 				callbacks.pushCommandResult(
-					typeof result === "string" ? commandResult : { ...commandResult, output: "" },
+					typeof result === "string" ? projection : { ...projection, output: "" },
 					typeof result === "string" ? undefined : result,
 				)
 				unpublishedSessionId = undefined
 				return
 			}
 			let content: ToolResponse = result
-			if (callbacks.commandResultFormat === "codex" && commandResult) {
+			if (callbacks.commandResultFormat === "codex" && projection) {
 				content =
 					typeof result === "string"
 						? formatCommandToolResult(
-								commandResult,
+								projection,
 								getCommandToolResultLimit(callbacks),
 								callbacks.toolCallId ?? commandEvidenceId,
 							)
@@ -761,7 +773,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 								{
 									type: "text",
 									text: formatCommandToolResult(
-										{ ...commandResult, output: "" },
+										{ ...projection, output: "" },
 										0,
 										callbacks.toolCallId ?? commandEvidenceId,
 									),
@@ -1026,7 +1038,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 					task.didRejectTool = true
 				}
 
-				pushCommandResult(result)
+				await pushCommandResult(result)
 			} catch (error: unknown) {
 				if (!(error instanceof ShellIntegrationError)) throw error
 				// Terminal output/marker failures can follow a real command effect. Codex
@@ -1058,7 +1070,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 					task.didRejectTool = true
 				}
 
-				pushCommandResult(result)
+				await pushCommandResult(result)
 			}
 
 			return
@@ -1118,12 +1130,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 			return
 		} finally {
 			const publishMetadata = async (assertOwnership?: () => void) => {
-				const evidence = findLast(
-					task.getCommandExecutionEvidence?.() ?? [],
-					(item) =>
-						item.toolCallId === commandEvidenceId &&
-						(!commandProcessId || item.executionId === commandProcessId),
-				)
+				const evidence = currentEvidence()
 				if (evidence) {
 					const completedProcessFailure =
 						!failure &&

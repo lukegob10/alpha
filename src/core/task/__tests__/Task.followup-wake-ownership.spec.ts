@@ -40,6 +40,26 @@ function createIdleTask() {
 
 afterEach(() => vi.restoreAllMocks())
 
+it("leaves the queue for the new owner when the task is replaced during preparation", async () => {
+	const { task, queue } = createIdleTask()
+	let current = true
+	const resumed = vi.fn<Task["resumeTaskFromHistory"]>(async (_text, persisted) => {
+		await persisted?.()
+	})
+	Object.assign(task, {
+		isCurrentApiConversationHistoryOwner: () => current,
+		prepareForRetainedLifecycle: async () => {
+			current = false
+		},
+		resumeTaskFromHistory: resumed,
+	})
+	const input = queue.addMessage("Keep for replacement")!
+	await task["wakeQueuedInputWhenIdle"]()
+	expect(resumed).not.toHaveBeenCalled()
+	expect(queue.messages).toEqual([input])
+	expect(queue.getClaimedMessageIds()).toEqual([])
+})
+
 it("wakes the next queued input when the old head is deleted during retained preparation", async () => {
 	const { task, queue } = createIdleTask()
 	const preparing = deferred()

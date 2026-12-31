@@ -108,6 +108,103 @@ function lifecycleTurn(
 }
 
 describe("thread history projection", () => {
+	it("searches literal evidence past the preview, with tool output explicitly enabled", () => {
+		const messages = completedHistory()
+		const text = "😀".repeat(3500) + "E[42] in router.ts" + "x".repeat(2000)
+		messages[2].content = [{ type: "tool_result", tool_use_id: "read-1", content: text, is_error: true }]
+		expect(read(messages, { query: "E[42]" }).turns).toEqual([])
+		expect(read(messages, { query: "e[42]", includeOutputs: true }).turns).toEqual([])
+		const evidence = read(messages, { query: "E[42]", includeOutputs: true, maxOutputCharsPerItem: 64 })
+		const item = evidence.turns[0].items[0]
+		expect(evidence.page.excerpts).toBe(true)
+		expect(item).toMatchObject({
+			type: "toolResult",
+			id: "read-1",
+			status: "error",
+			text: expect.stringContaining("E[42] in router.ts"),
+		})
+		if (item.type !== "toolResult" || !item.text) throw new Error("missing tool result")
+		expect(Array.from(item.text).length).toBeLessThanOrEqual(64)
+		expect(Buffer.from(item.text).toString("utf8")).toBe(item.text)
+	})
+
+	it("continues through sparse pages and a single long turn without skipping matches", () => {
+		const query = "diagnostic"
+		const messages: ApiMessage[] = [
+			{ role: "user", content: "Run tests" },
+			{
+				role: "assistant",
+				content: Array.from({ length: 12 }, (_, index) => ({ type: "text" as const, text: query + index })),
+			},
+			...Array.from({ length: 512 }, () => ({ role: "assistant" as const, content: "progress" })),
+		]
+		const sparse = read(messages, { query })
+		expect(sparse.turns).toEqual([])
+		expect(sparse.page.hasMore).toBe(true)
+		const first = read(messages, { query, cursor: sparse.page.nextCursor })
+		expect(first.turns[0].items).toHaveLength(10)
+		const last = read(messages, { query, cursor: first.page.nextCursor })
+		expect(last.turns[0].items).toHaveLength(2)
+		expect(new Set([...first.turns[0].items, ...last.turns[0].items].map((item) => item.id)).size).toBe(12)
+		expect(last.page.nextCursor).toBeNull()
+	})
+
+	it("recovers a compacted constraint once and keeps hidden context out of search", () => {
+		const messages: ApiMessage[] = [
+			{
+				role: "user",
+				input_origin: "human",
+				content: [
+					{ type: "text", text: "<user_message>Initial request</user_message>" },
+					{ type: "text", text: "<user_message>" + "x".repeat(5_000) + "Keep 3750 ms</user_message>" },
+					{ type: "text", text: "<environment_details>private</environment_details>" },
+				],
+				condenseParent: "old",
+			},
+			{ role: "assistant", type: "reasoning", content: "private" },
+			{ role: "user", input_origin: "agent", content: "private" },
+			{ role: "assistant", content: "Result", encrypted_content: "private" },
+			{ role: "user", content: "private", isSummary: true, condenseId: "old" },
+			{ role: "user", content: "Keep 3750 ms", condenseCopyParent: "old" },
+		]
+		const result = read(messages, { query: "3750" })
+		expect(result.thread.preview).toBe("")
+		expect(read(messages, { query: "Initial request" }).turns).toHaveLength(1)
+		expect(result.turns.flatMap((turn) => turn.items)).toHaveLength(1)
+		expect(JSON.stringify(result.turns)).toContain("Keep 3750 ms")
+		expect(read(messages, { query: "private", includeOutputs: true }).turns).toEqual([])
+	})
+
+	it("binds search cursors to the query and remains stable after compaction and newer turns", () => {
+		const messages: ApiMessage[] = [
+			...completedHistory(),
+			{ role: "user", content: "New repository", ts: 50 },
+			{ role: "assistant", content: "Ready", ts: 60 },
+		]
+		const query = "repository"
+		const first = read(messages, { query, turnLimit: 1 })
+		expect(first.turns).toHaveLength(1)
+		expect(JSON.stringify(first.turns)).toContain("New repository")
+		const cursor = first.page.nextCursor
+		expect(cursor).toBeTruthy()
+		const earlier = read(messages, { query, cursor })
+		expect(earlier.turns[0].items).toHaveLength(2)
+		expect(earlier.page.hasMore).toBe(false)
+		expect(
+			read(
+				[
+					...messages.map((message) => ({ ...message, condenseParent: "old" })),
+					{ role: "user", isSummary: true, condenseId: "old", content: "repository" },
+					{ role: "user", content: "Third repository", ts: 70 },
+				],
+				{ query, cursor },
+			).turns,
+		).toEqual(earlier.turns)
+		expect(() => read(messages, { query: "different", cursor })).toThrow(/cursor/)
+		expect(() => read(messages, { query, cursor, includeOutputs: true })).toThrow(/cursor/)
+		expect(() => read(messages, { query, cursor: read(messages).page.nextCursor })).toThrow(/cursor/)
+	})
+
 	it("keeps the next turn separate after a final answer and an empty commentary marker", () => {
 		const result = read(phasedHistory(), { turnLimit: 10 })
 		expect(result.turns).toHaveLength(2)

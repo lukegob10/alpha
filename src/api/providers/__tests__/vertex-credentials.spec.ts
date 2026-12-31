@@ -5,8 +5,7 @@ import OpenAI from "openai"
 import type { ProviderSettings } from "@alpha-code/types"
 
 import i18n from "../../../i18n"
-import embeddingTranslations from "../../../i18n/locales/en/embeddings.json"
-import { VertexGeminiEmbedder } from "../../../services/code-index/embedders/vertex"
+import commonTranslations from "../../../i18n/locales/en/common.json"
 import { AnthropicVertexHandler } from "../anthropic-vertex"
 import { getNativeVertexGoogleAuthOptions } from "../utils/native-vertex-settings"
 import { VertexHandler } from "../vertex"
@@ -80,25 +79,14 @@ const routes = [
 				credentials: authorizedUser,
 			}),
 	},
-	{
-		name: "code indexing",
-		initialize: async (settings: CredentialSettings) =>
-			new VertexGeminiEmbedder({ ...vertexSettings, ...settings }),
-		expectDefaults: () => expect(GoogleGenAI).toHaveBeenCalledExactlyOnceWith(geminiClientOptions),
-		expectExplicit: () =>
-			expect(GoogleGenAI).toHaveBeenCalledExactlyOnceWith({
-				...geminiClientOptions,
-				googleAuthOptions: { credentials: authorizedUser },
-			}),
-	},
 ]
 
 describe("explicit Vertex credentials", () => {
 	beforeAll(() => {
-		i18n.addResourceBundle("en", "embeddings", embeddingTranslations)
+		i18n.addResourceBundle("en", "common", commonTranslations)
 	})
 	afterAll(() => {
-		i18n.removeResourceBundle("en", "embeddings")
+		i18n.removeResourceBundle("en", "common")
 	})
 	beforeEach(() => vi.clearAllMocks())
 

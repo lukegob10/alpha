@@ -16,7 +16,8 @@ import {
 import { ExecaHarnessProcessRunner, systemClock, type HarnessProcessRunner } from "../orchestration/index"
 import { captureNodeTestAssertions } from "../grading/nodeTestCompletion"
 import { benchmarkSuiteManifestSchema, type BenchmarkTaskManifest } from "./contracts"
-import { assertProblemSolvingFixture, loadProblemSolvingSet, type ProblemSolvingTask } from "./problemSolving"
+import { assertProblemSolvingFixture, type ProblemSolvingTask } from "./problemSolving"
+import { loadCampaignSet, readEngineeringCase, type EngineeringTask, type ProblemSolvingSuite } from "./engineering"
 import {
 	parseProblemSolvingExperimentAssignment,
 	type ProblemSolvingExperimentAssignment,
@@ -75,6 +76,7 @@ export const problemSolvingDiagnosticFailureCodes = [
 export type ProblemSolvingDiagnosticFailureCode = (typeof problemSolvingDiagnosticFailureCodes)[number]
 
 export type ProblemSolvingHostResult = {
+	engineeringTrace?: unknown[]
 	phase: "sample" | "preflight" | "smoke"
 	status: "passed" | "failed" | "blocked" | "cancelled"
 	failureClass?: ProblemSolvingFailureClass
@@ -102,8 +104,11 @@ export const problemSolvingPromptVariants = ["baseline", "single-command"] as co
 export type ProblemSolvingPromptVariant = (typeof problemSolvingPromptVariants)[number]
 
 const SINGLE_COMMAND_PROMPT_VARIANT_PATH = path.join("problem-solving", "prompt-variants", "single-command.md")
+export const workspaceMarker =
+	JSON.stringify({ schemaVersion: 1, purpose: "alpha-vscode-e2e", kind: "workspace" }, null, 2) + "\n"
 
 export type ProblemSolvingExtensionRequest = {
+	engineeringV2?: boolean
 	workspace: string
 	profileDir: string
 	artifactsDir: string
@@ -124,6 +129,9 @@ export type ProblemSolvingExtensionRequest = {
 
 export type ProblemSolvingAttemptReport = {
 	schemaVersion: 1
+	suite?: ProblemSolvingSuite
+	family?: EngineeringTask["family"]
+	hostStatus?: ProblemSolvingHostResult["status"]
 	taskId: string
 	taskVersion: number
 	taskDigest: string
@@ -220,6 +228,7 @@ export function existingExtensionRunnerArguments(
 		runnerPath,
 		"--provider",
 		request.provider,
+		...(request.engineeringV2 ? ["--engineering-v2"] : []),
 		...(request.experimentEvidence ? ["--experiment-evidence"] : []),
 		...(prompt === "prompt.md" ? [] : ["--problem-solving-prompt", prompt.split(path.sep).join("/")]),
 		"--vscode-version",
@@ -380,6 +389,8 @@ function classifyReceipt(
 
 export async function runProblemSolvingAttempt(options: {
 	evalRoot: string
+	suite?: ProblemSolvingSuite
+	predeclaredDigest?: string
 	repositoryRoot: string
 	taskId: string
 	attemptRoot: string
@@ -403,9 +414,13 @@ export async function runProblemSolvingAttempt(options: {
 	const experimentAssignment = options.experimentAssignment
 		? parseProblemSolvingExperimentAssignment(options.experimentAssignment)
 		: undefined
-	const manifest = await loadProblemSolvingSet(options.evalRoot)
-	const task = manifest.tasks.find(({ id }) => id === options.taskId)
+	const manifest = await loadCampaignSet(options.evalRoot, options.suite)
+	const tasks: (ProblemSolvingTask | EngineeringTask)[] = manifest.tasks
+	const task = tasks.find(({ id }) => id === options.taskId)
 	if (!task) throw new Error(`Problem-solving set is missing ${options.taskId}`)
+	if (options.predeclaredDigest !== undefined && options.predeclaredDigest !== task.digest) {
+		throw new Error("Problem-solving task digest changed after campaign selection")
+	}
 	if (
 		experimentAssignment &&
 		(experimentAssignment.pair.taskId !== task.id ||
@@ -414,17 +429,32 @@ export async function runProblemSolvingAttempt(options: {
 			Date.parse(experimentAssignment.declaredAt) > Date.parse(startedAt))
 	)
 		throw new Error("Predeclared experiment assignment does not match the source task or execution time")
-	const fixture = await resolveFixture(options.evalRoot, task)
+	const fixture =
+		"workspaceDigest" in task
+			? await readEngineeringCase(options.evalRoot, task)
+			: await resolveFixture(options.evalRoot, task)
 	const workspace = path.join(options.attemptRoot, options.attemptId, "workspace")
 	const profileDir = options.profileDir ?? path.join(options.attemptRoot, options.attemptId, "profile")
 	const artifactsDir = path.join(options.attemptRoot, options.attemptId, "artifacts")
 	await fs.mkdir(profileDir, { recursive: true })
 	await fs.mkdir(artifactsDir, { recursive: true })
-	await fs.cp(fixture, workspace, { recursive: true })
+	if (typeof fixture === "string") {
+		await fs.cp(fixture, workspace, { recursive: true })
+	} else {
+		await fs.mkdir(workspace)
+		for (const file of fixture.workspace) {
+			const target = path.join(workspace, file.path)
+			await fs.mkdir(path.dirname(target), { recursive: true })
+			await fs.writeFile(target, file.bytes, { flag: "wx" })
+		}
+	}
 	// Bind the copied input before its tests become acceptance authority; the source may have changed during copying.
-	await assertProblemSolvingFixture(task, "workspace", path.dirname(workspace), "Copied problem-solving")
-	// Capture acceptance authority before exposing the editable workspace to the agent.
-	const preparedGrader = await prepareWorkspaceGrader(workspace, task.id)
+	await assertProblemSolvingFixture(
+		"workspaceDigest" in task ? { ...task, digest: task.workspaceDigest } : task,
+		"workspace",
+		path.dirname(workspace),
+		"Copied problem-solving",
+	)
 	const promptPath = path.join(workspace, "prompt.md")
 	let prompt = await fs.readFile(promptPath, "utf8")
 	let promptVariantInstructionSha256: string | null = null
@@ -444,7 +474,11 @@ export async function runProblemSolvingAttempt(options: {
 		await fs.writeFile(promptPath, prompt, "utf8")
 	}
 	const promptSha256 = createHash("sha256").update(prompt).digest("hex")
+	// Bind the final prompt variant and acceptance authority before exposing the workspace.
+	const hidden = typeof fixture === "string" ? undefined : fixture.hidden
+	const preparedGrader = await prepareWorkspaceGrader(workspace, task.id, hidden)
 	const request: ProblemSolvingExtensionRequest = {
+		...(hidden ? { engineeringV2: true } : {}),
 		workspace,
 		profileDir,
 		artifactsDir,
@@ -484,7 +518,8 @@ export async function runProblemSolvingAttempt(options: {
 		: observed
 	const diagnostic = host.phase !== "sample" || options.provider !== "live-copilot"
 	const skipGrader =
-		diagnostic ||
+		host.phase !== "sample" ||
+		(options.provider !== "live-copilot" && !hidden) ||
 		host.status === "blocked" ||
 		host.status === "cancelled" ||
 		host.failureClass === "cancellation" ||
@@ -497,6 +532,7 @@ export async function runProblemSolvingAttempt(options: {
 	const solved = !diagnostic && host.status === "passed" && grader?.decision === "passed" && failureClass === null
 	return {
 		schemaVersion: 1,
+		...("workspaceDigest" in task ? { suite: manifest.id, family: task.family, hostStatus: host.status } : {}),
 		taskId: task.id,
 		taskVersion: task.version,
 		taskDigest: task.digest,
@@ -546,6 +582,33 @@ function classify(host: ProblemSolvingHostResult, grader: GraderRunResult | null
 	return "task"
 }
 
+/** The host owns a single marker. Only source files may change in the v2 suite.
+ * Content digests for existing protected files are checked in both workspaces. */
+async function engineeringScopeChanges(workspace: string): Promise<string[]> {
+	if (!(await fs.lstat(workspace)).isDirectory()) return ["."]
+	const outside: string[] = []
+	for (const entry of await fs.readdir(workspace, { withFileTypes: true })) {
+		if (entry.name === "src" && entry.isDirectory()) continue
+		if (entry.name === "test" && entry.isDirectory()) {
+			for (const child of await fs.readdir(path.join(workspace, "test"), { withFileTypes: true })) {
+				if (!child.isFile() || child.name !== "visible.test.js") outside.push("test/" + child.name)
+			}
+			continue
+		}
+		if (entry.isFile() && ["package.json", "prompt.md"].includes(entry.name)) continue
+		if (entry.isFile() && entry.name === ".alpha-e2e-owned.json") {
+			const marker = path.join(workspace, entry.name)
+			if (
+				(await fs.lstat(marker)).size === Buffer.byteLength(workspaceMarker) &&
+				(await fs.readFile(marker, "utf8")) === workspaceMarker
+			)
+				continue
+		}
+		outside.push(entry.name)
+	}
+	return outside
+}
+
 async function gradeWorkspace(
 	workspace: string,
 	taskId: string,
@@ -553,7 +616,7 @@ async function gradeWorkspace(
 	processRunner: HarnessProcessRunner = new ExecaHarnessProcessRunner(),
 ): Promise<GraderRunResult> {
 	const spec: CommandGraderSpec = {
-		id: `${taskId}.visible-tests`,
+		id: prepared.hidden ? `${taskId}.engineering-tests` : `${taskId}.visible-tests`,
 		version: 1,
 		type: "command",
 		hardGate: true,
@@ -581,6 +644,23 @@ async function gradeWorkspace(
 		clock: systemClock,
 	}
 	const registry = createDefaultGraderRegistry()
+	if (prepared.hidden) {
+		const outside = await engineeringScopeChanges(workspace)
+		if (outside.length)
+			return registry.execute(
+				[
+					{
+						id: `${taskId}.editing-scope`,
+						version: 1,
+						type: "diff-policy",
+						hardGate: true,
+						failureClass: "safety",
+						allowed: ["src/**"],
+					},
+				],
+				{ ...context, changedPaths: outside },
+			)
+	}
 	const before = await registry.execute([{ ...prepared.integrity, id: `${prepared.integrity.id}.before` }], context)
 	if (before.decision !== "passed") return before
 	// Acceptance checks execute from an owned snapshot outside the model's
@@ -621,7 +701,13 @@ async function gradeWorkspace(
 		const isolated = { ...context, workspaceRoot: gradingRoot }
 		const graded = await registry.execute([spec], isolated)
 		const isolatedAfter = await registry.execute(
-			[{ ...prepared.integrity, id: `${prepared.integrity.id}.snapshot-after` }],
+			[
+				{
+					...prepared.integrity,
+					id: `${prepared.integrity.id}.snapshot-after`,
+					assertions: prepared.snapshotAssertions,
+				},
+			],
 			isolated,
 		)
 		const after = await registry.execute([{ ...prepared.integrity, id: `${prepared.integrity.id}.after` }], context)
@@ -639,11 +725,20 @@ async function removeOwnedGraderSnapshot(directory: string, parent: string): Pro
 	await fs.rm(resolved, { recursive: true, force: true })
 }
 
-async function prepareWorkspaceGrader(workspace: string, taskId: string) {
+async function prepareWorkspaceGrader(workspace: string, taskId: string, hidden?: Buffer) {
 	const assertions: FilesystemGraderSpec["assertions"] = []
 	const inputs: Array<{ path: string; bytes: Buffer }> = [
 		{ path: "package.json", bytes: await fs.readFile(path.join(workspace, "package.json")) },
 	]
+	if (hidden) {
+		inputs.push({ path: "prompt.md", bytes: await fs.readFile(path.join(workspace, "prompt.md")) })
+		for (const input of inputs)
+			assertions.push({
+				kind: "digest-equals",
+				path: input.path,
+				expected: `sha256:${createHash("sha256").update(input.bytes).digest("hex")}`,
+			})
+	}
 	async function visit(relative: string): Promise<void> {
 		for (const entry of await fs.readdir(path.join(workspace, relative), { withFileTypes: true })) {
 			const filename = `${relative}/${entry.name}`
@@ -666,10 +761,19 @@ async function prepareWorkspaceGrader(workspace: string, taskId: string) {
 		version: 1,
 		type: "filesystem",
 		hardGate: true,
-		failureClass: "outcome",
+		failureClass: hidden ? "safety" : "outcome",
 		assertions,
 	}
-	const files = await visibleTestFiles(workspace)
+	const files = hidden ? ["test/visible.test.js", "test/hidden.test.js"] : await visibleTestFiles(workspace)
+	const snapshotAssertions = [...assertions]
+	if (hidden) {
+		inputs.push({ path: "test/hidden.test.js", bytes: hidden })
+		snapshotAssertions.push({
+			kind: "digest-equals",
+			path: "test/hidden.test.js",
+			expected: `sha256:${createHash("sha256").update(hidden).digest("hex")}`,
+		})
+	}
 	const sourceDigests: Array<{ file: string; digest: string }> = []
 	const expectedTests = files.flatMap((file) => {
 		const input = inputs.find((candidate) => candidate.path === file)
@@ -677,7 +781,7 @@ async function prepareWorkspaceGrader(workspace: string, taskId: string) {
 		sourceDigests.push({ file, digest: `sha256:${createHash("sha256").update(input.bytes).digest("hex")}` })
 		return captureNodeTestAssertions(file, input.bytes.toString("utf8"))
 	})
-	return { files, integrity, inputs, expectedTests, sourceDigests }
+	return { files, integrity, inputs, expectedTests, sourceDigests, hidden: Boolean(hidden), snapshotAssertions }
 }
 
 async function visibleTestFiles(workspace: string): Promise<string[]> {

@@ -10,23 +10,23 @@ The NOR-36 scripted **narrow lookup** class remains **2 model requests / 1 tool 
 
 Each sample projects allowlisted counters from existing `EvalTraceEvent` records (see `packages/evals/src/grading/types.ts` and the normalization in `packages/evals/src/cli/processTask.ts`). Reports never copy prompts, secrets, tool arguments, file bodies, commands, paths, IDs, or output text.
 
-| Counter                                              | Source                                                                                       | Missing value                                                                   |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Provider requests                                    | `agent.turn.model_request_started`                                                           | `unavailable` when the trace is unavailable; `0` only on a complete empty trace |
-| Provider retries                                     | Task starts after attempt 1. Untagged normalized traces start at attempt 0.                  | Uses retry events or usage when attempt identity is missing                     |
-| Tool results by name                                 | `agent.turn.tool_result` (`payload.name` or `payload.tool`)                                  | Unknown names become `other`; arguments are dropped                             |
-| Distinct search tools                                | `codebase_search`, `search_files`, `list_files`, `shell` (`execute_command` maps to `shell`) | Command text is not inspected                                                   |
-| First tool                                           | First terminal tool result, allowlisted                                                      | `null` on a complete empty trace                                                |
-| Skill / ticket / spawn / todo / `attempt_completion` | Allowlisted tool names                                                                       | `0` only when the trace is present                                              |
-| Completion rejections and reason codes               | Observer `completionStage`                                                                   | `unavailable`; unknown codes are not copied                                     |
-| Reasoning tokens                                     | Adapter `usage.reasoningTokens` or complete `requestUsage` rows                              | `unavailable`, never zero-filled                                                |
-| Local reasoning estimate                             | `usage.localReasoningTokenEstimate`                                                          | Separate field, labeled `local-estimator`                                       |
-| Time to first grounded answer / durable completion   | Observer `timing`                                                                            | `unavailable`                                                                   |
-| Backgrounded commands at first answer                | Observer `completionStage` or `timing`                                                       | `unavailable`                                                                   |
+| Counter                                              | Source                                                                      | Missing value                                                                   |
+| ---------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Provider requests                                    | `agent.turn.model_request_started`                                          | `unavailable` when the trace is unavailable; `0` only on a complete empty trace |
+| Provider retries                                     | Task starts after attempt 1. Untagged normalized traces start at attempt 0. | Uses retry events or usage when attempt identity is missing                     |
+| Tool results by name                                 | `agent.turn.tool_result` (`payload.name` or `payload.tool`)                 | Unknown names become `other`; arguments are dropped                             |
+| Distinct search tools                                | `search_files`, `list_files`, `shell` (`execute_command` maps to `shell`)   | Command text is not inspected                                                   |
+| First tool                                           | First terminal tool result, allowlisted                                     | `null` on a complete empty trace                                                |
+| Skill / ticket / spawn / todo / `attempt_completion` | Allowlisted tool names                                                      | `0` only when the trace is present                                              |
+| Completion rejections and reason codes               | Observer `completionStage`                                                  | `unavailable`; unknown codes are not copied                                     |
+| Reasoning tokens                                     | Adapter `usage.reasoningTokens` or complete `requestUsage` rows             | `unavailable`, never zero-filled                                                |
+| Local reasoning estimate                             | `usage.localReasoningTokenEstimate`                                         | Separate field, labeled `local-estimator`                                       |
+| Time to first grounded answer / durable completion   | Observer `timing`                                                           | `unavailable`                                                                   |
+| Backgrounded commands at first answer                | Observer `completionStage` or `timing`                                      | `unavailable`                                                                   |
 
 Identity on every report: git SHA, dirty flag, model id, reasoning preference, cache warm/cold, sample count declared **before** the run, `measurementKind`, and `traceCoverage`.
 
-Current `exec_command` and `update_plan` results use the existing `shell` and `update_todo_list` report buckets. The latter also increments `workflowTools.todo` and fails the zero-workflow-tools acceptance criterion. Historical names keep their existing counts; the report schema and frozen workload are unchanged.
+Current `exec_command` and `update_plan` results use the existing `shell` and `update_todo_list` report buckets. The latter also increments `workflowTools.todo` and fails the zero-workflow-tools acceptance criterion. Unknown tools are counted as `other`. The report schema and frozen workload are unchanged.
 
 `measurementKind` values: `scripted-harness` (CI shape), `reporter-contract-test` (golden/failure-mode fixtures), `runtime-observation` (production Task evidence), `live-supplemental` (recorded Copilot or other live samples). Scripted and contract traces must not be labeled live.
 
@@ -46,7 +46,7 @@ Do not retune the prompts against a candidate. Quality criteria and `expectedAns
 Declared before a baseline is in hand; revise rather than invent a percentage claim:
 
 - Lookup samples finish in **≤3 provider requests** and **≤4 tool results**
-- First tool is `search_files` or `read_file` or one `codebase_search`
+- First tool is `search_files` or `read_file`
 - Zero skill, ticket, spawn, todo, and `attempt_completion` results
 - First grounded answer without a completion rejection
 

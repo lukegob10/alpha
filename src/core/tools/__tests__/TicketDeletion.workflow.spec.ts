@@ -19,12 +19,6 @@ import { buildNativeToolsArrayWithRestrictions, type BuildToolsOptions } from ".
 import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
 import { serializeTicketResult } from "../serializeTicketResult"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
-
 const listResponseSchema = z.object({
 	status: z.literal("success"),
 	result: z.object({

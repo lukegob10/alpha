@@ -1,6 +1,6 @@
 // This catalog selects existing owners; it does not implement tests or grading.
 import { readFileSync } from "node:fs"
-import { hostVsixTarget } from "../../src/lancedb-native.mjs"
+import { hostVsixTarget } from "../vsix-target.mjs"
 
 const turnContractFiles = [
 	"core/agent/__tests__/AgentTurnEngine.spec.ts",

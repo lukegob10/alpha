@@ -110,6 +110,23 @@ it.each(["failed", "cancelled", "timed_out"] as const)(
 	},
 )
 
+it("replaces MCP progress on the original row without writing a transcript on every poll", async () => {
+	const { task } = fixture([{ ts: 101, type: "ask", ask: "use_mcp_server", toolCallId: "call" }])
+	const identity = { executionId: "101", taskId: "task", toolCallId: "call" }
+	const running = { ...identity, status: "started" as const, serverName: "server", toolName: "tool" }
+	await task.recordMcpExecutionStatus(running)
+	await task.recordMcpExecutionStatus({ ...running, progress: "first" })
+	await task.recordMcpExecutionStatus({ ...running, progress: "second" })
+	expect(task.alphaMessages[0].mcpExecutionStatus).toEqual({ ...running, progress: "second" })
+	expect(task["saveAlphaMessages"]).toHaveBeenCalledTimes(1)
+	await task.recordMcpExecutionStatus({ ...identity, status: "completed", response: "done" })
+	await task.recordMcpExecutionStatus({ ...running, progress: "late" })
+	expect(task["saveAlphaMessages"]).toHaveBeenCalledTimes(2)
+	const [saved] = await fixture([]).task["getSavedAlphaMessages"](true)
+	expect(saved.mcpExecutionStatus).toEqual({ ...identity, status: "completed" })
+	expect(saved.mcpExecutionResponse).toBe("done")
+})
+
 it("retains bounded MCP error output and cancellation through durable reload", async () => {
 	const { task } = fixture([{ ts: 101, type: "ask", ask: "use_mcp_server", toolCallId: "call" }])
 	const identity = { executionId: "101", taskId: "task", toolCallId: "call" }

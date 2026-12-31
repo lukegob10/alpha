@@ -1,0 +1,17 @@
+[
+	{
+		"path": "src/catalog.js",
+		"before": "return records.get(sku)",
+		"after": "return records.get(skuKey(sku))"
+	},
+	{
+		"path": "src/batch.js",
+		"before": "const identity = sku.trim()",
+		"after": "const identity = skuKey(sku)"
+	},
+	{
+		"path": "src/post.js",
+		"before": "const key = sku.trim()",
+		"after": "const key = skuKey(sku)"
+	}
+]

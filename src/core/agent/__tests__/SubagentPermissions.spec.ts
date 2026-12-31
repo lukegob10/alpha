@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest"
 import { getInheritedSubagentToolNames } from "../SubagentPermissions"
 
-const policy = { execute: true, mutate: true, delegate: true, network: true, externalSideEffects: true }
+const policy = { read: true, execute: true, mutate: true, delegate: true, network: true, externalSideEffects: true }
 
 describe("inherited subagent tool permissions", () => {
+	it.each(["search_files", "navigate_code"])("requires both read authority and the captured grant for %s", (name) => {
+		const readOnly = { ...policy, execute: false, mutate: false }
+		expect(getInheritedSubagentToolNames([name], readOnly, false)).toEqual([name])
+		expect(getInheritedSubagentToolNames([], readOnly, false)).toEqual([])
+		expect(getInheritedSubagentToolNames([name], { ...policy, read: false }, false)).toEqual([])
+	})
+
 	it("keeps only captured tools and canonicalizes MCP names", () => {
 		expect(
 			getInheritedSubagentToolNames(["mcp__docs__search", "apply_patch", "create_ticket"], policy, false),

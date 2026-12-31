@@ -86,12 +86,7 @@ function actionKind(message: AlphaMessage): ActionActivityKind | undefined {
 	if (message.say === "api_req_started") {
 		return payloadPresentation(message).requestFailed ? undefined : "working"
 	}
-	if (
-		message.say === "mcp_server_response" ||
-		message.say === "codebase_search_result" ||
-		message.say === "checkpoint_saved"
-	)
-		return "working"
+	if (message.say === "mcp_server_response" || message.say === "checkpoint_saved") return "working"
 	return undefined
 }
 

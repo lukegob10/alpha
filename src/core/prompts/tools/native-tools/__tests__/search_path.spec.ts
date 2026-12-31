@@ -36,7 +36,7 @@ describe("native file inspection surface", () => {
 		expect(rules).toContain("For bounded repository inspection, use `rg` for text or path matches")
 		expect(rules).toContain("`Get-Content` for known files")
 		expect(rules).toContain("For mutations, avoid Unix-specific utilities")
-		expect(rules).not.toMatch(/\b(?:read_file|list_files|search_files|codebase_search)\b/)
+		expect(rules).not.toMatch(/\b(?:read_file|list_files|search_files)\b/)
 	})
 
 	it("guides bounded cmd.exe repository inspection", () => {
@@ -47,19 +47,19 @@ describe("native file inspection surface", () => {
 			"For bounded repository inspection, use `rg` where installed and `type` for known files",
 		)
 		expect(rules).toContain("For mutations, avoid Unix-specific utilities")
-		expect(rules).not.toMatch(/\b(?:read_file|list_files|search_files|codebase_search)\b/)
+		expect(rules).not.toMatch(/\b(?:read_file|list_files|search_files)\b/)
 	})
 
 	it.each([
 		{ name: "Code", tools: getNativeTools() },
 		{ name: "Plan", tools: getNativeTools({ planMode: true }) },
-	])("excludes retired file tools from the $name fresh catalog", ({ tools }) => {
+	])("exposes search and excludes retired file tools in the $name fresh catalog", ({ tools }) => {
 		const names = tools.flatMap((tool) => (tool.type === "function" ? [tool.function.name] : []))
 
 		expect(names).toContain("exec_command")
-		expect(names).toContain("codebase_search")
-		for (const legacyName of ["read_file", "list_files", "search_files"])
-			expect(names, legacyName).not.toContain(legacyName)
+		expect(names).toContain("navigate_code")
+		expect(names).toContain("search_files")
+		for (const legacyName of ["read_file", "list_files"]) expect(names, legacyName).not.toContain(legacyName)
 	})
 
 	it("describes bounded exec_command inspection for Code and strict Plan mode", () => {

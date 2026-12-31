@@ -5,25 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const testState = vi.hoisted(() => ({
 	browserToolNames: [] as string[],
-	codeIndex: {
-		isFeatureEnabled: false,
-		isFeatureConfigured: false,
-		isInitialized: false,
-		isWorkspaceEnabled: true,
-		isSearchReady: true,
-	},
 }))
 
 vi.mock("../../../services/browser/VSCodeBrowserTools", () => ({
 	getAvailableVSCodeBrowserToolNames: () => [...testState.browserToolNames],
-}))
-
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({
-			isSearchAvailable: Object.values(testState.codeIndex).every(Boolean),
-		}),
-	},
 }))
 
 import type { ToolCallbacks } from "../../tools/BaseTool"
@@ -141,13 +126,6 @@ beforeEach(() => {
 		catalog: customToolRegistry.getAll(),
 	}))
 	testState.browserToolNames = []
-	testState.codeIndex = {
-		isFeatureEnabled: false,
-		isFeatureConfigured: false,
-		isInitialized: false,
-		isWorkspaceEnabled: true,
-		isSearchReady: true,
-	}
 })
 
 afterEach(() => {
@@ -295,35 +273,21 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 		expect(child.isCallable("apply_patch")).toBe(false)
 	})
 
-	it("invalidates browser and code index availability while reusing equivalent browser order", async () => {
+	it("invalidates browser tool availability while reusing equivalent browser order", async () => {
 		const { options } = createFixture()
 		testState.browserToolNames = ["open_browser_page", "read_page"]
 		const first = await capture(options)
 		expect(first.isCallable("open_browser_page")).toBe(true)
 		expect(first.isCallable("read_page")).toBe(true)
-		expect(first.isCallable("codebase_search")).toBe(false)
 
 		testState.browserToolNames = ["read_page", "open_browser_page"]
 		const reordered = await capture(options)
 		expect(reordered).toBe(first)
 
-		testState.browserToolNames = ["open_browser_page", "read_page"]
-		testState.codeIndex = {
-			isFeatureEnabled: true,
-			isFeatureConfigured: true,
-			isInitialized: true,
-			isWorkspaceEnabled: true,
-			isSearchReady: true,
-		}
-		const available = await capture(options)
-		expect(available).not.toBe(first)
-		expect(available.isCallable("read_page")).toBe(true)
-		expect(available.isCallable("codebase_search")).toBe(true)
-		expect(available.isCallable("exec_command")).toBe(true)
-
 		testState.browserToolNames = ["open_browser_page"]
 		const browserRemoved = await capture(options)
-		expect(browserRemoved).not.toBe(available)
+		expect(browserRemoved).not.toBe(first)
+		expect(first.isCallable("read_page")).toBe(true)
 		expect(browserRemoved.isCallable("read_page")).toBe(false)
 	})
 
@@ -370,10 +334,9 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 	})
 
 	it.each(["openai", "vertex", "vscode-lm"] as const)(
-		"exposes configured hybrid search on Code and Plan for %s without hiding command inspection",
+		"exposes search, symbol navigation and command inspection on Code and Plan for %s",
 		async (apiProvider) => {
 			const { options } = createFixture()
-			Object.assign(testState.codeIndex, { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true })
 			for (const mode of ["code", "architect"]) {
 				const surface = await capture({
 					...options,
@@ -383,51 +346,54 @@ describe("TaskToolCatalogCache effective input invalidation", () => {
 				})
 				expect(surface.schemas).toEqual(
 					expect.arrayContaining([
-						expect.objectContaining({ function: expect.objectContaining({ name: "codebase_search" }) }),
+						expect.objectContaining({ function: expect.objectContaining({ name: "navigate_code" }) }),
+						expect.objectContaining({ function: expect.objectContaining({ name: "search_files" }) }),
 					]),
 				)
-				expect(surface.isCallable("codebase_search")).toBe(true)
-				expect(surface.resolve("codebase_search")?.capabilities).toMatchObject({
-					concurrency: "serial",
-					sideEffects: "none",
-					requiresApproval: true,
+				expect(surface.registry.getSchema("navigate_code")).toMatchObject({
+					function: {
+						parameters: {
+							properties: {
+								operation: {
+									enum: expect.arrayContaining([
+										"definition",
+										"references",
+										"implementation",
+										"incoming_calls",
+										"workspace_symbols",
+										"document_symbols",
+									]),
+								},
+								expected_text: { maxLength: 256 },
+								preview: { type: ["boolean", "null"] },
+							},
+							required: ["operation", "path"],
+						},
+					},
 				})
+				expect(surface.isCallable("navigate_code")).toBe(true)
+				expect(surface.isCallable("search_files")).toBe(true)
 				expect(surface.isCallable("exec_command")).toBe(true)
 			}
 		},
 	)
 
-	it.each(["isFeatureEnabled", "isFeatureConfigured", "isInitialized", "isWorkspaceEnabled", "isSearchReady"] as const)(
-		"removes hybrid search when %s changes without mutating the captured step",
-		async (flag) => {
-			const { options } = createFixture()
-			Object.assign(testState.codeIndex, { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true })
-			const ready = await capture(options)
-			expect(ready.isCallable("codebase_search")).toBe(true)
-			testState.codeIndex[flag] = false
-			const unavailable = await capture(options)
-			expect(unavailable).not.toBe(ready)
-			expect(unavailable.isCallable("codebase_search")).toBe(false)
-			expect(unavailable.isCallable("exec_command")).toBe(true)
-			expect(ready.isCallable("codebase_search")).toBe(true)
-		},
-	)
-
 	it.each(["disabled", "child-scope"] as const)(
-		"retains hybrid-search policy restrictions in a provider superset (%s)",
+		"retains search and symbol navigation restrictions in a provider superset (%s)",
 		async (restriction) => {
 			const { options } = createFixture()
-			Object.assign(testState.codeIndex, { isFeatureEnabled: true, isFeatureConfigured: true, isInitialized: true })
 			const surface = await capture({
 				...options,
 				includeAllToolsWithRestrictions: true,
 				...(restriction === "disabled"
-					? { disabledTools: ["codebase_search"] }
+					? { disabledTools: ["navigate_code", "search_files"] }
 					: { taskKind: "subagent", allowedToolNames: ["exec_command"] }),
 			})
-			expect(surface.registry.getSchema("codebase_search")).toBeDefined()
-			expect(surface.isCallable("codebase_search")).toBe(false)
-			expect(surface.allowedFunctionNames).not.toContain("codebase_search")
+			for (const name of ["navigate_code", "search_files"]) {
+				expect(surface.registry.getSchema(name)).toBeDefined()
+				expect(surface.isCallable(name)).toBe(false)
+				expect(surface.allowedFunctionNames).not.toContain(name)
+			}
 			expect(surface.isCallable("exec_command")).toBe(true)
 		},
 	)

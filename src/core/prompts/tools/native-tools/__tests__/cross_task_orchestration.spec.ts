@@ -87,8 +87,14 @@ describe("thread orchestration tool surface", () => {
 		expect(find("read_thread")).toMatchObject({
 			function: {
 				parameters: {
-					required: ["threadId"],
-					properties: { turnLimit: { minimum: 1, maximum: 10 }, includeOutputs: { type: "boolean" } },
+					// A query defaults to the calling task. Direct reads still need a threadId.
+					required: [],
+					properties: {
+						threadId: { type: "string" },
+						query: { type: "string", minLength: 1, maxLength: 256 },
+						turnLimit: { minimum: 1, maximum: 10 },
+						includeOutputs: { type: "boolean" },
+					},
 				},
 			},
 		})

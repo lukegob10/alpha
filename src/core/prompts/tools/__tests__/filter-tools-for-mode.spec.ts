@@ -44,7 +44,7 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 			disabledTools: ["execute_command"],
 		}
 
-		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, settings)
+		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, settings)
 
 		const resultNames = result.map((t) => (t as any).function.name)
 		expect(resultNames).not.toContain("shell")
@@ -58,7 +58,7 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 			disabledTools: [],
 		}
 
-		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, settings)
+		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, settings)
 
 		const resultNames = result.map((t) => (t as any).function.name)
 		expect(resultNames).toContain("shell")
@@ -70,7 +70,7 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 	it("does not remove any tools when disabledTools is undefined", () => {
 		const settings = {}
 
-		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, settings)
+		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, settings)
 
 		const resultNames = result.map((t) => (t as any).function.name)
 		expect(resultNames).toContain("shell")
@@ -82,7 +82,7 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 			disabledTools: ["execute_command"],
 		}
 
-		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, settings)
+		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, settings)
 
 		const resultNames = result.map((t) => (t as any).function.name)
 		expect(resultNames).not.toContain("shell")
@@ -97,7 +97,7 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 			},
 		}
 
-		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, settings)
+		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, settings)
 
 		const resultNames = result.map((t) => (t as any).function.name)
 		expect(resultNames).not.toContain("search_and_replace")
@@ -106,7 +106,7 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 
 	it("keeps canonical schemas when model metadata uses historical aliases", () => {
 		const tools = [makeTool("edit"), makeTool("write_to_file")]
-		const result = filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, {
+		const result = filterNativeToolsForMode(tools, "code", undefined, undefined, {
 			modelInfo: { includedTools: ["search_and_replace", "write_file"] },
 		})
 		const resultNames = result.map((tool) => (tool as any).function.name)
@@ -118,18 +118,18 @@ describe("filterNativeToolsForMode - disabledTools", () => {
 describe("mode-specific user input tool", () => {
 	it("exposes read-only skill discovery in Plan while respecting disabled tools", () => {
 		const tools = [makeTool("skill"), makeTool("apply_patch")]
-		expect(filterNativeToolsForMode(tools, "architect", undefined, undefined, undefined, {})).toEqual([tools[0]])
+		expect(filterNativeToolsForMode(tools, "architect", undefined, undefined, {})).toEqual([tools[0]])
 		expect(
-			filterNativeToolsForMode(tools, "architect", undefined, undefined, undefined, { disabledTools: ["skill"] }),
+			filterNativeToolsForMode(tools, "architect", undefined, undefined, { disabledTools: ["skill"] }),
 		).toEqual([])
 	})
 
 	it("advertises request_user_input in Code and Plan while retaining legacy Code questions", () => {
 		const tools = [makeTool("ask_followup_question"), makeTool("request_user_input")]
-		const codeNames = filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, {}).map(
+		const codeNames = filterNativeToolsForMode(tools, "code", undefined, undefined, {}).map(
 			(tool) => (tool as any).function.name,
 		)
-		const planNames = filterNativeToolsForMode(tools, "architect", undefined, undefined, undefined, {}).map(
+		const planNames = filterNativeToolsForMode(tools, "architect", undefined, undefined, {}).map(
 			(tool) => (tool as any).function.name,
 		)
 
@@ -145,15 +145,15 @@ describe("filterNativeToolsForMode - command schema aliases", () => {
 		const tools = [makeTool("exec_command"), makeTool("read_file")]
 
 		for (const mode of ["code", "architect"]) {
-			const result = filterNativeToolsForMode(tools, mode, undefined, undefined, undefined, {})
+			const result = filterNativeToolsForMode(tools, mode, undefined, undefined, {})
 			expect(result.map((tool) => (tool as any).function.name)).toEqual(["exec_command", "read_file"])
 		}
 	})
 
 	it("applies disabled command aliases and prefers one exec_command schema", () => {
 		const tools = [makeTool("shell"), makeTool("exec_command")]
-		const enabled = filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, {})
-		const disabled = filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, {
+		const enabled = filterNativeToolsForMode(tools, "code", undefined, undefined, {})
+		const disabled = filterNativeToolsForMode(tools, "code", undefined, undefined, {
 			disabledTools: ["execute_command"],
 		})
 
@@ -165,8 +165,8 @@ describe("filterNativeToolsForMode - command schema aliases", () => {
 describe("filterNativeToolsForMode - canonical update_plan alias", () => {
 	it("prefers update_plan and suppresses its saved-history alias when disabled", () => {
 		const tools = [makeTool("update_todo_list"), makeTool("update_plan")]
-		const enabled = filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, {})
-		const disabled = filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, {
+		const enabled = filterNativeToolsForMode(tools, "code", undefined, undefined, {})
+		const disabled = filterNativeToolsForMode(tools, "code", undefined, undefined, {
 			todoListEnabled: false,
 		})
 
@@ -184,8 +184,8 @@ describe("tool filtering - invalid mode fallback", () => {
 	const mcpTools: OpenAI.Chat.ChatCompletionTool[] = [makeTool("mcp_server_tool")]
 
 	it("uses Plan permissions when a persisted mode no longer exists", () => {
-		const codeTools = filterNativeToolsForMode(nativeTools, "architect", undefined, {}, undefined, {})
-		const fallbackTools = filterNativeToolsForMode(nativeTools, "deleted-custom-mode", undefined, {}, undefined, {})
+		const codeTools = filterNativeToolsForMode(nativeTools, "architect", undefined, {}, {})
+		const fallbackTools = filterNativeToolsForMode(nativeTools, "deleted-custom-mode", undefined, {}, {})
 
 		expect(fallbackTools).toEqual(codeTools)
 		expect(filterMcpToolsForMode(mcpTools, "deleted-custom-mode", undefined, {})).toEqual(
@@ -222,7 +222,7 @@ describe("filterNativeToolsForMode - Code delegation", () => {
 	]
 
 	it("keeps task delegation but removes mode switching in Code", () => {
-		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, {})
+		const result = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, {})
 
 		const resultNames = result.map((t) => (t as any).function.name)
 		expect(resultNames).toContain("new_task")
@@ -251,10 +251,10 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 	]
 
 	it("exposes bounded agent tools in Code mode", () => {
-		const codeNames = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, {}).map(
+		const codeNames = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, {}).map(
 			(tool) => (tool as any).function.name,
 		)
-		const askNames = filterNativeToolsForMode(nativeTools, "ask", undefined, undefined, undefined, {}).map(
+		const askNames = filterNativeToolsForMode(nativeTools, "ask", undefined, undefined, {}).map(
 			(tool) => (tool as any).function.name,
 		)
 
@@ -283,7 +283,7 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 			makeTool("write_to_file"),
 			makeTool("use_mcp_tool"),
 		]
-		const names = filterNativeToolsForMode(planTools, "architect", undefined, undefined, undefined, {}).map(
+		const names = filterNativeToolsForMode(planTools, "architect", undefined, undefined, {}).map(
 			(tool) => (tool as any).function.name,
 		)
 
@@ -325,10 +325,8 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 				modelInfo.includedTools,
 			),
 		).toThrow('Tool "set_thread_title" is not allowed in architect mode.')
-		expect(filterNativeToolsForMode(tools, "architect", undefined, undefined, undefined, { modelInfo })).toEqual([
-			command,
-		])
-		expect(filterNativeToolsForMode(tools, "code", undefined, undefined, undefined, { modelInfo })).toEqual([
+		expect(filterNativeToolsForMode(tools, "architect", undefined, undefined, { modelInfo })).toEqual([command])
+		expect(filterNativeToolsForMode(tools, "code", undefined, undefined, { modelInfo })).toEqual([
 			command,
 			patch,
 			rename,
@@ -351,7 +349,7 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 			makeTool("use_mcp_tool"),
 		]
 
-		const names = filterNativeToolsForMode(candidates, "architect", customModes, {}, undefined, {}).map(
+		const names = filterNativeToolsForMode(candidates, "architect", customModes, {}, {}).map(
 			(tool) => (tool as any).function.name,
 		)
 
@@ -359,7 +357,7 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 	})
 
 	it("respects the existing disabled-tool configuration", () => {
-		const names = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, {
+		const names = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, {
 			disabledTools: ["delegate_task"],
 		}).map((tool) => (tool as any).function.name)
 
@@ -367,7 +365,7 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 	})
 
 	it("can disable asynchronous spawning while preserving the remaining lifecycle tools", () => {
-		const names = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, undefined, {
+		const names = filterNativeToolsForMode(nativeTools, "code", undefined, undefined, {
 			disabledTools: ["spawn_agent"],
 		}).map((tool) => (tool as any).function.name)
 
@@ -385,7 +383,7 @@ describe("filterNativeToolsForMode - bounded sub-agents", () => {
 			},
 		] as any
 
-		const names = filterNativeToolsForMode(nativeTools, "research", customModes, undefined, undefined, {}).map(
+		const names = filterNativeToolsForMode(nativeTools, "research", customModes, undefined, {}).map(
 			(tool) => (tool as any).function.name,
 		)
 

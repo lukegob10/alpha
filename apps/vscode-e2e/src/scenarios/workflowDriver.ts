@@ -35,7 +35,8 @@ export interface WorkflowEvidence {
 
 export interface WorkflowHost {
 	start(prompt: WorkflowPromptName): Promise<string>
-	startProblem?(text: string): Promise<string>
+	startProblem?(text: string, engineeringV2?: boolean): Promise<string>
+	readEngineeringTrace?(taskId: string): Promise<WorkflowResult["engineeringTrace"]>
 	followup(taskId: string, prompt: WorkflowPromptName, step?: number): Promise<void>
 	complete(taskId: string, outcome?: "completed" | "blocked"): Promise<void>
 	waitForCommandApproval(taskId: string): Promise<void>
@@ -183,6 +184,7 @@ export async function runWorkflowScenario(
 			if (!host.startProblem) throw new WorkflowFailure("configuration", "problem_prompt_unavailable", true)
 			const taskId = await host.startProblem(
 				await readProblemPrompt(options.workspace, process.env.ALPHA_E2E_PROBLEM_SOLVING_PROMPT ?? "prompt.md"),
+				process.env.ALPHA_E2E_ENGINEERING_V2 === "1",
 			)
 			result.taskIds.push(taskId)
 			await host.complete(taskId)
@@ -326,6 +328,14 @@ export async function runWorkflowScenario(
 			...(failure.providerCode ? { providerCode: failure.providerCode } : {}),
 		}
 	} finally {
+		if (
+			options.scenarioId === "problem-solving-attempt" &&
+			process.env.ALPHA_E2E_ENGINEERING_V2 === "1" &&
+			result.taskIds.length === 1
+		) {
+			// A missing journal makes measurement unavailable, without changing the task's own outcome.
+			result.engineeringTrace = await host.readEngineeringTrace?.(result.taskIds[0]!).catch(() => undefined)
+		}
 		result.requestsUsed = host.requestsUsed()
 		result.requestsByPurpose = host.requestsByPurpose?.()
 		result.e2eApprovalPolicySha256 = host.e2eApprovalPolicySha256?.() ?? undefined

@@ -1,0 +1,8 @@
+{
+	"name": "recovery-regression",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"test": "node --test test/visible.test.js"
+	}
+}

@@ -15,6 +15,7 @@ import {
 	type TaskApprovalModeUpdateResult,
 } from "@alpha-code/types"
 
+import { projectEngineeringTrace } from "../evidence/engineeringTrace"
 import { waitFor } from "../suite/utils"
 import { withBoundedFixtureCleanup } from "../suite/proportional-context-support"
 import { WorkflowFailure } from "./contracts"
@@ -146,16 +147,7 @@ function unexpectedAskFailure(ask: AlphaMessage): WorkflowFailure {
 		} catch {
 			/* Report only a closed diagnostic code. */
 		}
-		if (
-			[
-				"readFile",
-				"listFiles",
-				"listFilesTopLevel",
-				"listFilesRecursive",
-				"searchFiles",
-				"codebaseSearch",
-			].includes(tool)
-		)
+		if (["readFile", "listFiles", "listFilesTopLevel", "listFilesRecursive", "searchFiles"].includes(tool))
 			return new WorkflowFailure("policy", "unexpected_read_approval")
 		if (["editedExistingFile", "newFileCreated", "appliedDiff"].includes(tool))
 			return new WorkflowFailure("policy", "unexpected_write_approval")
@@ -215,14 +207,7 @@ export const PROBLEM_SOLVING_DENIED_COMMANDS = [
 	"pnpm install",
 ] as const
 
-const PROBLEM_READ_TOOLS = [
-	"readFile",
-	"listFiles",
-	"listFilesTopLevel",
-	"listFilesRecursive",
-	"searchFiles",
-	"codebaseSearch",
-] as const
+const PROBLEM_READ_TOOLS = ["readFile", "listFiles", "listFilesTopLevel", "listFilesRecursive", "searchFiles"] as const
 const PROBLEM_WRITE_TOOLS = ["editedExistingFile", "newFileCreated", "appliedDiff"] as const
 const SHELL_OPERATOR = /[|&;`$><\n\r]/
 
@@ -462,11 +447,21 @@ export class ExtensionWorkflowHost implements WorkflowHost {
 		}
 	}
 
-	async startProblem(text: string): Promise<string> {
+	async readEngineeringTrace(taskId: string) {
+		const { taskDirPath } = await this.provider.getTaskWithId(taskId)
+		if (!path.isAbsolute(taskDirPath) || path.basename(taskDirPath) !== taskId) return undefined
+		const events = await readBoundedJson(path.join(taskDirPath, "agent_turn_events.jsonl"), true)
+		return Array.isArray(events) ? projectEngineeringTrace(events) : undefined
+	}
+
+	async startProblem(text: string, engineeringV2 = false): Promise<string> {
 		if (text.trim().length === 0 || text.length > 100_000) {
 			throw new WorkflowFailure("configuration", "invalid_problem_prompt", true)
 		}
 		this.problemSolving = true
+		if (engineeringV2) {
+			this.configuration.disabledTools = WORKFLOW_DISABLED_TOOLS.filter((name) => name !== "navigate_code")
+		}
 		if (this.scripted && process.env.ALPHA_E2E_IMPROVEMENT_EVIDENCE === "1")
 			this.scripted.setProblemEvidenceContract()
 		this.configuration.alwaysAllowExecute = true

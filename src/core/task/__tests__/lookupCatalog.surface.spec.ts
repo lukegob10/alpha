@@ -4,12 +4,6 @@ import { createToolPolicySnapshot, isToolAllowed } from "../../agent/ToolPolicy"
 import { buildNativeToolsArrayWithRestrictions, type BuildToolsOptions } from "../../task/build-tools"
 import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isSearchAvailable: true }),
-	},
-}))
-
 function namesOf(tools: { type: string; function?: { name: string } }[]): string[] {
 	return tools.flatMap((tool) => (tool.type === "function" && tool.function ? [tool.function.name] : [])).sort()
 }
@@ -123,7 +117,7 @@ describe("request-independent tool authority", () => {
 			options({ userRequestText: "Where is retryLimit defined?" }),
 		)
 		expect(namesOf(result.tools)).toEqual(
-			expect.arrayContaining(["exec_command", "request_user_input", "apply_patch", "codebase_search"]),
+			expect.arrayContaining(["exec_command", "request_user_input", "apply_patch", "navigate_code"]),
 		)
 		expect(result.surface?.isCallable("request_user_input")).toBe(true)
 		expect(result.surface?.isCallable("spawn_agent")).toBe(true)
@@ -135,9 +129,9 @@ describe("request-independent tool authority", () => {
 		expect(result.surface?.resolve("spawn_agent")).toBeDefined()
 		expect(isToolAllowed(result.surface?.policy, "spawn_agent")).toBe(true)
 		expect(result.surface?.isCallable("exec_command")).toBe(true)
-		expect(result.surface?.isCallable("codebase_search")).toBe(true)
-		for (const name of ["read_file", "list_files", "search_files"])
-			expect(result.surface?.isCallable(name), name).toBe(false)
+		expect(result.surface?.isCallable("navigate_code")).toBe(true)
+		expect(result.surface?.isCallable("search_files")).toBe(true)
+		for (const name of ["read_file", "list_files"]) expect(result.surface?.isCallable(name), name).toBe(false)
 	})
 
 	it("honors an explicit question-tool restriction on Code lookup turns", async () => {
@@ -177,8 +171,9 @@ describe("request-independent tool authority", () => {
 		})
 		expect(result.surface?.resolve("exec_command")).toMatchObject({ name: "exec_command" })
 		expect(result.surface?.resolve("exec_command")?.prepareParallelCommand).toEqual(expect.any(Function))
-		expect(result.surface?.isCallable("codebase_search")).toBe(true)
-		for (const name of ["read_file", "list_files", "search_files", "write_to_file"])
+		expect(result.surface?.isCallable("navigate_code")).toBe(true)
+		expect(result.surface?.isCallable("search_files")).toBe(true)
+		for (const name of ["read_file", "list_files", "write_to_file"])
 			expect(result.surface?.isCallable(name), name).toBe(false)
 	})
 
@@ -777,11 +772,11 @@ describe("request-independent tool authority", () => {
 			options({ mode: "architect", userRequestText: "Where is retryLimit defined?" }),
 		)
 		expect(namesOf(result.tools)).toEqual(
-			expect.arrayContaining(["exec_command", "request_user_input", "codebase_search"]),
+			expect.arrayContaining(["exec_command", "request_user_input", "navigate_code"]),
 		)
-		expect(result.surface?.isCallable("codebase_search")).toBe(true)
-		for (const name of ["read_file", "list_files", "search_files"])
-			expect(result.surface?.isCallable(name), name).toBe(false)
+		expect(result.surface?.isCallable("navigate_code")).toBe(true)
+		expect(result.surface?.isCallable("search_files")).toBe(true)
+		for (const name of ["read_file", "list_files"]) expect(result.surface?.isCallable(name), name).toBe(false)
 		expect(result.surface?.isCallable("write_to_file")).toBe(false)
 		expect(result.surface?.isCallable("apply_patch")).toBe(false)
 	})
@@ -794,10 +789,9 @@ describe("request-independent tool authority", () => {
 				userRequestText: "Where is retryLimit defined?",
 			}),
 		)
-		expect(namesOf(result.tools)).toEqual(expect.arrayContaining(["exec_command", "apply_patch"]))
-		expect(namesOf(result.tools)).not.toEqual(
-			expect.arrayContaining(["read_file", "list_files", "search_files", "codebase_search"]),
-		)
+		expect(namesOf(result.tools)).toEqual(expect.arrayContaining(["exec_command", "apply_patch", "search_files"]))
+		expect(result.surface?.isCallable("search_files")).toBe(true)
+		for (const name of ["read_file", "list_files"]) expect(namesOf(result.tools)).not.toContain(name)
 		expect(namesOf(result.tools)).not.toContain("wait_agent")
 	})
 })

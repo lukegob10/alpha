@@ -1,0 +1,7 @@
+[
+	{
+		"path": "src/storage.js",
+		"before": "const activity = entry.created",
+		"after": "const activity = entry.opened ?? entry.created"
+	}
+]

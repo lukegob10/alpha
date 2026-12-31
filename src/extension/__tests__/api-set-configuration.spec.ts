@@ -122,14 +122,12 @@ describe("API configuration settings", () => {
 	it("selects a saved profile and projects its provider configuration together", async () => {
 		const { api, manager, contextProxy, publish } = await fixture()
 		const alternateId = await manager.saveConfig("Alternate", alternate)
-		await contextProxy.setValue("codebaseIndexOpenAiApiKey", "embedding-credential")
 
 		await api.setConfiguration({ currentApiConfigName: "Alternate" })
 
 		expect(api.getActiveProfile()).toBe("Alternate")
 		expect(api.getConfiguration()).toMatchObject(alternate)
 		expect(contextProxy.getProviderSettings().openAiApiKey).toBeUndefined()
-		expect(contextProxy.getValue("codebaseIndexOpenAiApiKey")).toBe("embedding-credential")
 		expect(await manager.export()).toMatchObject({
 			currentApiConfigName: "Alternate",
 			apiConfigs: { Alternate: { ...alternate, id: alternateId } },

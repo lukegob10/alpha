@@ -92,8 +92,6 @@ const extensions = [
 	"vb",
 ].map((e) => `.${e}`)
 
-export { extensions }
-
 export async function parseSourceCodeDefinitionsForFile(
 	filePath: string,
 	alphaIgnoreController?: AlphaIgnoreController,

@@ -41,6 +41,7 @@ import type {
 	SubagentSpawnAgentArgs,
 	BrowserToolArgs,
 	DiscoverToolsParams,
+	GetAdditionalContextParams,
 	ToolSearchParams,
 	ListProviderProfilesParams,
 	SearchFilesParams,
@@ -240,6 +241,7 @@ export type NativeToolArgs = BrowserToolArgs & {
 	read_mcp_resource: { server: string; uri: string }
 	discover_tools: DiscoverToolsParams
 	tool_search: ToolSearchParams
+	get_additional_context: GetAdditionalContextParams
 	read_file: import("@alpha-code/types").ReadFileToolParams
 	view_image: ViewImageParams
 	navigate_code: import("@alpha-code/types").NavigateCodeParams
@@ -368,7 +370,6 @@ export type NativeToolArgs = BrowserToolArgs & {
 	request_user_input_async: {
 		questions: Array<{ title: string; options?: string[] }>
 	}
-	codebase_search: { query: string; path?: string }
 	generate_image: GenerateImageParams
 	// Decode saved tool transactions without restoring the retired tool.
 	run_slash_command: { command: string; args?: string }
@@ -499,11 +500,6 @@ export interface WriteToFileToolUse extends ToolUse<"write_to_file"> {
 	params: Partial<Pick<Record<ToolParamName, string>, "path" | "content">>
 }
 
-export interface CodebaseSearchToolUse extends ToolUse<"codebase_search"> {
-	name: "codebase_search"
-	params: Partial<Pick<Record<ToolParamName, string>, "query" | "path">>
-}
-
 export interface SearchFilesToolUse extends ToolUse<"search_files"> {
 	name: "search_files"
 	params: Partial<
@@ -577,7 +573,7 @@ export const TOOL_DISPLAY_NAMES: Record<ToolName, string> = {
 	write_stdin: "control task commands",
 	read_file: "read files",
 	view_image: "view images",
-	navigate_code: "find symbol definitions and references",
+	navigate_code: "find symbols, definitions, references, implementations and callers",
 	read_command_output: "read command output",
 	write_to_file: "write files",
 	apply_diff: "apply changes",
@@ -588,6 +584,7 @@ export const TOOL_DISPLAY_NAMES: Record<ToolName, string> = {
 	apply_patch: "apply patches using codex format",
 	search_files: "search files",
 	list_files: "list files",
+	get_additional_context: "read additional context",
 	use_mcp_tool: "use mcp tools",
 	access_mcp_resource: "access mcp resources",
 	list_mcp_resources: "list mcp resources",
@@ -627,7 +624,6 @@ export const TOOL_DISPLAY_NAMES: Record<ToolName, string> = {
 	interrupt_agent: "interrupt an agent",
 	cancel_agent: "cancel an agent",
 	close_agent: "close an agent",
-	codebase_search: "codebase search",
 	list_tickets: "list tickets",
 	read_ticket: "read a ticket",
 	memories_list: "list memories",
@@ -667,7 +663,7 @@ export const TOOL_GROUPS: Record<ToolGroup, ToolGroupConfig> = {
 			"navigate_code",
 			"search_files",
 			"list_files",
-			"codebase_search",
+			"get_additional_context",
 			"list_tickets",
 			"read_ticket",
 			"memories_list",

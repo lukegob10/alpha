@@ -6,15 +6,8 @@ import { customToolRegistry, type CatalogLoadResult } from "@alpha-code/core"
 import { parametersSchema as z, type CustomToolDefinition, type McpServer } from "@alpha-code/types"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-const testState = vi.hoisted(() => ({
-	codeIndex: { isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false },
-}))
-
 vi.mock("../../../services/browser/VSCodeBrowserTools", () => ({
 	getAvailableVSCodeBrowserToolNames: () => [],
-}))
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: { getInstance: () => testState.codeIndex },
 }))
 
 import type { AlphaProvider } from "../../webview/AlphaProvider"

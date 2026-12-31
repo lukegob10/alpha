@@ -9,12 +9,6 @@ import { Task } from "../../task/Task"
 import { buildNativeToolsArrayWithRestrictions, type BuildToolsOptions } from "../../task/build-tools"
 import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
-
 describe("eager Alpha Tickets tools", () => {
 	let profile: string
 	let workspace: string

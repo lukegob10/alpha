@@ -348,7 +348,7 @@ describe("getRulesSection shell-aware command chaining", () => {
 		expect(combined).toContain("output or a session ID for an ongoing process")
 		expect(combined).toContain("Commands remain subject to the task's approval and execution policy")
 		expect(combined).toMatch(/\brg\b/)
-		expect(combined).not.toMatch(/\b(?:read_file|list_files|search_files|codebase_search)\b/)
+		expect(combined).not.toMatch(/\b(?:read_file|list_files|search_files)\b/)
 		expect(combined).not.toContain("`Select-String` for grep")
 		expect(combined).not.toContain("`find`/`findstr` for grep")
 	})

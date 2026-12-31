@@ -352,12 +352,13 @@ test("the publish-side verifier runs without installed dependencies and rejects 
 		"scripts/harness/release-evidence.mjs",
 		"scripts/harness/release-quality.mjs",
 		"scripts/harness/pnpm.mjs",
-		"src/lancedb-native.mjs",
+		"scripts/vsix-target.mjs",
 	]) {
 		await mkdir(path.dirname(path.join(directory, relative)), { recursive: true })
 		await cp(path.join(root, relative), path.join(directory, relative))
 	}
 	await mkdir(path.join(directory, "bin"))
+	await mkdir(path.join(directory, "src"))
 	await mkdir(path.join(directory, "artifacts/harness"), { recursive: true })
 	await writeFile(
 		path.join(directory, "package.json"),

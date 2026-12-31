@@ -21,7 +21,6 @@ vi.mock("openai", () => ({
 	}),
 }))
 vi.mock("@anthropic-ai/vertex-sdk", () => ({ AnthropicVertex: vi.fn() }))
-vi.mock("../../../services/code-index/manager", () => ({ CodeIndexManager: { getInstance: () => ({}) } }))
 vi.mock("vscode", () => {
 	class TextPart {
 		constructor(public value: string) {}

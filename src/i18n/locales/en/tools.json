@@ -1,8 +1,27 @@
 {
+	"searchFiles": {
+		"invalidArguments": "Supply a workspace directory and nonempty regex, or one to eight search queries.",
+		"denied": "Search requires an accessible directory in the task workspace. Check the path and ignore rules.",
+		"unavailable": "Could not find ripgrep in the extension or on the system.",
+		"failed": "Search failed. Check the pattern, file glob and directory, then retry.",
+		"noMatches": "No matches.",
+		"truncated": "[Truncated. Counts are lower bounds. Narrow the search.]"
+	},
 	"navigateCode": {
 		"definition": "Find the symbol definition in this workspace",
 		"references": "Find symbol references in this workspace",
-		"invalidArguments": "Supply an operation of definition or references, a file path, and a one-based line and column."
+		"implementation": "Find symbol implementations in this workspace",
+		"incoming_calls": "Find callers of this symbol in the workspace",
+		"workspace_symbols": "Find symbols by name across this workspace",
+		"document_symbols": "Find symbols declared in this file",
+		"preview": "Include source previews from matching workspace files.",
+		"invalidArguments": "Supply a navigation operation and path. Workspace symbols require path '.' and a query. Position lookups require a one-based line and UTF-16 column.",
+		"invalidPosition": "Position is outside the document. Supply a one-based line and UTF-16 column.",
+		"stale": "Source changed or no longer matches the requested text. Retry with coordinates from the current document.",
+		"dirty": "The source has unsaved edits. Supply expected_text at the current position or retry after saving.",
+		"inaccessible": "Navigation requires an accessible path within the task workspace.",
+		"providerFailed": "The language provider could not complete the lookup. Try a text search.",
+		"timeout": "Navigation timed out. Narrow the query or try a text search."
 	},
 	"mcpElicitation": {
 		"question": "MCP server {{serverName}} requests information: {{message}}\nReply with a JSON object matching this form, or cancel to withhold the information:\n{{schema}}"
@@ -44,9 +63,6 @@
 	},
 	"toolRepetitionLimitReached": "Alpha appears to be stuck in a loop, attempting the same action ({{toolName}}) repeatedly. This might indicate a problem with its current strategy. Consider rephrasing the task, providing more specific instructions, or guiding it towards a different approach.",
 	"unknownToolError": "Alpha tried to use an unknown tool: \"{{toolName}}\". Retrying...",
-	"codebaseSearch": {
-		"approval": "Searching for '{{query}}' in codebase..."
-	},
 	"newTask": {
 		"errors": {
 			"policy_restriction": "Failed to create new task due to policy restrictions."

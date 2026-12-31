@@ -6,7 +6,7 @@ import { ToolRegistry } from "../../tools/ToolRegistry"
 import { createTaskToolSurface } from "../../tools/TaskToolSurface"
 import { ToolScheduler } from "../ToolScheduler"
 
-describe("retired native file calls", () => {
+describe("native file calls", () => {
 	let root: string
 	let task: Task
 	let content: any[]
@@ -39,7 +39,42 @@ describe("retired native file calls", () => {
 		await fs.rm(root, { recursive: true, force: true })
 	})
 
-	it("returns one terminal unknown-tool receipt per saved file call without invoking or changing files", async () => {
+	it.each([
+		{ queries: [{ path: ".", regex: "sentinel" }, { path: "." }] },
+		{ queries: Array.from({ length: 9 }, () => ({ path: ".", regex: "sentinel" })) },
+	])("rejects invalid search arguments before approval with one terminal receipt (#$#)", async (args) => {
+		const outcome = await scheduler.run([
+			{
+				type: "tool_call",
+				id: "invalid-search",
+				name: "search_files",
+				arguments: args,
+			},
+		])
+		expect(outcome.results).toMatchObject([
+			{ callId: "invalid-search", status: "error", failure: { reason: "invalid_arguments" } },
+		])
+		expect(content).toMatchObject([{ tool_use_id: "invalid-search", is_error: true }])
+		expect(task.ask).not.toHaveBeenCalled()
+	})
+
+	it("rejects a queryless workspace navigation before approval", async () => {
+		const outcome = await scheduler.run([
+			{
+				type: "tool_call",
+				id: "invalid-navigation",
+				name: "navigate_code",
+				arguments: { operation: "workspace_symbols", path: ".", query: " " },
+			},
+		])
+		expect(outcome.results).toMatchObject([
+			{ callId: "invalid-navigation", status: "error", failure: { reason: "invalid_arguments" } },
+		])
+		expect(content).toMatchObject([{ tool_use_id: "invalid-navigation", is_error: true }])
+		expect(task.ask).not.toHaveBeenCalled()
+	})
+
+	it("returns one terminal unknown-tool receipt per retired file call without invoking or changing files", async () => {
 		const savedCalls = [
 			{
 				type: "tool_call" as const,
@@ -48,12 +83,6 @@ describe("retired native file calls", () => {
 				arguments: { files: [{ path: "sentinel.txt" }] },
 			},
 			{ type: "tool_call" as const, id: "saved-list", name: "list_files", arguments: { path: "." } },
-			{
-				type: "tool_call" as const,
-				id: "saved-search",
-				name: "search_files",
-				arguments: { queries: [{ path: ".", regex: "sentinel" }] },
-			},
 		]
 
 		for (const call of savedCalls) expect(registry.resolve(call.name)).toBeUndefined()

@@ -34,11 +34,17 @@ export function serializeThreadResult(value: unknown, maxOutputChars?: number): 
 	if (!isObject(compact)) throw new Error("Thread response metadata exceeds the output budget")
 	compact.truncated = true
 	if (Array.isArray(compact.turns)) {
-		compact.turns = compact.turns.map((turn: unknown) => {
-			if (!isObject(turn) || !Array.isArray(turn.items)) return turn
-			const lastAnswer = findLast<unknown>(turn.items, (item) => isObject(item) && item.type === "agentMessage")
-			return { ...turn, items: lastAnswer ? [lastAnswer] : [], truncated: true }
-		})
+		// Search cursors advance across individual matches, so keep every matched item.
+		if (!isObject(compact.page) || !compact.page.excerpts) {
+			compact.turns = compact.turns.map((turn: unknown) => {
+				if (!isObject(turn) || !Array.isArray(turn.items)) return turn
+				const lastAnswer = findLast<unknown>(
+					turn.items,
+					(item) => isObject(item) && item.type === "agentMessage",
+				)
+				return { ...turn, items: lastAnswer ? [lastAnswer] : [], truncated: true }
+			})
+		}
 		if (isObject(compact.thread)) compact.thread = { id: compact.thread.id, status: compact.thread.status }
 	} else if (Array.isArray(compact.threads)) {
 		// Preserve every entry so pagination still identifies the same page.

@@ -9,7 +9,6 @@ import {
 } from "./provider-settings.js"
 import { historyItemSchema } from "./history.js"
 import { taskReasoningPreferenceSchema } from "./task-reasoning.js"
-import { codebaseIndexModelsSchema, codebaseIndexConfigSchema } from "./codebase-index.js"
 import { experimentsSchema } from "./experiment.js"
 import { modeConfigSchema } from "./mode.js"
 import { customModePromptsSchema, customSupportPromptsSchema } from "./mode.js"
@@ -239,9 +238,6 @@ export const globalSettingsSchema = z.object({
 	rateLimitSeconds: z.number().optional(),
 	experiments: experimentsSchema.optional(),
 
-	codebaseIndexModels: codebaseIndexModelsSchema.optional(),
-	codebaseIndexConfig: codebaseIndexConfigSchema.optional(),
-
 	language: languagesSchema.optional(),
 
 	mcpEnabled: z.boolean().optional(),
@@ -318,13 +314,6 @@ export const SECRET_STATE_KEYS = [
 	"awsSessionToken",
 	"awsApiKey",
 	"vertexJsonCredentials",
-	"codeIndexQdrantApiKey",
-	"codebaseIndexVertexJsonCredentials",
-	"codebaseIndexGeminiApiKey",
-	"codebaseIndexOpenAiApiKey",
-	"codebaseIndexOpenAiCompatibleApiKey",
-	"codebaseIndexOpenRouterApiKey",
-	"codebaseIndexBedrockApiKey",
 ] as const
 
 type ProviderSecretKey = (typeof SECRET_STATE_KEYS)[number]

@@ -296,6 +296,19 @@ describe("AlphaIgnoreController", () => {
 		})
 	})
 
+	it("filters a no-follow search inventory without synchronous filesystem access", async () => {
+		expect(controller.validateDiscoveredPath("src/index.ts")).toBe(false)
+		mockReadFile.mockResolvedValue(Buffer.from("private/\n*.log"))
+		await controller.initialize()
+		expect(controller.validateDiscoveredPath("src/index.ts")).toBe(true)
+		expect(controller.validateDiscoveredPath(".alphaignore")).toBe(false)
+		expect(controller.validateDiscoveredPath("private", true)).toBe(false)
+		expect(controller.validateDiscoveredPath("private/credentials")).toBe(false)
+		expect(controller.validateDiscoveredPath("src/trace.log")).toBe(false)
+		expect(controller.validateDiscoveredPath("../outside.ts")).toBe(false)
+		expect(fsSync.realpathSync).not.toHaveBeenCalled()
+	})
+
 	describe("validateAccess", () => {
 		beforeEach(async () => {
 			// Setup .alphaignore content

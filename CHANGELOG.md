@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.2.54
+
+### Patch Changes
+
+- Search saved workspace files with Instant Grep in Code and Plan. Batch related searches and find matches without
+  configuring embeddings or a vector database. The previous codebase indexing setup has been removed.
+- Follow symbols to implementations and incoming callers, find symbols across files, and preview nearby source using
+  VS Code language providers.
+- Give Alpha more context when an edit fails to match or a test fails. Source excerpts respect read permissions.
+- Preserve pending instructions and attachments during context compaction. Let Alpha search earlier messages in the
+  current conversation.
+- Add a reproducible engineering evaluation suite with private checks for incomplete repairs.
+
 ## 3.2.53
 
 ### Patch Changes

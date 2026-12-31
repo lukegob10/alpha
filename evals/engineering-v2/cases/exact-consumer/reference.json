@@ -1,0 +1,7 @@
+[
+	{
+		"path": "src/formats.js",
+		"before": "[\"packing-slip\", scannerCode]",
+		"after": "[\"packing-slip\", accountCode]"
+	}
+]

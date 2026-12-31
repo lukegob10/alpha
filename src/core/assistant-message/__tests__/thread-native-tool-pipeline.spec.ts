@@ -7,6 +7,7 @@ const validCalls: Array<[ThreadToolName, Record<string, unknown>]> = [
 	["list_threads", { limit: 50 }],
 	["list_archived_threads", { cursor: "opaque-page" }],
 	["read_thread", { threadId: "peer", turnLimit: 10, includeOutputs: true, maxOutputCharsPerItem: 0 }],
+	["read_thread", { query: "TS2345", includeOutputs: true, cursor: "next" }],
 	["wait_threads", { targets: [{ threadId: "peer", afterCursor: "opaque-revision" }], timeoutMs: 0 }],
 	["create_thread", { prompt: "Inspect parser", title: "Review" }],
 	[
@@ -63,6 +64,7 @@ describe("thread native tool pipeline", () => {
 		["list_threads", { cursor: "not-supported" }],
 		["list_archived_threads", { limit: 51 }],
 		["read_thread", { task_id: "peer" }],
+		["read_thread", { query: "  " }],
 		["wait_threads", { targets: [] }],
 		["create_thread", { prompt: "é".repeat(501) }],
 		["fork_thread", { mode: "code" }],

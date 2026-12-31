@@ -12,6 +12,9 @@ import { customToolRegistry, formatNative } from "@alpha-code/core"
 import {
 	browserToolNames,
 	discoverToolsParamsSchema,
+	getAdditionalContextParamsSchema,
+	navigateCodeParamsSchema,
+	searchFilesParamsSchema,
 	toolSearchParamsSchema,
 	toolNames as validToolNames,
 	type CustomToolDefinition,
@@ -29,6 +32,8 @@ import { isPathWithinRoot } from "./pathSafety"
 import { isCommandArtifactRead, TOOL_ALIASES } from "../../shared/tools"
 import { normalizeMcpToolName, parseMcpToolName } from "../../utils/mcp-name"
 import { getNativeTools } from "../prompts/tools/native-tools"
+import type { AdditionalContextSnapshot } from "../environment/EnvironmentContext"
+import { executeGetAdditionalContext } from "./GetAdditionalContextTool"
 import { toolSearch } from "../prompts/tools/native-tools/discover_tools"
 import { formatResponse } from "../prompts/responses"
 import {
@@ -51,7 +56,6 @@ import { BaseTool, formatCommandToolResult, type PostToolUseInvocation, type Too
 import { createToolFailure } from "./ToolFailure"
 import { cancelAgentTool } from "./CancelAgentTool"
 import { closeAgentTool } from "./CloseAgentTool"
-import { codebaseSearchTool } from "./CodebaseSearchTool"
 import {
 	createTaskTool,
 	listTasksTool,
@@ -86,6 +90,7 @@ import { manageCommandTool } from "./ManageCommandTool"
 import { updatePlanArgumentError, writeStdinArgumentError, WRITE_STDIN_ARGUMENT_ERROR } from "./nativeToolArguments"
 import { commandSessionRegistry } from "./CommandSessionRegistry"
 import { viewImageTool } from "./ViewImageTool"
+import { searchFilesTool } from "./SearchFilesTool"
 import { searchReplaceTool } from "./SearchReplaceTool"
 import { sendMessageTool } from "./SendMessageTool"
 import { reportProgressTool } from "./ReportProgressTool"
@@ -238,6 +243,8 @@ export interface ToolRegistryOptions {
 	/** Fail closed if the original target, source, connection or schema changes before dispatch. */
 	isMcpToolCurrent?: (name: string, serverName?: string, toolName?: string, source?: "global" | "project") => boolean
 	supportsImages?: boolean
+	additionalContext?: AdditionalContextSnapshot
+	mcpDirectCallMixedOutput?: boolean
 }
 
 const BARRIER_TOOLS = new Set([
@@ -691,7 +698,6 @@ const TOOL_NAMES = [
 	"read_mcp_resource",
 	"read_diagnostic_evidence",
 	"list_provider_profiles",
-	"codebase_search",
 	"apply_diff",
 	"apply_patch",
 	"ask_followup_question",
@@ -733,6 +739,7 @@ const TOOL_NAMES = [
 	"read_command_output",
 	"view_image",
 	"navigate_code",
+	"search_files",
 	"search_replace",
 	"skill",
 	"update_plan",
@@ -804,6 +811,7 @@ export function getToolCapabilities(name: string, options: ToolCapabilityOptions
 			!MEMORY_READ_TOOL_NAMES.has(name) &&
 			name !== "get_goal" &&
 			name !== "read_diagnostic_evidence" &&
+			name !== "get_additional_context" &&
 			name !== "list_provider_profiles" &&
 			name !== "report_progress" &&
 			name !== "send_message" &&
@@ -842,10 +850,12 @@ function getToolDescription(call: ToolUse): string {
 			return `[${call.name} for '${value("path") ?? value("file_path") ?? ""}']`
 		case "list_files":
 			return `[${call.name} for '${value("path") ?? ""}']`
-		case "search_files":
-			return `[${call.name} for '${value("regex") ?? ""}']`
-		case "codebase_search":
-			return `[${call.name} for '${value("query") ?? ""}']`
+		case "search_files": {
+			const queries = value("queries")
+			return Array.isArray(queries)
+				? `[${call.name} for ${queries.length} queries]`
+				: `[${call.name} for '${value("regex") ?? ""}']`
+		}
 		case "use_mcp_tool":
 			return `[${call.name} for '${value("server_name") ?? ""}']`
 		case "access_mcp_resource":
@@ -1028,6 +1038,7 @@ export class ToolRegistry {
 
 	constructor(options: ToolRegistryOptions = {}) {
 		const supportsImages = options.supportsImages === true
+		const mcpDirectCallMixedOutput = options.mcpDirectCallMixedOutput === true
 		const nativeTools = options.nativeTools ?? getNativeTools({ supportsImages: options.supportsImages })
 		const schemas = getSchemaMap(nativeTools)
 
@@ -1080,17 +1091,6 @@ export class ToolRegistry {
 		this.registerBuiltIn("list_mcp_resource_templates", listMcpResourceTemplatesTool, schemas)
 		this.registerBuiltIn("read_mcp_resource", readMcpResourceTool, schemas)
 		this.registerBuiltIn("read_diagnostic_evidence", readDiagnosticEvidenceTool, schemas)
-		this.registerBuiltIn(
-			"codebase_search",
-			codebaseSearchTool,
-			schemas,
-			async ({ task, call, signal, callbacks }) => {
-				await codebaseSearchTool.handle(task, call as ToolUse<"codebase_search">, {
-					...callbacks,
-					signal: signal ?? callbacks.signal,
-				})
-			},
-		)
 		this.registerBuiltIn("apply_diff", applyDiffTool, schemas)
 		this.registerBuiltIn("manage_command", manageCommandTool, schemas)
 		this.registerBuiltIn("write_stdin", writeStdinTool, schemas)
@@ -1155,6 +1155,7 @@ export class ToolRegistry {
 		this.registerBuiltIn("close_agent", closeAgentTool, schemas)
 		this.registerBuiltIn("edit", editTool, schemas)
 		this.registerBuiltIn("navigate_code", navigateCodeTool, schemas)
+		this.registerBuiltIn("search_files", searchFilesTool, schemas)
 		this.registerBuiltIn("edit_file", editFileTool, schemas)
 		this.registerBuiltIn("exec_command", execCommandToolAdapter, schemas)
 		this.registerBuiltIn("open_browser_page", openBrowserPageTool, schemas)
@@ -1177,6 +1178,23 @@ export class ToolRegistry {
 		this.registerBuiltIn("skill", skillTool, schemas)
 		this.registerBuiltIn("update_plan", updateTodoListTool, schemas)
 		this.registerBuiltIn("write_to_file", writeToFileTool, schemas)
+		const additionalContextSchema = schemas.get("get_additional_context")
+		if (additionalContextSchema) {
+			const snapshot = options.additionalContext
+			this.register({
+				name: "get_additional_context",
+				aliases: [],
+				schema: additionalContextSchema,
+				statusSource: "handler",
+				argumentError: (args) =>
+					getAdditionalContextParamsSchema.safeParse(args).success
+						? undefined
+						: "Invalid additional context key.",
+				capabilities: getToolCapabilities("get_additional_context"),
+				exposure: "eager",
+				execute: (context) => executeGetAdditionalContext(context, snapshot),
+			})
+		}
 		if (schemas.has("tool_search")) {
 			const discovery = options.discovery
 			this.register({
@@ -1260,6 +1278,7 @@ export class ToolRegistry {
 					await useMcpToolTool.handle(task, mcpCall, {
 						...callbacks,
 						supportsImages,
+						mcpDirectCallMixedOutput,
 						beforeMcpDispatch: assertCurrent,
 						mcpSource: capturedTarget?.source,
 						mcpReadOnly: capturedTarget?.parallelRead === true,
@@ -1363,6 +1382,24 @@ export class ToolRegistry {
 			capabilities: getToolCapabilities(name),
 			...(name === "write_stdin" ? { argumentError: writeStdinArgumentError } : {}),
 			...(name === "update_plan" ? { argumentError: updatePlanArgumentError } : {}),
+			...(name === "navigate_code"
+				? {
+						statusSource: "handler" as const,
+						argumentError: (args: object) =>
+							navigateCodeParamsSchema.safeParse(args).success
+								? undefined
+								: t("tools:navigateCode.invalidArguments"),
+					}
+				: {}),
+			...(name === "search_files"
+				? {
+						statusSource: "handler" as const,
+						argumentError: (args: object) =>
+							searchFilesParamsSchema.safeParse(args).success
+								? undefined
+								: "Supply path and regex, or a batch of 1 to 8 search queries.",
+					}
+				: {}),
 			...(name === "exec_command"
 				? {
 						isParallelCommandReadReady,

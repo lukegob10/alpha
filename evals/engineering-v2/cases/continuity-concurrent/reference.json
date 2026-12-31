@@ -1,0 +1,27 @@
+[
+	{
+		"path": "src/merge.js",
+		"before": "const record = { ...latest }",
+		"after": "const record = { ...latest }\n\tconst conflicts = []"
+	},
+	{
+		"path": "src/merge.js",
+		"before": "record[field] = draft[field]",
+		"after": "if (draft[field] === base[field] || draft[field] === latest[field]) continue\n\t\tif (latest[field] !== base[field]) conflicts.push(field)\n\t\telse record[field] = draft[field]"
+	},
+	{
+		"path": "src/merge.js",
+		"before": "return { ok: true, record }",
+		"after": "return conflicts.length ? { ok: false, conflicts } : { ok: true, record }"
+	},
+	{
+		"path": "src/save.js",
+		"before": "import { mergeDraft }",
+		"after": "import { editable } from \"./fields.js\"\nimport { mergeDraft }"
+	},
+	{
+		"path": "src/save.js",
+		"before": "if (!merged.ok) return merged",
+		"after": "if (!merged.ok) return merged\n\tif (editable.every((field) => latest[field] === merged.record[field])) return merged"
+	}
+]

@@ -71,6 +71,8 @@ export interface BuildToolsOptions {
 	diagnosticSession?: boolean
 	/** Root-task memory access captured with the provider schema and policy boundary. */
 	memoryToolsEnabled?: boolean
+	additionalContext?: ToolRegistryOptions["additionalContext"]
+	mcpDirectCallMixedOutput?: boolean
 	diagnosticSourceTaskId?: string
 	/** Stable primary-task lifecycle catalog; managed children remain allow-list constrained. */
 	enableAgentLifecycleTools?: boolean
@@ -148,7 +150,7 @@ const AGENT_LIFECYCLE_TOOLS = new Set(["list_agents", "wait_agent", "send_messag
 const CHILD_SCOPED_AGENT_TOOLS = new Set(["spawn_agent", "list_provider_profiles", ...AGENT_LIFECYCLE_TOOLS])
 
 // Bump when native schemas or provider projection rules change. Dynamic schemas are fingerprinted below.
-const TOOL_CATALOG_SCHEMA_VERSION = 24
+const TOOL_CATALOG_SCHEMA_VERSION = 26
 
 const ASYNC_USER_INPUT_CATALOG_NAMES = new Set(["request_user_input_async", "send_user_message_async"])
 
@@ -425,16 +427,6 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		(name) => includeAllToolsWithRestrictions === true && historyContainsToolName(options.discoveryHistory, name),
 	)
 
-	const codeIndexManager = diagnosticSession || !cwd.trim()
-		? undefined
-		: await (async () => {
-				const { CodeIndexManager } = await awaitCatalogInput(
-					import("../../services/code-index/manager"),
-					options.signal,
-				)
-				options.signal?.throwIfAborted()
-				return CodeIndexManager.getInstance(provider.context, cwd)
-			})()
 	let customTools: NonNullable<ToolRegistryOptions["customTools"]> = []
 	if (!diagnosticSession && experiments?.customTools && mode !== planModeSlug) {
 		const toolDirs = getConfigDirectoriesForCwd(cwd).map((dir) => path.join(dir, "tools"))
@@ -454,7 +446,6 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		options.signal?.throwIfAborted()
 	}
 	// All live reads precede this synchronous capture. No await may split key construction from its factory.
-	const codeIndexSearchAvailable = codeIndexManager?.isSearchAvailable === true
 	const mcpHub = diagnosticSession ? undefined : provider.getMcpHub()
 	const servers = diagnosticSession
 		? []
@@ -504,6 +495,8 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 				taskKind,
 				diagnosticSession,
 				memoryToolsEnabled: options.memoryToolsEnabled === true,
+				additionalContext: options.additionalContext ? cache.identity(options.additionalContext) : undefined,
+				mcpDirectCallMixedOutput: options.mcpDirectCallMixedOutput === true,
 				diagnosticSourceTaskId: options.diagnosticSourceTaskId,
 				enableAgentLifecycleTools,
 				crossTaskRole,
@@ -533,7 +526,6 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 				legacyDiscoverToolsInHistory: historyContainsToolName(options.discoveryHistory, "discover_tools"),
 				availableBrowserToolNames,
 				allowBrowserPageListing,
-				codeIndexSearchAvailable,
 				servers: serverState(servers, mcpHub, cache),
 				customTools: customTools.map(({ definition, schema }) => ({
 					schema,
@@ -565,6 +557,10 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 				getVscodeLlmExactModelId(modelIdentity) === "claude-haiku-5.5",
 			diagnosticSession,
 			memoryToolsEnabled: options.memoryToolsEnabled === true,
+			includeAdditionalContext:
+				options.additionalContext !== undefined ||
+				(includeAllToolsWithRestrictions &&
+					historyContainsToolName(options.discoveryHistory, "get_additional_context")),
 			supportsImages,
 			availableBrowserToolNames: availableBrowserToolNames.filter(
 				(name) => name !== "list_browser_pages" || includeBrowserPageListingSchema,
@@ -615,19 +611,12 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		const modeFilteredNativeTools = (
 			diagnosticSession
 				? taskNativeTools
-				: filterNativeToolsForMode(
-						taskNativeTools,
-						mode,
-						customModes,
-						experiments,
-						codeIndexSearchAvailable,
-						filterSettings,
-						mcpHub,
-					)
+				: filterNativeToolsForMode(taskNativeTools, mode, customModes, experiments, filterSettings, mcpHub)
 		).filter((tool) => {
 			const name = getToolName(tool)
 			return (
 				(name !== "create_thread" || allowIndependentTaskCreation) &&
+				(name !== "get_additional_context" || options.additionalContext !== undefined) &&
 				(name !== "fork_thread" || allowIndependentTaskFork) &&
 				(name !== "list_browser_pages" || allowBrowserPageListing) &&
 				!legacyCrossTaskToolNames.includes(name) &&
@@ -692,6 +681,8 @@ async function buildToolCatalog(options: BuildToolsOptions): Promise<BuildToolsR
 		const registry = new ToolRegistry({
 			nativeTools: capturedNativeTools,
 			supportsImages,
+			additionalContext: options.additionalContext,
+			mcpDirectCallMixedOutput: options.mcpDirectCallMixedOutput,
 			mcpTools,
 			customTools,
 			mcpToolTargets: mcpCapture.targets,

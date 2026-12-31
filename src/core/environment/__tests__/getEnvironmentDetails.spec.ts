@@ -698,6 +698,102 @@ describe("getEnvironmentDetails", () => {
 		reset.release()
 	})
 
+	it("defers only filtered supplemental facts, changing snapshots only on commit", async () => {
+		const context = new EnvironmentContext()
+		const task = { ...mockAlphaTask, taskKind: "primary", instanceId: "owner" } as Task
+		const options = { context, deferAdditionalContext: true }
+		mockProvider.getParentVerificationContext = vi.fn().mockResolvedValue("Check still failing")
+		mockProvider.context = { globalStorageUri: { fsPath: path.join(mockCwd, ".storage") } }
+		const editors = vscode.window.visibleTextEditors as unknown as Array<{ document: { uri: { fsPath: string } } }>
+		for (const file of ["src/a.ts", "hidden.ts", ".storage/subagent-worktrees/private/b.ts", "../outside.ts"]) {
+			editors.push({ document: { uri: { fsPath: path.join(mockCwd, file) } } })
+		}
+		const groups = vscode.window.tabGroups.all as unknown as Array<{ tabs: Array<{ input: vscode.TabInputText }> }>
+		groups.push({
+			tabs: ["src/b.ts", "../other.ts", "hidden.ts"].map((file) => ({
+				input: new vscode.TabInputText({ fsPath: path.join(mockCwd, file) } as vscode.Uri),
+			})),
+		})
+		vi.mocked(listFiles).mockResolvedValue([["file1.ts", "file2.ts", "../outside.ts"], false])
+		vi.mocked(task.alphaIgnoreController!.filterPaths).mockImplementation((paths) =>
+			paths.filter((file) => file !== "hidden.ts"),
+		)
+		const first = await captureEnvironmentDetails(task, false, mockState, options)
+		expect(first.details).toContain("workspace_files, visible_files, open_tabs")
+		expect(first.details).toContain("Check still failing")
+		expect(first.details).toContain("Current Mode")
+		expect(first.details).not.toContain("file1.ts")
+		expect(first.details).not.toContain("src/a.ts")
+		expect(first.details).not.toContain("src/b.ts")
+		expect(vi.mocked(formatResponse.formatFilesList).mock.calls[0][1]).toEqual(["file1.ts", "file2.ts"])
+		expect(context.additionalContext).toBeUndefined()
+		first.commit()
+		const initial = context.additionalContext
+		expect(initial).toEqual({
+			taskId: task.taskId,
+			instanceId: "owner",
+			visible_files: "src/a.ts",
+			open_tabs: "src/b.ts",
+			workspace_files: "file1.ts\nfile2.ts",
+		})
+		expect(Object.isFrozen(initial)).toBe(true)
+		const next = await captureEnvironmentDetails(task, false, mockState, options)
+		expect(next.details).toBe("")
+		next.commit()
+		expect(context.additionalContext).toBe(initial)
+		editors.splice(0)
+		const abandoned = await captureEnvironmentDetails(task, false, mockState, options)
+		abandoned.release()
+		expect(context.additionalContext).toBe(initial)
+		const changed = await captureEnvironmentDetails(task, false, mockState, options)
+		expect(changed.details).toContain("get_additional_context")
+		expect(changed.details).toContain("Updated visible_files")
+		changed.commit()
+		expect(context.additionalContext?.visible_files).toBe("(none)")
+		expect(context.additionalContext?.workspace_files).toBe("file1.ts\nfile2.ts")
+		expect(initial?.visible_files).toBe("src/a.ts")
+		expect(listFiles).toHaveBeenCalledTimes(1)
+		const stale = await captureEnvironmentDetails(task, false, mockState, options)
+		context.reset()
+		stale.commit()
+		expect(context.additionalContext).toBeUndefined()
+		vi.mocked(formatResponse.formatFilesList).mockReturnValue("updated.ts")
+		;(await captureEnvironmentDetails(task, false, mockState, options)).commit()
+		expect(context.additionalContext?.workspace_files).toBe("updated.ts")
+		const eager = await captureEnvironmentDetails(task, false, mockState, { context })
+		expect(eager.details).toContain("updated.ts")
+		eager.commit()
+		expect(context.additionalContext).toBeUndefined()
+	})
+
+	it("keeps the listing eager when the current mode cannot call the getter", async () => {
+		const context = new EnvironmentContext()
+		const task = { ...mockAlphaTask, taskKind: "primary" } as Task
+		vi.mocked(isToolAllowedForMode).mockReturnValueOnce(false)
+		const capture = await captureEnvironmentDetails(task, true, mockState, {
+			context,
+			deferAdditionalContext: true,
+		})
+		capture.commit()
+		expect(isToolAllowedForMode).toHaveBeenCalledWith("get_additional_context", "code", mockState.customModes)
+		expect(capture.details).not.toContain("get_additional_context")
+		expect(capture.details).toContain("file1.ts")
+		expect(context.additionalContext).toBeUndefined()
+	})
+
+	it("never defers primary workspace details to a managed child", async () => {
+		const context = new EnvironmentContext()
+		const child = { ...mockAlphaTask, taskKind: "subagent" } as Task
+		const capture = await captureEnvironmentDetails(child, true, mockState, {
+			context,
+			deferAdditionalContext: true,
+		})
+		capture.commit()
+		expect(capture.details).not.toContain("get_additional_context")
+		expect(context.additionalContext).toBeUndefined()
+		expect(listFiles).not.toHaveBeenCalled()
+	})
+
 	it("summary snapshots never reserve or acknowledge transient events", async () => {
 		const process = { command: "build", captureUnretrievedOutput: vi.fn() }
 		const terminal = {

@@ -48,6 +48,7 @@ export const toolNames = [
 	"apply_patch",
 	"search_files",
 	"list_files",
+	"get_additional_context",
 	"use_mcp_tool",
 	"access_mcp_resource",
 	"list_mcp_resources",
@@ -87,7 +88,6 @@ export const toolNames = [
 	"interrupt_agent",
 	"cancel_agent",
 	"close_agent",
-	"codebase_search",
 	"update_todo_list",
 	"update_plan",
 	"run_slash_command", // Historical transcripts/settings only; never exposed or executed.
@@ -100,6 +100,10 @@ export const toolNames = [
 export const toolNamesSchema = z.enum(toolNames)
 
 export type ToolName = z.infer<typeof toolNamesSchema>
+
+export const additionalContextKeys = ["workspace_files", "visible_files", "open_tabs"] as const
+export const getAdditionalContextParamsSchema = z.object({ key: z.enum(additionalContextKeys) }).strict()
+export type GetAdditionalContextParams = z.infer<typeof getAdditionalContextParamsSchema>
 
 /** Canonical sidecar for results from the newer command tools. */
 export interface CommandToolResult {

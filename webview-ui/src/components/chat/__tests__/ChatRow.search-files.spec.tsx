@@ -31,6 +31,31 @@ function Row({ message }: { message: AlphaMessage }) {
 }
 
 describe("search activity labels", () => {
+	it("shows the scope and interpretation of a pending search without an empty results toggle", () => {
+		render(
+			<Row
+				message={{
+					ts: 1,
+					type: "ask",
+					ask: "tool",
+					text: JSON.stringify({
+						tool: "searchFiles",
+						path: ".",
+						filePattern: "*.ts",
+						regex: "x.y",
+						literal: true,
+						outputMode: "count",
+					}),
+				}}
+			/>,
+		)
+		fireEvent.click(screen.getByRole("button", { name: "Alpha wants to search a directory" }))
+		expect(screen.getByText("Literal text · Match counts")).toBeVisible()
+		expect(screen.getByText("x.y")).toBeVisible()
+		expect(screen.getByText("./(*.ts)")).toBeVisible()
+		expect(screen.queryByRole("button", { name: /\.ts/ })).not.toBeInTheDocument()
+	})
+
 	it.each([
 		{ type: "ask", outside: false, label: "Alpha wants to search a directory" },
 		{ type: "say", outside: false, label: "Alpha searched a directory" },

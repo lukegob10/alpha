@@ -14,7 +14,7 @@ export function getSharedToolUseSection(
 			? "the tools supplied for this turn under the parent's captured execution and approval policy, including Git commands, MCP and Alpha tools when inherited"
 			: subagentRole === "worker"
 				? "repository reads, native file edits within the approved write scope, exec_command, write_stdin, read-only list_agents discovery and passive send_message within this managed tree, and visible assistant completion"
-				: "repository reads, file listing and search, available codebase search, read-only list_agents discovery and passive send_message within this managed tree, and visible assistant completion"
+				: "repository reads, file listing and search, read-only list_agents discovery and passive send_message within this managed tree, and visible assistant completion"
 		const authority = subagentHasInheritedSkills
 			? `${baseAuthority}, plus loading skills listed in the frozen inherited catalog`
 			: baseAuthority

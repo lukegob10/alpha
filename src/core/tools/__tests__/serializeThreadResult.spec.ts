@@ -47,6 +47,21 @@ describe("thread result serialization", () => {
 		expect(items.map(({ id }) => id)).toEqual(["earlier-answer", "large", "answer", "last-result"])
 	})
 
+	it("preserves matching tool and user excerpts when the thread preview exceeds the budget", () => {
+		const items = [
+			{ type: "toolResult", id: "failed-check", text: "expected 3750" },
+			{ type: "userMessage", id: "requirement", content: [{ type: "text", text: "keep 3750" }] },
+		]
+		const page = { excerpts: true, nextCursor: "position" }
+		const wire = serializeThreadResult({
+			thread: { id: "caller", preview: "😀".repeat(2000) },
+			page,
+			turns: [{ id: "turn", items }],
+		})
+		expect(JSON.parse(wire)).toMatchObject({ page, turns: [{ items }] })
+		expect(Buffer.byteLength(wire)).toBeLessThanOrEqual(8_000)
+	})
+
 	it("also honors a smaller remaining character budget", () => {
 		const text = serializeThreadResult({ thread: { id: "peer" }, message: "large".repeat(4_000) }, 300)
 		expect(text.length).toBeLessThanOrEqual(300)

@@ -1,12 +1,14 @@
 import path from "path"
 import os from "os"
 import * as vscode from "vscode"
+import { additionalContextKeys } from "@alpha-code/types"
 
 import { defaultMode, defaultModeSlug, getModeBySlug } from "../../shared/modes"
 import { getApiMetrics } from "../../shared/getApiMetrics"
 import { listFiles } from "../../services/glob/list-files"
 import { TerminalRegistry } from "../../integrations/terminal/TerminalRegistry"
 import { commandSessionRegistry } from "../tools/CommandSessionRegistry"
+import { isToolAllowedForMode } from "../tools/validateToolUse"
 import {
 	MAX_TERMINAL_OUTPUT_RECEIPT_CARRY_CHARACTERS,
 	type AlphaTerminal,
@@ -24,12 +26,15 @@ import {
 	type EnvironmentField,
 	type EnvironmentReceipt,
 	type TerminalOutputCursor,
+	type AdditionalContextSnapshot,
 } from "./EnvironmentContext"
 
 type EnvironmentState = Awaited<ReturnType<AlphaProvider["getState"]>>
 interface EnvironmentOptions {
 	context?: EnvironmentContext
 	signal?: AbortSignal
+	/** Only enable when the captured primary task can call get_additional_context. */
+	deferAdditionalContext?: boolean
 	/** Summary facts omit transient events; the next committed step owns their delivery. */
 	includeTransient?: boolean
 }
@@ -55,7 +60,7 @@ export async function getEnvironmentDetails(
 	alphaTask: Task,
 	includeFileDetails = false,
 	stateOverride?: EnvironmentState,
-	options: Omit<EnvironmentOptions, "context"> = {},
+	options: Omit<EnvironmentOptions, "context" | "deferAdditionalContext"> = {},
 ): Promise<string> {
 	const capture = await captureEnvironmentDetails(alphaTask, includeFileDetails, stateOverride, options)
 	try {
@@ -69,7 +74,12 @@ export async function captureEnvironmentDetails(
 	alphaTask: Task,
 	includeFileDetails = false,
 	stateOverride?: EnvironmentState,
-	{ context = new EnvironmentContext(), signal, includeTransient = true }: EnvironmentOptions = {},
+	{
+		context = new EnvironmentContext(),
+		signal,
+		includeTransient = true,
+		deferAdditionalContext,
+	}: EnvironmentOptions = {},
 ) {
 	signal?.throwIfAborted()
 	const provider = alphaTask.providerRef.deref()
@@ -78,6 +88,10 @@ export async function captureEnvironmentDetails(
 	const modelId = alphaTask.api.getModel().id
 	const maxFiles = countLimit(state?.maxWorkspaceFiles, 200)
 	const maxTabs = countLimit(state?.maxOpenTabsContext, 20)
+	const defer =
+		deferAdditionalContext === true &&
+		alphaTask.taskKind === "primary" &&
+		isToolAllowedForMode("get_additional_context", currentMode, state?.customModes ?? [])
 	const storagePath = provider?.context?.globalStorageUri.fsPath
 	const privateRoots = storagePath
 		? [path.join(storagePath, "subagent-worktrees"), path.join(storagePath, "subagent-change-sets")]
@@ -96,10 +110,12 @@ export async function captureEnvironmentDetails(
 		workspaceRoots,
 		maxFiles,
 		maxTabs,
+		defer,
 		state?.showAlphaIgnoredFiles,
 		alphaTask.alphaIgnoreController?.alphaIgnoreContent,
 	])
 	const full = context.requiresFullSnapshot(identity)
+	const previous = full ? undefined : context.additionalContext
 	const fields: EnvironmentField[] = []
 	let remainingFacts = MAX_FACT_CHARACTERS
 	const add = (name: string, value: string, comparison?: string) => {
@@ -160,26 +176,28 @@ export async function captureEnvironmentDetails(
 		if (reminders) add("Reminders", reminders)
 	}
 
-	const allowedPaths = (paths: string[]) => {
+	// Editor groups may contain files outside the task's workspace.
+	// The lookup tool must never retain or return names outside the captured root.
+	const canDisplayPath = (file: string, workspaceOnly: boolean) =>
+		!isPrivate(file) && (!workspaceOnly || isWithinPath(alphaTask.cwd, path.resolve(alphaTask.cwd, file)))
+	const allowedPaths = (paths: string[], workspaceOnly = false) => {
 		const relative = paths
-			.filter((file) => !isPrivate(file))
+			.filter((file) => canDisplayPath(file, workspaceOnly))
 			.map((file) => path.relative(alphaTask.cwd, file).toPosix())
 		const allowed = alphaTask.alphaIgnoreController?.filterPaths(relative) ?? relative
 		return Array.isArray(allowed) ? allowed.join("\n") : allowed
 	}
 	const activeFile = vscode.window.activeTextEditor?.document.uri.fsPath
 	add("Active Editor", (activeFile ? allowedPaths([activeFile]) : "") || "(none)")
-	add(
-		"VSCode Visible Files",
+	const visible =
 		allowedPaths(
 			(vscode.window.visibleTextEditors ?? [])
 				.map((editor) => editor.document?.uri?.fsPath)
 				.filter((file): file is string => Boolean(file))
 				.slice(0, maxFiles),
-		) || "(none)",
-	)
-	add(
-		"VSCode Open Tabs",
+			defer,
+		) || "(none)"
+	const tabs =
 		allowedPaths(
 			vscode.window.tabGroups.all
 				.flatMap((group) => group.tabs)
@@ -187,12 +205,16 @@ export async function captureEnvironmentDetails(
 				.map((tab) => (tab.input as vscode.TabInputText).uri.fsPath)
 				.filter(Boolean)
 				.slice(0, maxTabs),
-		) || "(none)",
-	)
+			defer,
+		) || "(none)"
+	if (!defer) {
+		add("VSCode Visible Files", visible)
+		add("VSCode Open Tabs", tabs)
+	}
 
 	// Listings are bounded baseline facts. Re-list on root/visibility changes or a context reset.
 	let listing: string | undefined
-	if (includeFileDetails || full) {
+	if (includeFileDetails || full || (defer && !previous)) {
 		if (arePathsEqual(alphaTask.cwd, path.join(os.homedir(), "Desktop"))) {
 			listing = "(Desktop files not shown automatically.)"
 		} else if (maxFiles === 0) {
@@ -204,7 +226,7 @@ export async function captureEnvironmentDetails(
 			)
 			listing = formatResponse.formatFilesList(
 				alphaTask.cwd,
-				files.filter((file) => !isPrivate(file)),
+				files.filter((file) => canDisplayPath(file, defer)),
 				hitLimit,
 				alphaTask.alphaIgnoreController,
 				state?.showAlphaIgnoredFiles ?? false,
@@ -249,7 +271,26 @@ export async function captureEnvironmentDetails(
 		}
 		add("Terminals", terminalFacts.join("\n\n") || "(none)")
 		// The optional listing is last so retaining it never changes other fields' budgets.
-		if (listing !== undefined) add(WORKSPACE_FILES, listing)
+		let additionalContext: AdditionalContextSnapshot | undefined
+		if (defer) {
+			// Codex 942b33d1 keeps mandatory sections eager. Only already filtered
+			// display metadata can be deferred, never instructions or transient events.
+			const snapshot = {
+				taskId: alphaTask.taskId,
+				instanceId: alphaTask.instanceId,
+				workspace_files: bounded(listing ?? previous?.workspace_files ?? "(none)"),
+				open_tabs: bounded(tabs),
+				visible_files: bounded(visible),
+			}
+			const changedKeys = additionalContextKeys.filter((key) => snapshot[key] !== previous?.[key])
+			additionalContext = previous && changedKeys.length === 0 ? previous : Object.freeze(snapshot)
+			const change = previous && changedKeys.length ? `\nUpdated ${changedKeys.join(", ")}` : ""
+			add(
+				"Available get_additional_context keys",
+				additionalContextKeys.join(", ") + change,
+				JSON.stringify(snapshot),
+			)
+		} else if (listing !== undefined) add(WORKSPACE_FILES, listing)
 		if (includeTransient) {
 			let outputBudget = MAX_OUTPUT_CHARACTERS
 			let processBudget = MAX_TERMINALS
@@ -310,7 +351,15 @@ export async function captureEnvironmentDetails(
 					`# Recently Modified Files\nThese files may have changed since you last accessed them. Re-read before editing:\n${files.join("\n")}`,
 				)
 		}
-		return context.prepare(identity, fields, transient.join("\n\n"), receipts, [WORKSPACE_FILES], outputCursor)
+		return context.prepare(
+			identity,
+			fields,
+			transient.join("\n\n"),
+			receipts,
+			[WORKSPACE_FILES],
+			outputCursor,
+			additionalContext,
+		)
 	} catch (error) {
 		for (const receipt of receipts) receipt.release?.()
 		throw error

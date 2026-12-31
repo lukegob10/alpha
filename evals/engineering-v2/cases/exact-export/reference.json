@@ -1,0 +1,7 @@
+[
+	{
+		"path": "src/deadlines.js",
+		"before": "export { isDispatchOpen } from \"./collection.js\"",
+		"after": "export { isDispatchOpen } from \"./carrier.js\""
+	}
+]

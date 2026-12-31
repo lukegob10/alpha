@@ -15,12 +15,6 @@ import type { Task } from "../../task/Task"
 import { buildNativeToolsArrayWithRestrictions, type BuildToolsOptions } from "../../task/build-tools"
 import { TaskToolCatalogCache } from "../../task/TaskToolCatalogCache"
 
-vi.mock("../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({ isFeatureEnabled: false, isFeatureConfigured: false, isInitialized: false }),
-	},
-}))
-
 const retiredAdvertisedNames = [
 	"apply_diff",
 	"search_replace",
@@ -144,7 +138,6 @@ describe("native tool-surface refactor contract", () => {
 					"code",
 					undefined,
 					undefined,
-					true,
 					{
 						todoListEnabled: true,
 						modelInfo: { ...openAiModelInfoSaneDefaults, includedTools: ["apply_patch"] },
@@ -163,7 +156,7 @@ describe("native tool-surface refactor contract", () => {
 				"delete_tickets",
 				"apply_patch",
 				"navigate_code",
-				"codebase_search",
+				"search_files",
 				"exec_command",
 				"request_user_input",
 				"view_image",
@@ -181,8 +174,7 @@ describe("native tool-surface refactor contract", () => {
 			].sort()
 
 			expect(names).toEqual(expected)
-			for (const legacyName of ["read_file", "list_files", "search_files"])
-				expect(names, legacyName).not.toContain(legacyName)
+			for (const legacyName of ["read_file", "list_files"]) expect(names, legacyName).not.toContain(legacyName)
 			expect(new Set(names).size).toBe(names.length)
 		})
 
@@ -207,6 +199,7 @@ describe("native tool-surface refactor contract", () => {
 					"list_tickets",
 					"read_ticket",
 					"navigate_code",
+					"search_files",
 					"skill",
 					"request_user_input",
 					"exec_command",
@@ -240,8 +233,7 @@ describe("native tool-surface refactor contract", () => {
 				expect(result.surface?.isCallable(name), name).toBe(false)
 				expect(result.surface?.resolve(name), name).toBeUndefined()
 			}
-			expect(result.allowedFunctionNames).not.toContain("codebase_search")
-			for (const legacyName of ["read_file", "list_files", "search_files"])
+			for (const legacyName of ["read_file", "list_files"])
 				expect(result.allowedFunctionNames, legacyName).not.toContain(legacyName)
 		})
 
@@ -271,7 +263,6 @@ describe("native tool-surface refactor contract", () => {
 					"code",
 					undefined,
 					{},
-					undefined,
 					{ modelInfo: { ...openAiModelInfoSaneDefaults, includedTools: ["not_a_registered_tool"] } },
 				),
 			)
@@ -325,7 +316,6 @@ describe("native tool-surface refactor contract", () => {
 					"architect",
 					[],
 					{},
-					undefined,
 					{},
 				),
 			)
@@ -533,7 +523,7 @@ describe("native tool-surface refactor contract", () => {
 				"navigate_code",
 				"search_files",
 				"list_files",
-				"codebase_search",
+				"get_additional_context",
 				"list_tickets",
 				"read_ticket",
 				"memories_list",

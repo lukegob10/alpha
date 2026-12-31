@@ -1,0 +1,91 @@
+{
+	"schemaVersion": 1,
+	"id": "engineering-v2",
+	"version": 1,
+	"tasks": [
+		{
+			"id": "concept-reconciliation",
+			"version": 1,
+			"family": "concept",
+			"digest": "sha256:a46d469bfe3a31f25a02765df2815399377838f6d74fab251c8da9d0d9e567b1",
+			"workspaceDigest": "sha256:d945e7108a2ebe80548bf8ee78ffcbb76475bfa29472cdc242dcdda96eddd51d"
+		},
+		{
+			"id": "concept-retention",
+			"version": 1,
+			"family": "concept",
+			"digest": "sha256:018977081a0b9e17cd72fd972e0b4de316e876c2960eb63d7a13cc793d26befa",
+			"workspaceDigest": "sha256:fd8006d9c75c73e2a5fd61fd3af8ca4e4c68f7a7f2a86ebc3b46b518d57c22b0"
+		},
+		{
+			"id": "continuity-concurrent",
+			"version": 1,
+			"family": "continuity",
+			"digest": "sha256:c4cdfb2e0657da89d59c138a29c7ee0b9b5af9ad27a428f119d458bcd2e7a24b",
+			"workspaceDigest": "sha256:94667af6274cf41c75370f357dad0e8cd6c1864d7c727c45ff0ce94f0b0dd34a"
+		},
+		{
+			"id": "continuity-reload",
+			"version": 1,
+			"family": "continuity",
+			"digest": "sha256:f28df8b39073b2a8c858139b30f7ef2e6eab4db27784706bd4e2dd42a5fa3af8",
+			"workspaceDigest": "sha256:b2cd92a92e2007ad13d784ddc7ea333cebe7b5263e9272d07e2a79e4fcf68ce2"
+		},
+		{
+			"id": "contract-config",
+			"version": 1,
+			"family": "contract",
+			"digest": "sha256:772f6cb84dd3bd427b1dd4b6d49fc41e98b714f895ca7dd2272a93e9e4887c4b",
+			"workspaceDigest": "sha256:7223e9768897a31c4c4d58508983991fb79da4c4b1549bd1fadd564edd45e1c2"
+		},
+		{
+			"id": "contract-events",
+			"version": 1,
+			"family": "contract",
+			"digest": "sha256:d965b28e379258ce745c02609b0c6dad6c01230282481215cd8372c1e45c3a93",
+			"workspaceDigest": "sha256:1e0d734dc2634794ef738702a3a815ba4b5831a2d5bdcac1e04b449dff829111"
+		},
+		{
+			"id": "exact-consumer",
+			"version": 1,
+			"family": "exact",
+			"digest": "sha256:83c4c6cb875961dca2c8f6b95f9922741d14beb6f2f5132c815751cb6bf47691",
+			"workspaceDigest": "sha256:6bf3c84b74d867109121d3c16d462163f7253b5e736c10e3e322ee1106608932"
+		},
+		{
+			"id": "exact-export",
+			"version": 1,
+			"family": "exact",
+			"digest": "sha256:73643dbcc2677183eb37f9c309f953e337db98417dea7a833b251a8b131327c2",
+			"workspaceDigest": "sha256:a1a26abd9075c004a25e0ae3220488f9c2f37d35c3cb878db4c65d53e2ab48ad"
+		},
+		{
+			"id": "multi-import",
+			"version": 1,
+			"family": "multi",
+			"digest": "sha256:f39dda42b5382adaee844f40c790602caeb6c1956efb477f5124f59f4125250b",
+			"workspaceDigest": "sha256:a5102152cf73b1dc2531ebd15f6da5a4623b58bae6eba494e238c27e905bd217"
+		},
+		{
+			"id": "multi-routing",
+			"version": 1,
+			"family": "multi",
+			"digest": "sha256:3dbf777d07d0d873df17154494578e231fb66b1b55b29050addaea3c90e43afc",
+			"workspaceDigest": "sha256:92f5a4918270c3eb914e64c7996ef6c521fd8a97fe2e279cadd0c2cdce51534a"
+		},
+		{
+			"id": "recovery-regression",
+			"version": 1,
+			"family": "recovery",
+			"digest": "sha256:b109f21c63528687452e05a58b183780799bb7a82c115b467d124bda41a2628a",
+			"workspaceDigest": "sha256:e835e8e40e086286bac55d62bdc435c00dbcb58a158eeb4e036ddd4769fff242"
+		},
+		{
+			"id": "recovery-stack",
+			"version": 1,
+			"family": "recovery",
+			"digest": "sha256:ccdc302c1342137a0f5a0163460560f18d848d625915315a0e79e4f1daab82db",
+			"workspaceDigest": "sha256:71fa8ab32ee9eb4e2320aac0464c4a185fadd4ace18152b200090d2d2bdea2ad"
+		}
+	]
+}

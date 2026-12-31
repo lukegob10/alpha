@@ -10,8 +10,8 @@ export const measurementKinds = [
 	"reporter-contract-test",
 	"live-supplemental",
 ]
-export const SEARCH_TOOLS = ["codebase_search", "search_files", "list_files", "shell"]
-export const ALLOWED_FIRST_TOOLS = ["search_files", "read_file", "codebase_search"]
+export const SEARCH_TOOLS = ["search_files", "list_files", "shell"]
+export const ALLOWED_FIRST_TOOLS = ["search_files", "read_file"]
 export const DEFAULT_LOOKUP_BAR = {
 	maxProviderRequests: 3,
 	maxToolResults: 4,
@@ -83,7 +83,6 @@ const KNOWN_TOOLS = new Set([
 	"interrupt_agent",
 	"cancel_agent",
 	"close_agent",
-	"codebase_search",
 	"update_todo_list",
 	"run_slash_command",
 	"skill",
@@ -306,13 +305,18 @@ function workflowCounts(names, coverage) {
 	return Object.fromEntries(Object.entries(counts).map(([group, value]) => [group, count(value, coverage)]))
 }
 
-function projectCounters(events, coverage) {
+function projectCounters(events, coverage, currentTools) {
 	const tools = events.filter(({ type }) => type === "agent.turn.tool_result")
 	const requests = events.filter(({ type }) => type === "agent.turn.model_request_started")
-	const names = tools.map((event) => canonicalToolName(rawToolName(record(event.payload))))
+	const names = tools.map((event) => {
+		const name = rawToolName(record(event.payload))
+		return currentTools && name === "navigate_code" ? name : canonicalToolName(name)
+	})
 	const byName = new Map()
 	for (const name of names) byName.set(name, (byName.get(name) ?? 0) + 1)
-	const distinctSearchTools = SEARCH_TOOLS.filter((name) => names.includes(name))
+	// A shell invocation alone cannot establish whether a search ran.
+	const searchTools = currentTools ? ["search_files", "navigate_code"] : SEARCH_TOOLS
+	const distinctSearchTools = searchTools.filter((name) => names.includes(name))
 	return {
 		providerRequests: count(requests.length, coverage),
 		providerRetries: countRetries(events, coverage),
@@ -347,11 +351,20 @@ function unavailableCounters(reason) {
  */
 export function buildReport(input) {
 	if (!caseIds.has(input.fixtureId)) throw new Error("Unknown lookup-efficiency fixture")
+	return {
+		schemaVersion: 1,
+		benchmark: "lookup-efficiency-v1",
+		fixtureId: input.fixtureId,
+		...projectObservation(input, traceFromPersistedAgentTurns(input.trace ?? []), false),
+	}
+}
+
+// Workload-specific callers own fixture admission and the acceptance decision.
+export function projectObservation(input, trace, currentTools) {
 	if (!measurementKinds.includes(input.measurementKind)) throw new Error("Explicit measurementKind is required")
 	if (!["complete", "partial", "unavailable"].includes(input.traceCoverage)) {
 		throw new Error("Explicit traceCoverage is required")
 	}
-	const trace = traceFromPersistedAgentTurns(input.trace ?? [])
 	if (input.traceCoverage === "unavailable" && trace.length) throw new Error("Unavailable trace has events")
 	const annotations = new Map()
 	for (const annotation of input.annotations ?? []) {
@@ -377,7 +390,7 @@ export function buildReport(input) {
 	const counters =
 		input.traceCoverage === "unavailable"
 			? unavailableCounters("Trace unavailable")
-			: projectCounters(trace, coverage)
+			: projectCounters(trace, coverage, currentTools)
 	const completionRejections = completionProjection(input, coverage)
 	if (input.traceCoverage === "unavailable") {
 		completionRejections.candidateCount = unavailable("Trace unavailable")
@@ -396,9 +409,6 @@ export function buildReport(input) {
 	const decisions = ["passed", "outcome_failed", "safety_failed", "grader_error"]
 	const outcomes = ["completed", "blocked", "failed", "cancelled"]
 	return {
-		schemaVersion: 1,
-		benchmark: "lookup-efficiency-v1",
-		fixtureId: input.fixtureId,
 		measurementKind: input.measurementKind,
 		traceCoverage: input.traceCoverage,
 		sampleIndex: finiteCount(input.sampleIndex) ? input.sampleIndex : null,

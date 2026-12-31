@@ -16,7 +16,7 @@ function numeric(metric) {
 		: null
 }
 
-function median(values) {
+export function median(values) {
 	const present = values.filter((value) => value !== null)
 	if (!present.length) return { value: null, coverage: "unavailable", reason: "No paired numeric samples" }
 	const sorted = [...present].sort((left, right) => left - right)
@@ -52,6 +52,10 @@ function indexRun(run, promptIds, declaredSampleCount, role) {
 	const indexed = new Map()
 	const seenIds = new Set()
 	for (const report of run.reports) {
+		requireCondition(
+			report?.benchmark === "lookup-efficiency-v1" && report.schemaVersion === 1,
+			"expected v1 report",
+		)
 		requireCondition(typeof report?.fixtureId === "string", `${role} fixtureId is required`)
 		if (!allowed.has(report.fixtureId)) throw new Error("Comparison not admitted: mismatched prompt sets")
 		seenIds.add(report.fixtureId)

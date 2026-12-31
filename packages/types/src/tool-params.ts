@@ -3,12 +3,58 @@
  */
 import { z } from "zod"
 
-export const navigateCodeParamsSchema = z.strictObject({
-	operation: z.enum(["definition", "references"]),
-	path: z.string().min(1),
-	line: z.number().int().positive(),
-	column: z.number().int().positive(),
-})
+export const NAVIGATION_POSITION_OPERATIONS = ["definition", "references", "implementation", "incoming_calls"] as const
+export const NAVIGATION_INPUT_LIMITS = { path: 4096, query: 256, expectedText: 256 } as const
+
+const navigationPath = z
+	.string()
+	.max(NAVIGATION_INPUT_LIMITS.path)
+	.refine((text) => !!text.trim() && !text.includes("\0"))
+const navigationQuery = z
+	.string()
+	.max(NAVIGATION_INPUT_LIMITS.query)
+	.refine((text) => !!text.trim() && !/[\r\n\0]/.test(text))
+const preview = z.boolean().optional()
+
+// Strict provider projections pad inactive fields with null. Drop only those
+// placeholders before validating the exact shape for the requested operation.
+export const navigateCodeParamsSchema = z.preprocess(
+	(value) => {
+		if (!value || typeof value !== "object" || Array.isArray(value)) return value
+		const args: Record<string, unknown> = { ...value }
+		for (const key of ["query", "line", "column", "expected_text", "preview"]) {
+			if (args[key] === null) delete args[key]
+		}
+		return args
+	},
+	z.discriminatedUnion("operation", [
+		z.strictObject({
+			operation: z.enum(NAVIGATION_POSITION_OPERATIONS),
+			path: navigationPath,
+			line: z.number().int().positive(),
+			column: z.number().int().positive(),
+			expected_text: z
+				.string()
+				.min(1)
+				.max(NAVIGATION_INPUT_LIMITS.expectedText)
+				.refine((text) => !/[\r\n\0]/.test(text))
+				.optional(),
+			preview,
+		}),
+		z.strictObject({
+			operation: z.literal("workspace_symbols"),
+			path: z.literal("."),
+			query: navigationQuery,
+			preview,
+		}),
+		z.strictObject({
+			operation: z.literal("document_symbols"),
+			path: navigationPath,
+			query: navigationQuery.optional(),
+			preview,
+		}),
+	]),
+)
 
 export type NavigateCodeParams = z.infer<typeof navigateCodeParamsSchema>
 
@@ -19,17 +65,43 @@ export type NavigateCodeParams = z.infer<typeof navigateCodeParamsSchema>
  */
 export type ReadFileMode = "slice" | "indentation"
 
-export type SearchFilesOutputMode = "content" | "files" | "count"
+export const SEARCH_FILES_INPUT_LIMITS = { path: 4_096, regex: 8_192, filePattern: 2_048, queries: 8 } as const
 
-export interface SearchFilesQuery {
-	path: string
-	regex: string
-	file_pattern?: string | null
-	output_mode?: SearchFilesOutputMode | null
-	literal?: boolean | null
-}
+const searchText = (max: number) =>
+	z
+		.string()
+		.max(max)
+		.refine((text) => !text.includes("\0"))
+const searchOutputMode = z.enum(["content", "files", "count"])
+export const searchFilesQuerySchema = z.strictObject({
+	path: searchText(SEARCH_FILES_INPUT_LIMITS.path).refine((text) => text.trim().length > 0),
+	regex: searchText(SEARCH_FILES_INPUT_LIMITS.regex).min(1),
+	file_pattern: searchText(SEARCH_FILES_INPUT_LIMITS.filePattern).nullish(),
+	output_mode: searchOutputMode.nullish(),
+	literal: z.boolean().nullish(),
+})
 
-export type SearchFilesParams = SearchFilesQuery | { queries: SearchFilesQuery[] }
+// Strict providers pad the inactive branch with nulls. Strip only those placeholders,
+// so a mixed single and batch request can never silently discard one of its searches.
+export const searchFilesParamsSchema = z.union([
+	searchFilesQuerySchema
+		.extend({ queries: z.null().optional() })
+		.transform(({ queries: _queries, ...query }) => query),
+	z
+		.strictObject({
+			queries: z.array(searchFilesQuerySchema).min(1).max(SEARCH_FILES_INPUT_LIMITS.queries),
+			path: z.null().optional(),
+			regex: z.null().optional(),
+			file_pattern: z.null().optional(),
+			output_mode: z.null().optional(),
+			literal: z.null().optional(),
+		})
+		.transform(({ queries }) => ({ queries })),
+])
+
+export type SearchFilesOutputMode = z.infer<typeof searchOutputMode>
+export type SearchFilesQuery = z.infer<typeof searchFilesQuerySchema>
+export type SearchFilesParams = z.infer<typeof searchFilesParamsSchema>
 
 /** Optional metadata keeps historical content-only search messages readable. */
 export interface SearchFilesQueryResult {

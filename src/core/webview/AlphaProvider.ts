@@ -122,7 +122,6 @@ import {
 	getCuratedModelInfo,
 	isCuratedProvider,
 	alphaCodeSettingsSchema,
-	codebaseIndexProviderSchema,
 	PROVIDER_SETTINGS_KEYS,
 	vertexModels,
 	vertexDefaultModelId,
@@ -161,7 +160,6 @@ import { parsePlanModeCommand } from "../../shared/plan-mode"
 import { experimentDefault } from "../../shared/experiments"
 import { formatLanguage } from "../../shared/language"
 import { WebviewMessage } from "../../shared/WebviewMessage"
-import { EMBEDDING_MODEL_PROFILES } from "../../shared/embeddingModels"
 
 import { Terminal } from "../../integrations/terminal/Terminal"
 import { downloadTask, getTaskFileName } from "../../integrations/misc/export-markdown"
@@ -174,14 +172,13 @@ import WorkspaceTracker from "../../integrations/workspace/WorkspaceTracker"
 import { McpHub } from "../../services/mcp/McpHub"
 import { McpServerManager } from "../../services/mcp/McpServerManager"
 import { ShadowCheckpointService } from "../../services/checkpoints/ShadowCheckpointService"
-import { CodeIndexManager } from "../../services/code-index/manager"
 import { SkillsManager } from "../../services/skills/SkillsManager"
 import type { ProjectInstructionDiscoveryOptions } from "../../services/config-paths"
 import { captureProjectInstructionDiscoveryOptions } from "../../services/config-paths/project-instruction-settings"
 import type { ScheduledTaskService } from "../../services/scheduled-tasks"
 
 import { fileExistsAtPath } from "../../utils/fs"
-import { getNativeWorkspaceFolder, getWorkspacePath } from "../../utils/path"
+import { getWorkspacePath } from "../../utils/path"
 import { getToolCallId, getToolResultId, sanitizeToolUseId } from "../../utils/tool-id"
 
 import { setPanel } from "../../activate/registerCommands"
@@ -681,12 +678,6 @@ export class AlphaProvider
 	private parentVerificationProjectionRuns?: WeakMap<Task, { dirty: boolean; historyIds: Set<string> }>
 	private readonly pendingManagedTaskCompletions = new Map<string, { tokenUsage: TokenUsage; toolUsage: ToolUsage }>()
 	private readonly legacyHandoffInputBuffers = new Map<string, LegacyHandoffInputBuffer>()
-	private codeIndexStatus?: {
-		view: vscode.WebviewView | vscode.WebviewPanel
-		workspacePath?: string
-		manager?: CodeIndexManager
-		subscription?: vscode.Disposable
-	}
 	private _workspaceTracker?: WorkspaceTracker // workSpaceTracker read-only for access outside this class
 	protected mcpHub?: McpHub // Change from private to protected
 	private readonly mcpHubInitialization: Promise<void>
@@ -1239,7 +1230,7 @@ export class AlphaProvider
 		finish: (opened: boolean) => void
 	}
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "december-2026-v3.2.53-chat-and-checkpoint-recovery"
+	public readonly latestAnnouncementId = "december-2026-v3.2.54-search-navigation-and-recovery"
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 
@@ -1280,10 +1271,6 @@ export class AlphaProvider
 
 		AlphaProvider.activeInstances.add(this)
 
-		void this.updateGlobalState("codebaseIndexModels", EMBEDDING_MODEL_PROFILES).catch((error) => {
-			this.log(`Failed to initialize codebase index models: ${String(error)}`)
-		})
-
 		// Initialize the per-task file-based history store.
 		// The globalState write-through is debounced separately (not on every mutation)
 		// since per-task files are authoritative and globalState is only for downgrade compat.
@@ -1303,9 +1290,6 @@ export class AlphaProvider
 		void this.taskHistoryStoreReady.catch((error) => {
 			this.log(`Failed to initialize TaskHistoryStore: ${error}`)
 		})
-
-		// Start configuration loading (which might trigger indexing) in the background.
-		// Don't await, allowing activation to continue immediately.
 
 		this._workspaceTracker = new WorkspaceTracker(this)
 
@@ -1749,9 +1733,6 @@ export class AlphaProvider
 		this.isViewLaunched = false
 		cancelWebviewSearches(this)
 		this.clearWebviewFocus()
-		const codeIndexStatus = this.codeIndexStatus
-		this.codeIndexStatus = undefined
-		codeIndexStatus?.subscription?.dispose()
 		while (this.webviewDisposables.length) {
 			const x = this.webviewDisposables.pop()
 			if (x) {
@@ -2085,9 +2066,6 @@ export class AlphaProvider
 			)
 		}
 
-		// Initialize code index status subscription for the current workspace.
-		this.updateCodeIndexStatusSubscription()
-
 		// A draft follows the active native workspace while task composers retain their own cwd.
 		let draftWorkspacePath = getWorkspacePath()
 		const updateDraftWorkspace = () => {
@@ -2101,19 +2079,9 @@ export class AlphaProvider
 				})
 			}
 		}
-		const activeEditorSubscription = vscode.window.onDidChangeActiveTextEditor(() => {
-			if (!isCurrentView()) return
-			// Update subscription when workspace might have changed.
-			this.updateCodeIndexStatusSubscription()
-			updateDraftWorkspace()
-		})
 		this.webviewDisposables.push(
-			activeEditorSubscription,
-			vscode.workspace.onDidChangeWorkspaceFolders(() => {
-				if (!isCurrentView()) return
-				this.updateCodeIndexStatusSubscription()
-				updateDraftWorkspace()
-			}),
+			vscode.window.onDidChangeActiveTextEditor(updateDraftWorkspace),
+			vscode.workspace.onDidChangeWorkspaceFolders(updateDraftWorkspace),
 		)
 
 		const isForeground = () => webviewView.visible && (!inTabMode || webviewView.active)
@@ -2786,13 +2754,6 @@ export class AlphaProvider
 			"resumeCompletedTask",
 			"implementPlan",
 		])
-		const workspaceIndexOperationTypes = new Set<WebviewMessage["type"]>([
-			"requestIndexingStatus",
-			"startIndexing",
-			"stopIndexing",
-			"toggleWorkspaceIndexing",
-			"clearIndexData",
-		])
 		const immediateControlTypes = new Set<WebviewMessage["type"]>([
 			"chatGptAuthStatus",
 			"chatGptSignIn",
@@ -3029,28 +2990,6 @@ export class AlphaProvider
 				return approvalTarget ? tracked.then(() => approvalReceipt) : tracked
 			}
 
-			const codeIndexTarget =
-				messageType && workspaceIndexOperationTypes.has(messageType)
-					? (() => {
-							const folder = getNativeWorkspaceFolder()
-							const workspacePath = folder?.uri.fsPath
-							const manager =
-								folder &&
-								(messageType === "requestIndexingStatus" ||
-									message.codeIndexWorkspacePath === workspacePath)
-									? this.getCurrentWorkspaceCodeIndexManager()
-									: undefined
-							// A queued operation keeps its original manager while the folder remains registered.
-							const isAvailable = () =>
-								!folder || vscode.workspace.workspaceFolders?.includes(folder) === true
-							return {
-								manager,
-								isAvailable,
-								isSelected: () =>
-									isCurrentWebview() && isAvailable() && getNativeWorkspaceFolder() === folder,
-							}
-						})()
-					: undefined
 			let workspaceNavigation: { cwd: string } | undefined
 			if (messageType === "openFile" || messageType === "openMention" || messageType === "openImage") {
 				if (message.taskId !== undefined && (typeof message.taskId !== "string" || !message.taskId)) return
@@ -3114,11 +3053,6 @@ export class AlphaProvider
 						selection.task !== this.getCurrentTask())
 				) {
 					await this.postTaskStateToWebview()
-					return
-				}
-				if (codeIndexTarget) {
-					if (isCurrentWebview())
-						await webviewMessageHandler(this, message, { codeIndexTarget, isCurrentWebview })
 					return
 				}
 				if (workspaceNavigation) {
@@ -6303,8 +6237,6 @@ export class AlphaProvider
 			autoSteer,
 			customCondensingPrompt,
 			memorySettings,
-			codebaseIndexConfig,
-			codebaseIndexModels,
 			profileThresholds,
 			alwaysAllowFollowupQuestions,
 			followupAutoApproveTimeoutMs,
@@ -6492,27 +6424,6 @@ export class AlphaProvider
 			autoSteer: autoSteer === true,
 			customCondensingPrompt,
 			memorySettings: memorySettings ?? DEFAULT_MEMORY_SETTINGS,
-			codebaseIndexModels: codebaseIndexModels ?? EMBEDDING_MODEL_PROFILES,
-			codebaseIndexConfig: {
-				codebaseIndexEnabled: codebaseIndexConfig?.codebaseIndexEnabled ?? false,
-				codebaseIndexVectorStoreProvider: codebaseIndexConfig?.codebaseIndexVectorStoreProvider ?? "lancedb",
-				codebaseIndexLocalIndexPath:
-					codebaseIndexConfig?.codebaseIndexLocalIndexPath ?? ".alpha/code-index/lancedb",
-				codebaseIndexQdrantUrl: codebaseIndexConfig?.codebaseIndexQdrantUrl ?? "http://localhost:6333",
-				codebaseIndexEmbedderProvider: codebaseIndexConfig?.codebaseIndexEmbedderProvider ?? "vertex",
-				codebaseIndexEmbedderModelId: codebaseIndexConfig?.codebaseIndexEmbedderModelId ?? "",
-				codebaseIndexEmbedderModelDimension: codebaseIndexConfig?.codebaseIndexEmbedderModelDimension,
-				codebaseIndexSearchMaxResults: codebaseIndexConfig?.codebaseIndexSearchMaxResults,
-				codebaseIndexSearchMinScore: codebaseIndexConfig?.codebaseIndexSearchMinScore,
-				codebaseIndexEmbeddingRateLimitEnabled: codebaseIndexConfig?.codebaseIndexEmbeddingRateLimitEnabled,
-				codebaseIndexEmbeddingRateLimitSeconds: codebaseIndexConfig?.codebaseIndexEmbeddingRateLimitSeconds,
-				codebaseIndexVertexProjectId: codebaseIndexConfig?.codebaseIndexVertexProjectId,
-				codebaseIndexVertexRegion: codebaseIndexConfig?.codebaseIndexVertexRegion,
-				codebaseIndexVertexKeyFile: codebaseIndexConfig?.codebaseIndexVertexKeyFile,
-				codebaseIndexOpenAiCompatibleBaseUrl: codebaseIndexConfig?.codebaseIndexOpenAiCompatibleBaseUrl,
-				codebaseIndexBedrockRegion: codebaseIndexConfig?.codebaseIndexBedrockRegion,
-				codebaseIndexBedrockProfile: codebaseIndexConfig?.codebaseIndexBedrockProfile,
-			},
 			hasOpenedModeSelector: this.getGlobalState("hasOpenedModeSelector") ?? false,
 			lockApiConfigAcrossModes: lockApiConfigAcrossModes ?? false,
 			alwaysAllowFollowupQuestions: alwaysAllowFollowupQuestions ?? false,
@@ -6549,9 +6460,15 @@ export class AlphaProvider
 		Omit<
 			ExtensionState,
 			"alphaMessages" | "renderContext" | "hasOpenedModeSelector" | "version" | "shouldShowAnnouncement"
-		>
+		> & { additionalContextGetter: boolean; mcpDirectCallMixedOutput: boolean }
 	> {
 		const stateValues = this.contextProxy.getValues()
+		// Codex cfbdbdcc defaults both features off. Only explicit user settings may change model input.
+		const configuration = vscode.workspace.getConfiguration(Package.name)
+		const additionalContextGetter =
+			configuration.inspect?.<boolean>("additionalContextGetter")?.globalValue === true
+		const mcpDirectCallMixedOutput =
+			configuration.inspect?.<boolean>("mcpDirectCallMixedOutput")?.globalValue === true
 		// Keep the selected profile name and its provider settings in the same state snapshot.
 		const providerSettings = this.getProviderSettingsSnapshot()
 		const customModes = await this.customModesManager.getCustomModes(modeWorkspacePath)
@@ -6565,6 +6482,8 @@ export class AlphaProvider
 
 		// Return the same structure as before.
 		return {
+			additionalContextGetter,
+			mcpDirectCallMixedOutput,
 			apiConfiguration: providerSettings,
 			lastShownAnnouncementId: stateValues.lastShownAnnouncementId,
 			customInstructions: stateValues.customInstructions,
@@ -6647,34 +6566,6 @@ export class AlphaProvider
 			enterBehavior: stateValues.enterBehavior ?? "send",
 			autoSteer: stateValues.autoSteer === true,
 			customCondensingPrompt: stateValues.customCondensingPrompt,
-			codebaseIndexModels: stateValues.codebaseIndexModels ?? EMBEDDING_MODEL_PROFILES,
-			codebaseIndexConfig: {
-				codebaseIndexEnabled: stateValues.codebaseIndexConfig?.codebaseIndexEnabled ?? false,
-				codebaseIndexVectorStoreProvider:
-					stateValues.codebaseIndexConfig?.codebaseIndexVectorStoreProvider ?? "lancedb",
-				codebaseIndexLocalIndexPath:
-					stateValues.codebaseIndexConfig?.codebaseIndexLocalIndexPath ?? ".alpha/code-index/lancedb",
-				codebaseIndexQdrantUrl:
-					stateValues.codebaseIndexConfig?.codebaseIndexQdrantUrl ?? "http://localhost:6333",
-				codebaseIndexEmbedderProvider:
-					stateValues.codebaseIndexConfig?.codebaseIndexEmbedderProvider ?? "vertex",
-				codebaseIndexEmbedderModelId: stateValues.codebaseIndexConfig?.codebaseIndexEmbedderModelId ?? "",
-				codebaseIndexEmbedderModelDimension:
-					stateValues.codebaseIndexConfig?.codebaseIndexEmbedderModelDimension,
-				codebaseIndexSearchMaxResults: stateValues.codebaseIndexConfig?.codebaseIndexSearchMaxResults,
-				codebaseIndexSearchMinScore: stateValues.codebaseIndexConfig?.codebaseIndexSearchMinScore,
-				codebaseIndexEmbeddingRateLimitEnabled:
-					stateValues.codebaseIndexConfig?.codebaseIndexEmbeddingRateLimitEnabled,
-				codebaseIndexEmbeddingRateLimitSeconds:
-					stateValues.codebaseIndexConfig?.codebaseIndexEmbeddingRateLimitSeconds,
-				codebaseIndexVertexProjectId: stateValues.codebaseIndexConfig?.codebaseIndexVertexProjectId,
-				codebaseIndexVertexRegion: stateValues.codebaseIndexConfig?.codebaseIndexVertexRegion,
-				codebaseIndexVertexKeyFile: stateValues.codebaseIndexConfig?.codebaseIndexVertexKeyFile,
-				codebaseIndexOpenAiCompatibleBaseUrl:
-					stateValues.codebaseIndexConfig?.codebaseIndexOpenAiCompatibleBaseUrl,
-				codebaseIndexBedrockRegion: stateValues.codebaseIndexConfig?.codebaseIndexBedrockRegion,
-				codebaseIndexBedrockProfile: stateValues.codebaseIndexConfig?.codebaseIndexBedrockProfile,
-			},
 			profileThresholds: stateValues.profileThresholds ?? {},
 			lockApiConfigAcrossModes: this.context.workspaceState.get("lockApiConfigAcrossModes", false),
 			includeDiagnosticMessages: stateValues.includeDiagnosticMessages ?? true,
@@ -6929,10 +6820,7 @@ export class AlphaProvider
 		}
 		// Profile metadata is projected from storage. An earlier settings snapshot cannot republish it.
 		delete projectedSettings.listApiConfigMeta
-		const profileKeys = PROVIDER_SETTINGS_KEYS.filter(
-			(key) => !Object.hasOwn(codebaseIndexProviderSchema.shape, key),
-		)
-		const patchKeys = profileKeys.filter((key) => Object.hasOwn(projectedSettings, key))
+		const patchKeys = PROVIDER_SETTINGS_KEYS.filter((key) => Object.hasOwn(projectedSettings, key))
 		const profilePatch: ProviderSettings = Object.fromEntries(patchKeys.map((key) => [key, projectedSettings[key]]))
 		for (const key of patchKeys) delete projectedSettings[key]
 		const memoryChanged = Object.hasOwn(projectedSettings, "memorySettings")
@@ -6983,12 +6871,9 @@ export class AlphaProvider
 				// Clear fields omitted from the committed chat profile, including old credentials.
 				await this.contextProxy.setValues({
 					...Object.fromEntries(
-						profileKeys
-							.filter(
-								(key) =>
-									Object.hasOwn(configuration, key) || this.contextProxy.getValue(key) !== undefined,
-							)
-							.map((key) => [key, configuration[key]]),
+						PROVIDER_SETTINGS_KEYS.filter(
+							(key) => Object.hasOwn(configuration, key) || this.contextProxy.getValue(key) !== undefined,
+						).map((key) => [key, configuration[key]]),
 					),
 					currentApiConfigName: name,
 					listApiConfigMeta: entries,
@@ -7256,52 +7141,6 @@ export class AlphaProvider
 
 	public getScheduledTaskService(): ScheduledTaskService | undefined {
 		return this.scheduledTaskService
-	}
-
-	/**
-	 * Gets the CodeIndexManager for the current active workspace
-	 * @returns CodeIndexManager instance for the current workspace or the default one
-	 */
-	public getCurrentWorkspaceCodeIndexManager(): CodeIndexManager | undefined {
-		return CodeIndexManager.getInstance(this.context)
-	}
-
-	/**
-	 * Updates the code index status subscription to listen to the current workspace manager
-	 */
-	private updateCodeIndexStatusSubscription(): void {
-		const view = this.view
-		if (this._disposed || !view) return
-		const workspacePath = getNativeWorkspaceFolder()?.uri.fsPath
-		const manager = this.getCurrentWorkspaceCodeIndexManager()
-		const previous = this.codeIndexStatus
-		if (previous?.view === view && previous.workspacePath === workspacePath && previous.manager === manager) return
-
-		const binding: NonNullable<AlphaProvider["codeIndexStatus"]> = { view, workspacePath, manager }
-		this.codeIndexStatus = binding
-		previous?.subscription?.dispose()
-		binding.subscription = manager?.onProgressUpdate(() => {
-			if (
-				this.codeIndexStatus !== binding ||
-				this.view !== view ||
-				!arePathsEqual(getNativeWorkspaceFolder()?.uri.fsPath, workspacePath)
-			)
-				return
-			void this.postMessageToWebview({
-				type: "indexingStatusUpdate",
-				values: manager.getCurrentStatus(),
-			})
-		})
-		void this.postMessageToWebview({
-			type: "indexingStatusUpdate",
-			codeIndexWorkspaceSelected: true,
-			values: manager?.getCurrentStatus() ?? {
-				systemStatus: "Standby",
-				message: t("embeddings:orchestrator.indexingRequiresWorkspace"),
-				processedItems: 0,
-				totalItems: 0,
-			},
-		})
 	}
 
 	/**

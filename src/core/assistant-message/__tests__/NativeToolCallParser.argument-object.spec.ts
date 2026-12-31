@@ -46,6 +46,30 @@ describe("native tool argument objects", () => {
 		}
 	})
 
+	it.each([
+		{ operation: "workspace_symbols", path: ".", query: "findWidget" },
+		{ operation: "document_symbols", path: "src.ts", preview: true },
+		{ operation: "implementation", path: "src.ts", line: 1, column: 2, expected_text: "Widget" },
+		{ operation: "incoming_calls", path: "src.ts", line: 2, column: 1 },
+	])("decodes $operation with strict provider placeholders in streamed and complete calls", (args) => {
+		const name = "navigate_code"
+		const json = JSON.stringify({
+			query: null,
+			line: null,
+			column: null,
+			preview: null,
+			expected_text: null,
+			...args,
+		})
+		const call = NativeToolCallParser.parseToolCall({ id: "call", name, arguments: json })
+		NativeToolCallParser.startStreamingToolCall("call", name)
+		const partial = NativeToolCallParser.processStreamingChunk("call", json)
+		const final = NativeToolCallParser.finalizeStreamingToolCall("call")
+		for (const result of [call, partial, final]) {
+			expect(result && "nativeArgs" in result ? result.nativeArgs : undefined).toEqual(args)
+		}
+	})
+
 	it("requires text edit arguments and retains legacy string booleans", () => {
 		const args = { file_path: "source.ts", old_string: "abc", new_string: "" }
 		const parse = (overrides: Record<string, unknown>) =>

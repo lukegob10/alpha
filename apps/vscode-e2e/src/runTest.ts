@@ -100,6 +100,7 @@ export interface ExtensionTestRunOptions {
 	improvementTaskId?: string
 	/** Explicit private measurement of executed experiment identity; never enabled by inherited environment. */
 	experimentEvidence?: boolean
+	engineeringV2?: boolean
 	problemSolvingPrompt?: string
 	/** Campaign phases remain protected until their controller has written its terminal report. */
 	retainEvidenceForCampaign?: boolean
@@ -177,6 +178,7 @@ const flags = new Set([
 	"--require-all-tests",
 	"--improvement-evidence",
 	"--experiment-evidence",
+	"--engineering-v2",
 ])
 const valueOptions = new Set([
 	"--provider",
@@ -269,6 +271,7 @@ export function readRunOptions(
 		improvementEvidence: parsed.has("--improvement-evidence"),
 		improvementTaskId: parsed.get("--improvement-task-id"),
 		experimentEvidence: parsed.has("--experiment-evidence"),
+		...(parsed.has("--engineering-v2") ? { engineeringV2: true } : {}),
 		problemSolvingPrompt: parsed.has("--problem-solving-prompt")
 			? validateProblemPromptPath(parsed.get("--problem-solving-prompt"))
 			: undefined,
@@ -430,7 +433,7 @@ export async function runExtensionTests(
 	validateLiveExecutionTimeout(options.executionTimeoutMs, options.setup === true)
 	validateImprovementCaptureOptions(options)
 	if (
-		options.experimentEvidence &&
+		(options.experimentEvidence || options.engineeringV2) &&
 		(options.setup ||
 			options.scenarioId !== "problem-solving-attempt" ||
 			(options.scenarioPhase !== undefined && options.scenarioPhase !== "run") ||
@@ -676,6 +679,7 @@ export async function runExtensionTests(
 				ALPHA_E2E_EXPERIMENT_EXECUTION_TIMEOUT_MS: options.experimentEvidence
 					? options.executionTimeoutMs?.toString()
 					: undefined,
+				ALPHA_E2E_ENGINEERING_V2: options.engineeringV2 ? "1" : undefined,
 				ALPHA_E2E_PROBLEM_SOLVING_PROMPT: options.problemSolvingPrompt,
 				ALPHA_E2E_REQUIRE_ALL_TESTS: options.requireAllTests ? "1" : "0",
 				TEST_FILE: options.testFile ?? (options.scenarioId ? "workflow.test" : undefined),

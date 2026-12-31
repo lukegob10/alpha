@@ -57,6 +57,8 @@ export const mcpExecutionStatusSchema = z.discriminatedUnion("status", [
 		status: z.literal("started"),
 		serverName: z.string(),
 		toolName: z.string(),
+		/** Latest task progress replaces the previous hint and is never appended to result output. */
+		progress: z.string().max(512).optional(),
 	}),
 	z.object({
 		executionId: z.string(),
@@ -111,6 +113,7 @@ export type McpServer = {
 
 export type McpTool = {
 	name: string
+	execution?: { taskSupport?: "required" | "optional" | "forbidden" }
 	description?: string
 	inputSchema?: object
 	outputSchema?: object

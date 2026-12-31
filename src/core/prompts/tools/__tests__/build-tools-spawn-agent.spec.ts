@@ -1,15 +1,3 @@
-import { vi } from "vitest"
-
-vi.mock("../../../../services/code-index/manager", () => ({
-	CodeIndexManager: {
-		getInstance: () => ({
-			isFeatureEnabled: false,
-			isFeatureConfigured: false,
-			isInitialized: false,
-		}),
-	},
-}))
-
 import { buildNativeToolsArrayWithRestrictions } from "../../../task/build-tools"
 import { Task } from "../../../task/Task"
 import { toOpenAiStrictToolSchema } from "../../../../api/transform/openai-strict-tool-schema"
@@ -157,10 +145,9 @@ describe("buildNativeToolsArrayWithRestrictions - asynchronous spawning", () => 
 		})
 
 		expect(result.allowedFunctionNames).toEqual(
-			expect.arrayContaining(["request_user_input", "exec_command", ...orchestrationTools]),
+			expect.arrayContaining(["request_user_input", "exec_command", "search_files", ...orchestrationTools]),
 		)
-		expect(result.allowedFunctionNames).not.toContain("codebase_search")
-		for (const legacyName of ["read_file", "list_files", "search_files"])
+		for (const legacyName of ["read_file", "list_files"])
 			expect(result.allowedFunctionNames, legacyName).not.toContain(legacyName)
 		expect(result.surface?.allowedFunctionNames).toContain("exec_command")
 		for (const forbidden of ["new_task", "switch_mode", "update_todo_list", "write_to_file", "use_mcp_tool"]) {
@@ -202,9 +189,10 @@ describe("buildNativeToolsArrayWithRestrictions - asynchronous spawning", () => 
 			taskKind: "primary",
 		})
 
-		expect(names(result.tools as any)).toEqual(expect.arrayContaining(["exec_command", "spawn_agent"]))
-		expect(names(result.tools as any)).not.toContain("codebase_search")
-		for (const legacyName of ["read_file", "list_files", "search_files"])
+		expect(names(result.tools as any)).toEqual(
+			expect.arrayContaining(["exec_command", "search_files", "spawn_agent"]),
+		)
+		for (const legacyName of ["read_file", "list_files"])
 			expect(names(result.tools as any), legacyName).not.toContain(legacyName)
 		expect(names(result.tools as any)).not.toEqual(
 			expect.arrayContaining(["write_to_file", "apply_diff", "use_mcp_tool"]),

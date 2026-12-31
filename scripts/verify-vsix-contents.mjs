@@ -10,7 +10,7 @@ import * as console from "node:console"
 import process from "node:process"
 import { TextDecoder } from "node:util"
 
-import { lanceDbBindingForTarget } from "../src/lancedb-native.mjs"
+import { assertVsixTarget } from "./vsix-target.mjs"
 import treeSitterGrammars from "../src/services/tree-sitter/grammars.json" with { type: "json" }
 import { assertExtensionBuildSource, extensionBuildProvenancePath } from "./extension-build-provenance.mjs"
 
@@ -38,7 +38,7 @@ try {
 			repositoryRoot = resolve(value)
 		} else if (argument === "--target" && expectedTarget === undefined) {
 			expectedTarget = process.argv[++index]
-			lanceDbBindingForTarget(expectedTarget)
+			assertVsixTarget(expectedTarget)
 		} else throw new Error(`Unknown or repeated VSIX verification argument: ${argument}`)
 	}
 	if (repositoryRoot && !requireCleanBuild) throw new Error("--repository-root requires --require-clean-build")
@@ -175,7 +175,6 @@ const requiredEntries = [
 ]
 
 let target
-let nativeBinding
 try {
 	if (!packagedAssets["extension.vsixmanifest"]) throw new Error("VSIX is missing required extension.vsixmanifest")
 	const manifest = new TextDecoder("utf-8", { fatal: true }).decode(packagedAssets["extension.vsixmanifest"])
@@ -212,8 +211,8 @@ try {
 	parser.write(manifest).close()
 	if (identities.length !== 1) throw new Error("VSIX manifest must contain exactly one Identity")
 	target = identities[0].TargetPlatform?.value
-	if (!target) throw new Error("VSIX must declare a TargetPlatform; a host-only native binding is not universal")
-	nativeBinding = lanceDbBindingForTarget(target)
+	if (!target) throw new Error("VSIX must declare a TargetPlatform")
+	assertVsixTarget(target)
 	if (expectedTarget !== undefined && expectedTarget !== target) {
 		throw new Error(`VSIX TargetPlatform ${target} does not match requested target ${expectedTarget}`)
 	}
@@ -222,7 +221,6 @@ try {
 	process.exit(1)
 }
 
-if (nativeBinding) requiredEntries.push(`extension/dist/${nativeBinding}`)
 if (target.startsWith("win32-") || target.startsWith("darwin-")) {
 	const ripgrepExecutable = target.startsWith("win32-") ? "rg.exe" : "rg"
 	requiredEntries.push(`extension/dist/node_modules/@vscode/ripgrep/bin/${ripgrepExecutable}`)
@@ -236,9 +234,6 @@ const packagedLinuxRipgrepFiles = [...entries].filter(
 		/^extension\/dist\/node_modules\/@vscode\/ripgrep-universal\/.+\/(?:linux|linux-[^/]+)\//u.test(entry) ||
 		(/^(?:linux|alpine)-/u.test(target) && entry === "extension/dist/node_modules/@vscode/ripgrep/bin/rg"),
 )
-const incompatibleNativeBindings = [...entries].filter(
-	(entry) => /(?:^|\/)lancedb\.[^/]+\.node$/u.test(entry) && entry !== `extension/dist/${nativeBinding}`,
-)
 
 if (missingEntries.length > 0) {
 	console.error(`VSIX is missing required files:\n${missingEntries.map((entry) => `- ${entry}`).join("\n")}`)
@@ -248,13 +243,6 @@ if (missingEntries.length > 0) {
 if (packagedEnvironmentFiles.length > 0) {
 	console.error(
 		`VSIX must not contain .env files:\n${packagedEnvironmentFiles.map((entry) => `- ${entry}`).join("\n")}`,
-	)
-	process.exit(1)
-}
-
-if (incompatibleNativeBindings.length > 0) {
-	console.error(
-		`VSIX target ${target} contains incompatible LanceDB bindings:\n${incompatibleNativeBindings.map((entry) => `- ${entry}`).join("\n")}`,
 	)
 	process.exit(1)
 }

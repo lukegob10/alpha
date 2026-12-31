@@ -122,18 +122,3 @@ export function getNativeWorkspaceFolder(): vscode.WorkspaceFolder | undefined {
 export const getWorkspacePath = (defaultCwdPath = "") => {
 	return getNativeWorkspaceFolder()?.uri.fsPath || defaultCwdPath
 }
-
-export const getWorkspacePathForContext = (contextPath?: string): string => {
-	// If context path provided, find its workspace
-	if (contextPath) {
-		const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(contextPath))
-		if (workspaceFolder?.uri.scheme === "file") {
-			return workspaceFolder.uri.fsPath
-		}
-		// Debug logging when falling back
-		console.debug(`[CodeIndex] No workspace found for context path: ${contextPath}, falling back to default`)
-	}
-
-	// Fall back to current behavior
-	return getWorkspacePath()
-}

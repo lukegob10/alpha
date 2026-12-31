@@ -24,6 +24,20 @@ function runningTask() {
 }
 
 describe("Task agent wait admission", () => {
+	it("leaves accepted peer input buffered when the receiving task is replaced during the save", async () => {
+		const { task, request } = runningTask()
+		let current = true
+		Object.assign(task, { isCurrentApiConversationHistoryOwner: () => current })
+		vi.mocked(task["agentMessageInbox"].receive).mockImplementationOnce(async () => {
+			current = false
+		})
+		await expect(
+			task.steerAgentMessage({ id: "guidance", senderTaskId: "peer", text: "Review the findings." }),
+		).resolves.toBe("buffered")
+		expect(request.signal.aborted).toBe(false)
+		expect(task["pendingSteerMessage"]).toBeUndefined()
+	})
+
 	it.each(["human", "agent"] as const)("retains %s steering that arrives before a wait opens", async (origin) => {
 		const { task, request, lifetime } = runningTask()
 		if (origin === "human") await task.steerUserMessage("Use the new guidance.")

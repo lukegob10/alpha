@@ -93,11 +93,11 @@ test("golden lookup trace projects allowlisted counters without copying payloads
 	assert.equal(evaluateLookupBar(report).liveMeasurement, false)
 	assert.match(evaluateLookupBar(report).interpretation, /not a live measurement/)
 	assert.doesNotMatch(JSON.stringify(report), /secret|defined in catalog|Select-String/)
-	assert.deepEqual(SEARCH_TOOLS, ["codebase_search", "search_files", "list_files", "shell"])
-	assert.ok(ALLOWED_FIRST_TOOLS.includes("search_files"))
+	assert.deepEqual(SEARCH_TOOLS, ["search_files", "list_files", "shell"])
+	assert.deepEqual(ALLOWED_FIRST_TOOLS, ["search_files", "read_file"])
 })
 
-test("read_file or a single codebase_search is an allowed first tool", () => {
+test("read_file is an allowed first tool", () => {
 	const readFirst = buildReport(
 		goldenObservations({
 			trace: [
@@ -110,21 +110,6 @@ test("read_file or a single codebase_search is an allowed first tool", () => {
 	)
 	assert.equal(readFirst.firstTool.value, "read_file")
 	assert.equal(evaluateLookupBar(readFirst).passed, true)
-	const searchFirst = buildReport(
-		goldenObservations({
-			trace: [
-				event(1, "model_request_started", { attempt: 0 }),
-				event(2, "tool_result", { name: "codebase_search" }),
-				event(3, "model_request_started", { attempt: 0 }),
-				event(4, "tool_result", { name: "read_file" }),
-				event(5, "model_request_started", { attempt: 0 }),
-				event(6, "assistant_committed", { response: { text: "ok" } }),
-			],
-		}),
-	)
-	assert.equal(searchFirst.firstTool.value, "codebase_search")
-	assert.deepEqual(searchFirst.distinctSearchTools.value, ["codebase_search"])
-	assert.equal(evaluateLookupBar(searchFirst).passed, true)
 })
 
 test("missing usage and timing remain unavailable rather than zero", () => {

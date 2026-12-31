@@ -18,6 +18,19 @@ afterEach(async () => {
 	await fs.rm(storage, { recursive: true, force: true })
 })
 
+it("fences a previous task instance's delayed queue snapshot when the same task resumes", async () => {
+	let ownsQueue = true
+	const previous = new TaskMessageQueuePersistence("task", storage, () => ownsQueue)
+	const replacement = new TaskMessageQueuePersistence("task", storage)
+	const input = { id: "pending", timestamp: 1, text: "pending" }
+	await replacement.save([input])
+	const delayed = previous.save([])
+	ownsQueue = false
+	await expect(delayed).rejects.toThrow("superseded")
+	await expect(replacement.load()).resolves.toEqual([input])
+	await expect(previous.load()).rejects.toThrow("superseded")
+})
+
 it("loads an empty durable queue without reading the provider transcript", async () => {
 	const persistence = new TaskMessageQueuePersistence("task", storage)
 	await persistence.save([])

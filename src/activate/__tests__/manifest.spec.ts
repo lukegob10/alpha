@@ -190,6 +190,15 @@ describe("extension command manifest", () => {
 		])
 	})
 
+	it.each(["additionalContextGetter", "mcpDirectCallMixedOutput"])("keeps %s an explicit user opt-in", (key) => {
+		expect(manifest.contributes.configuration.properties[`alpha.${key}`]).toMatchObject({
+			type: "boolean",
+			scope: "application",
+			default: false,
+			description: `%settings.${key}.description%`,
+		})
+	})
+
 	it("resolves every contributed localization reference to a nonempty English label", () => {
 		const references = localizationReferences(manifest)
 		expect(references.length).toBeGreaterThan(0)

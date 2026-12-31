@@ -7,6 +7,11 @@ import * as vscode from "vscode"
 import type { AlphaMessage } from "@alpha-code/types"
 
 import { createCompletionReviewAcknowledger, withBoundedFixtureCleanup } from "./proportional-context-support"
+import {
+	assertFeatureCommandResult,
+	assertFeatureToolResult,
+	FeatureScriptedAI,
+} from "../scenarios/featureWorkflowFixture"
 import { updateFilePatch } from "../scenarios/scriptedPatch"
 import { waitFor } from "./utils"
 
@@ -17,7 +22,7 @@ interface CommandDiffTask {
 	alphaMessages: AlphaMessage[]
 	approveAsk(): void
 	waitForTermination(): Promise<void>
-	getCommandExecutionEvidence(): Array<{ toolCallId: string; exitCode?: number }>
+	getCommandExecutionEvidence(): Array<{ toolCallId: string; status: string; exitCode?: number }>
 }
 
 interface CommandDiffHost {
@@ -131,6 +136,139 @@ class CommandFileDiffAI {
 
 suite("Command file diffs in the extension host", function () {
 	this.timeout(120_000)
+
+	test("repairs a rejected patch and a failing verification using the next model-visible receipts", async () => {
+		const workspace = process.env.ALPHA_E2E_WORKSPACE
+		assert.ok(workspace)
+		const api = globalThis.api
+		const configuration = api.getConfiguration()
+		const host = (api as unknown as { sidebarProvider: CommandDiffHost }).sidebarProvider
+		const base = `alpha-recovery-${randomUUID()}`
+		const source = `${base}.cjs`
+		const spec = `${base}.test.cjs`
+		const sourcePath = path.join(workspace, source)
+		const testPath = path.join(workspace, spec)
+		const moduleText = (expression: string) =>
+			`function computeInvoiceTotal(subtotal) {\n  return ${expression}\n}\nmodule.exports = computeInvoiceTotal\n`
+		const original = moduleText("subtotal - 2")
+		const incomplete = moduleText("subtotal + 1")
+		const repaired = moduleText("subtotal")
+		const testText = [
+			"const assert = require('node:assert/strict')",
+			"const test = require('node:test')",
+			`const computeInvoiceTotal = require('./${source}')`,
+			"test('invoice preserves subtotal', () => {",
+			"  assert.equal(computeInvoiceTotal(42), 42)",
+			"})",
+		].join("\n")
+		const patch = (before: string, after: string) => ({
+			name: "apply_patch",
+			arguments: { patch: updateFilePatch(source, before, after) },
+		})
+		const verify = {
+			name: "exec_command",
+			arguments: { cmd: `node --test --test-reporter=tap ${spec}`, yield_time_ms: 10_000 },
+		}
+		const model: FeatureScriptedAI = new FeatureScriptedAI(async ({ ordinal, messages }) => {
+			const previous = `${model.id}-${ordinal - 1}`
+			if (ordinal === 1) return patch(moduleText("subtotal - 1"), incomplete)
+			if (ordinal === 2) {
+				const failure = assertFeatureToolResult(messages, previous, {
+					error: true,
+					marker: "Nearby saved source",
+				})
+				assert.ok(typeof failure.content === "string" && failure.content.includes("return subtotal - 2"))
+				assert.equal(await fs.readFile(sourcePath, "utf8"), original)
+				return {
+					name: "search_files",
+					arguments: { path: ".", file_pattern: source, regex: "return subtotal" },
+				}
+			}
+			if (ordinal === 3) {
+				assertFeatureToolResult(messages, previous, { error: false, marker: "return subtotal - 2" })
+				return patch(original, incomplete)
+			}
+			if (ordinal === 4 || ordinal === 6) {
+				assertFeatureToolResult(messages, previous, { error: false })
+				assert.equal(await fs.readFile(sourcePath, "utf8"), ordinal === 4 ? incomplete : repaired)
+				return verify
+			}
+			if (ordinal === 5) {
+				assertFeatureCommandResult(messages, previous, { exitCode: 1, marker: "Verification failed" })
+				const failure = assertFeatureToolResult(messages, previous, {
+					error: false,
+					marker: "not ok 1 - invoice preserves subtotal",
+				})
+				assert.ok(typeof failure.content === "string")
+				assert.ok(failure.content.includes(`${spec}:5`), "Locate the assertion, not just the test declaration")
+				assert.ok(failure.content.includes("Nearby saved source"))
+				assert.ok(failure.content.includes("assert.equal(computeInvoiceTotal(42), 42)"))
+				return patch(incomplete, repaired)
+			}
+			assert.equal(ordinal, 7, "The successful recheck must allow completion without another model step")
+			assertFeatureCommandResult(messages, previous, { exitCode: 0, marker: "# pass 1" })
+			const recheck = assertFeatureToolResult(messages, previous, { error: false })
+			assert.ok(typeof recheck.content === "string" && !recheck.content.includes("Verification failed"))
+			return undefined
+		})
+		const acknowledgeCompletion = createCompletionReviewAcknowledger()
+		await withBoundedFixtureCleanup(async () => {
+			await fs.writeFile(sourcePath, original, { flag: "wx" })
+			await fs.writeFile(testPath, testText, { flag: "wx" })
+			const id = await api.startNewTask({
+				text: "Fix the invoice total and verify it with the provided test. Do not edit the test.",
+				presentationModelCalls: false,
+				configuration: {
+					...configuration,
+					apiProvider: "fake-ai",
+					fakeAi: model,
+					mode: "code",
+					approvalMode: "auto",
+					autoApprovalEnabled: true,
+					alwaysAllowReadOnly: true,
+					allowedCommands: ["*"],
+					deniedCommands: [],
+					terminalShellIntegrationDisabled: true,
+					enableCheckpoints: false,
+					requestDelaySeconds: 0,
+					writeDelayMs: 0,
+				},
+			})
+			await waitFor(
+				() => {
+					model.assertHealthy()
+					const task = host.getLiveTask(id)
+					acknowledgeCompletion(task)
+					return task?.didComplete === true
+				},
+				{
+					description: "rejected patch, fresh read, failed verification, repair and successful recheck",
+					timeout: 90_000,
+				},
+			)
+			assert.equal(model.requests.length, 7)
+			const task = host.getLiveTask(id)
+			assert.ok(task)
+			await task.waitForTermination()
+			assert.deepEqual(
+				task
+					.getCommandExecutionEvidence()
+					.map(({ toolCallId, status, exitCode }) => [toolCallId, status, exitCode]),
+				[
+					[`${model.id}-4`, "failed", 1],
+					[`${model.id}-6`, "succeeded", 0],
+				],
+			)
+			assert.equal(await fs.readFile(sourcePath, "utf8"), repaired)
+			assert.equal(await fs.readFile(testPath, "utf8"), testText)
+		}, [
+			() => api.clearCurrentTask(),
+			() => model.dispose(),
+			() => api.setConfiguration(configuration),
+			() => fs.rm(sourcePath, { force: true }),
+			() => fs.rm(testPath, { force: true }),
+		])
+	})
 
 	test("persists only the completed successful command edit", async () => {
 		assert.equal(vscode.version, "1.141.0")
